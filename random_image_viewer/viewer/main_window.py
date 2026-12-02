@@ -3875,6 +3875,13 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 self.value_levels = max(2, min(10, int(self._settings.value("palette_value_steps", 10))))
         except Exception:
             pass
+        # 🎨 / 🧩 numbers on the colour fields / objects (their colours are
+        # in the palette panel, numbered alike)
+        try:
+            self.color_numbers = str(self._settings.value("color_numbers", False)).lower() in ("true", "1")
+            self.object_numbers = str(self._settings.value("object_numbers", False)).lower() in ("true", "1")
+        except Exception:
+            self.color_numbers = self.object_numbers = False
         # Color Groups (palette quantization) - flat color fields from the image's own colors
         self.color_groups_enabled = False  # Reduce image to N dominant colors (color map)
         self.color_groups_count = 8        # Number of palette colors (2-32)
@@ -7129,7 +7136,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         
         # Cache key: enhancement settings, rotation and flips. This cache holds the
         # picture before marks go on, so a new mark leaves it good.
-        cache_key = f"{img_path}_{self.grayscale_value}_{self.contrast_value}_{self.gamma_value}_{self.rotation_angle}_{self.flipped_h}_{self.flipped_v}_{self.current_lut_name}_{self.lut_strength}_v{int(self.value_filter_enabled)}-{self.value_levels}-{self.value_filter_opacity}{self._value_filter_sig()}_c{int(self.color_groups_enabled)}-{self.color_groups_count}-{self.color_groups_field}-{self.color_groups_opacity}_o{int(self.object_groups_enabled)}-{self.object_groups_mode}-{self.object_groups_detail}-{self.object_groups_min_size}-{self.object_groups_opacity}_e{int(self.edge_detection_enabled)}-{self.edge_mode}-{self.edge_sensitivity}-{self.edge_opacity}-{self.edge_color.name() if self.edge_color else 'def'}_f{int(self.form_lines_enabled)}-{self.form_lines_mode}-{self.form_lines_density}-{self.form_lines_smooth}-{self.form_lines_opacity}-{int(self.form_lines_over_image)}_cv{self._curves_signature()}-{self.line_color.name()}_s{int(self.studio_mode)}{int(self.studio_fx_canvas)}{int(self.studio_fx_left)}"
+        cache_key = f"{img_path}_{self.grayscale_value}_{self.contrast_value}_{self.gamma_value}_{self.rotation_angle}_{self.flipped_h}_{self.flipped_v}_{self.current_lut_name}_{self.lut_strength}_v{int(self.value_filter_enabled)}-{self.value_levels}-{self.value_filter_opacity}{self._value_filter_sig()}{self._numbers_sig()}_c{int(self.color_groups_enabled)}-{self.color_groups_count}-{self.color_groups_field}-{self.color_groups_opacity}_o{int(self.object_groups_enabled)}-{self.object_groups_mode}-{self.object_groups_detail}-{self.object_groups_min_size}-{self.object_groups_opacity}_e{int(self.edge_detection_enabled)}-{self.edge_mode}-{self.edge_sensitivity}-{self.edge_opacity}-{self.edge_color.name() if self.edge_color else 'def'}_f{int(self.form_lines_enabled)}-{self.form_lines_mode}-{self.form_lines_density}-{self.form_lines_smooth}-{self.form_lines_opacity}-{int(self.form_lines_over_image)}_cv{self._curves_signature()}-{self.line_color.name()}_s{int(self.studio_mode)}{int(self.studio_fx_canvas)}{int(self.studio_fx_left)}"
 
         # Check enhanced cache first
         if cache_key in self.enhancement_cache:
@@ -8949,22 +8956,45 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         return band[y]
 
     def _draw_value_numbers(self, out, bands, tones, np):
-        """◑ Numbers: each value area (big enough to hold one) gets its
-        number, 1 = black, at its most inward point - the palette's ◐
-        Values numbering. Into *out* (RGB32, the size of *bands*)."""
+        """◑ Numbers: each value area gets its number, 1 = black - the
+        palette's ◐ Values numbering. Into *out* (the size of *bands*)."""
+        inks = {v: (str(v + 1), int(tones[v]) > 128) for v in range(len(tones))}
+        self._draw_area_numbers(out, bands, inks, np)
+
+    _NUMBERS_MAX_SIDE = 480     # areas for numbers are found on a copy this big
+
+    def _numbers_map(self, labels, np):
+        """(small uint8 copy of *labels*, its scale) - specks cleaned away."""
         import cv2
-        h, w = bands.shape
-        # Found on a small copy, cleaned of specks: areas, not pixels.
-        scale = min(1.0, 480.0 / max(w, h))
+        h, w = labels.shape
+        scale = min(1.0, float(self._NUMBERS_MAX_SIDE) / max(w, h))
         sw, sh = max(1, round(w * scale)), max(1, round(h * scale))
-        small = cv2.resize(bands, (sw, sh), interpolation=cv2.INTER_NEAREST)
-        small = cv2.medianBlur(small, 5)
+        small = cv2.resize(np.ascontiguousarray(labels.astype(np.uint8)), (sw, sh),
+                           interpolation=cv2.INTER_NEAREST)
+        return cv2.medianBlur(small, 5), scale
+
+    def _draw_area_numbers(self, out, labels, inks, np, small=None):
+        """Numbers on areas: each connected area of one label (big enough to
+        hold one) gets *inks*[label] = (text, dark ink?) at its most inward
+        point. *labels*: (h, w) the size of *out*, or *small* = (copy, scale)
+        made already. Not on a live piece (a stroke under the effects: only
+        a bit of the view goes through them - see _show_live_with_effects)."""
+        if self.__dict__.get('_fx_piece'):
+            return
+        import cv2
+        if small is None:
+            small, scale = self._numbers_map(labels, np)
+        else:
+            small, scale = small
+        w, h = out.width(), out.height()
         font_px = max(7, round(max(w, h) / 100.0))      # small: a note on the area, not a label
         reach = max(3.0, font_px * 0.75 * scale)        # room a number needs, on the copy
         spots = []
         for v in np.unique(small):
+            if int(v) not in inks:
+                continue
             mask = (small == v).astype(np.uint8)
-            count, labels, stats, _c = cv2.connectedComponentsWithStats(mask, connectivity=4)
+            count, found, stats, _c = cv2.connectedComponentsWithStats(mask, connectivity=4)
             if count <= 1:
                 continue
             # (a border of 0 round it: outside the picture counts as an edge,
@@ -8977,7 +9007,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     break
                 x0, y0 = stats[lab, cv2.CC_STAT_LEFT], stats[lab, cv2.CC_STAT_TOP]
                 bw, bh = stats[lab, cv2.CC_STAT_WIDTH], stats[lab, cv2.CC_STAT_HEIGHT]
-                d = np.where(labels[y0:y0 + bh, x0:x0 + bw] == lab, dist[y0:y0 + bh, x0:x0 + bw], 0)
+                d = np.where(found[y0:y0 + bh, x0:x0 + bw] == lab, dist[y0:y0 + bh, x0:x0 + bw], 0)
                 at = np.unravel_index(int(np.argmax(d)), d.shape)
                 if d[at] < reach:
                     continue        # too thin for a number
@@ -8991,12 +9021,116 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         font.setPixelSize(font_px)
         font.setBold(True)
         p.setFont(font)
-        box = font_px * 2
+        box = font_px * 3
         for v, x, y in spots:
-            ink = QColor(0, 0, 0) if int(tones[v]) > 128 else QColor(255, 255, 255)
-            p.setPen(ink)
-            p.drawText(QRectF(x - box / 2, y - box / 2, box, box), Qt.AlignCenter, str(v + 1))
+            text, dark = inks[v]
+            p.setPen(QColor(0, 0, 0) if dark else QColor(255, 255, 255))
+            p.drawText(QRectF(x - box / 2, y - box / 2, box, box), Qt.AlignCenter, text)
         p.end()
+
+    @staticmethod
+    def _rgb_lstar(rgb, np):
+        """CIE L* of (n, 3) sRGB 0..255."""
+        c = np.asarray(rgb, np.float64) / 255.0
+        light = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+        y = light @ np.array([0.2126, 0.7152, 0.0722])
+        return np.where(y > 216 / 24389, 116.0 * np.cbrt(y) - 16.0, y * 24389 / 27)
+
+    def _group_swatches_set(self, key, colors):
+        """The numbered colours of an effect (🎨 color groups / 🧩 object
+        groups) for the palette panel's rows; [] or None takes the row away.
+        Pushed to the panel after the frame (not from inside the effect)."""
+        rows = self.__dict__.setdefault('_group_swatches', {})
+        colors = list(colors or [])
+        if rows.get(key, []) == colors:
+            return
+        if colors:
+            rows[key] = colors
+        else:
+            rows.pop(key, None)
+        QTimer.singleShot(0, self._push_group_swatches)
+
+    _GROUP_ROW_TITLES = {'color_groups': "🎨 Color groups", 'object_groups': "🧩 Object colours"}
+
+    def _push_group_swatches(self):
+        win = getattr(self, '_snap_palette_window', None)
+        if win is None:
+            return
+        rows = self.__dict__.get('_group_swatches', {})
+        win.set_group_rows([(self._GROUP_ROW_TITLES[k], rows[k])
+                            for k in ('color_groups', 'object_groups') if rows.get(k)])
+
+    @staticmethod
+    def _hex_of(rgb):
+        r, g, b = (int(max(0, min(255, round(float(c))))) for c in rgb[:3])
+        return f"#{r:02x}{g:02x}{b:02x}"
+
+    def _numbers_small_of(self, labels, number_of, np):
+        """The (copy, scale) for _draw_area_numbers from int *labels* mapped
+        through *number_of* (label -> its number's index)."""
+        import cv2
+        h, w = labels.shape
+        scale = min(1.0, float(self._NUMBERS_MAX_SIDE) / max(w, h))
+        sw, sh = max(1, round(w * scale)), max(1, round(h * scale))
+        ys = np.minimum(((np.arange(sh) + 0.5) * h / sh).astype(np.int64), h - 1)
+        xs = np.minimum(((np.arange(sw) + 0.5) * w / sw).astype(np.int64), w - 1)
+        small = labels[ys[:, None], xs[None, :]]        # nearest, the labels as they are
+        small = number_of[np.clip(small, 0, len(number_of) - 1)].astype(np.uint8)
+        return cv2.medianBlur(small, 5), scale
+
+    def _color_groups_numbered(self, qout, color_img, palette, np):
+        """\U0001f3a8 Color groups' colours, numbered dark to light (1 = darkest):
+        a row in the palette panel, and - Numbers on - each colour field
+        labelled with its number."""
+        palette = np.asarray(palette, np.float64)
+        lstar = self._rgb_lstar(np.clip(palette, 0, 255), np)
+        order = np.argsort(lstar)                       # darkest first
+        rank = np.empty(len(order), np.int64)
+        rank[order] = np.arange(len(order))
+        if not self.__dict__.get('_fx_piece'):
+            self._group_swatches_set('color_groups', [self._hex_of(palette[i]) for i in order])
+        if not self.color_numbers:
+            return
+        import cv2
+        h, w = color_img.shape[:2]
+        scale = min(1.0, float(self._NUMBERS_MAX_SIDE) / max(w, h))
+        sw, sh = max(1, round(w * scale)), max(1, round(h * scale))
+        small = cv2.resize(np.ascontiguousarray(color_img), (sw, sh), interpolation=cv2.INTER_NEAREST)
+        d = ((small.reshape(-1, 1, 3).astype(np.float32) - palette[None, :, :].astype(np.float32)) ** 2).sum(2)
+        small = rank[np.argmin(d, axis=1)].reshape(sh, sw).astype(np.uint8)
+        inks = {int(rank[i]): (str(int(rank[i]) + 1), bool(lstar[i] > 55)) for i in range(len(palette))}
+        self._draw_area_numbers(qout, None, inks, np, small=(cv2.medianBlur(small, 5), scale))
+
+    _OBJECT_FAMILIES = 12       # \U0001f9e9 object colours are numbered in this many families
+
+    def _object_families(self, labels, flat_labels, count, rgb, np):
+        """\U0001f9e9 The objects' own colours gathered into a few families (k-means
+        on their mean colours, weighted by size), numbered dark to light: a
+        row in the palette panel, and (number index per object, inks) for
+        the numbers. None when there is nothing to number."""
+        sizes = np.bincount(flat_labels, minlength=count).astype(np.float64)
+        keep = sizes > 0
+        if not keep.any():
+            return None
+        means = np.zeros((count, 3), np.float64)
+        for c in range(3):
+            means[:, c] = np.bincount(flat_labels, weights=rgb[:, :, c].ravel().astype(np.float64),
+                                      minlength=count) / np.maximum(sizes, 1)
+        # a sample where each object counts by its size (at least once)
+        reps = np.where(keep, np.maximum(1, np.rint(sizes / sizes.sum() * 4000)), 0).astype(np.int64)
+        sample = np.repeat(means, reps, axis=0).astype(np.float32)
+        k = int(min(self._OBJECT_FAMILIES, int(keep.sum())))
+        centres = np.asarray(self._kmeans_palette(sample, k, np), np.float64)
+        lstar = self._rgb_lstar(np.clip(centres, 0, 255), np)
+        order = np.argsort(lstar)
+        rank = np.empty(len(order), np.int64)
+        rank[order] = np.arange(len(order))
+        d = ((means[:, None, :] - centres[None, :, :]) ** 2).sum(2)
+        fam_of = rank[np.argmin(d, axis=1)]
+        if not self.__dict__.get('_fx_piece'):
+            self._group_swatches_set('object_groups', [self._hex_of(centres[i]) for i in order])
+        inks = {int(rank[i]): (str(int(rank[i]) + 1), bool(lstar[i] > 55)) for i in range(len(centres))}
+        return fam_of, inks
 
     def _kmeans_palette(self, sample, k, np, iters=8, start=None):
         """Compute ``k`` dominant colours from ``sample`` (N,3) via k-means.
@@ -9127,6 +9261,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     def _value_filter_sig(self):
         return f"{self.value_filter_mode}{int(self.value_numbers)}"
 
+    def _numbers_sig(self):
+        return f"n{int(self.color_numbers)}{int(self.object_numbers)}"
+
     def apply_color_groups(self, pixmap):
         """Reduce the image to N dominant colours sampled from the image itself.
 
@@ -9246,6 +9383,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             out[:, :, 3] = alpha
             out = np.ascontiguousarray(out)
             qout = QImage(out.tobytes(), w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+            self._color_groups_numbered(qout, color_img, palette, np)
             return self._blend_effect(pixmap, QPixmap.fromImage(qout),
                                       self.color_groups_opacity)
         except Exception as e:
@@ -9561,6 +9699,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 lut = np.clip(np.rint(means), 0, 255).astype(np.uint8)
 
             out_rgb = lut[labels]
+            families = self._object_families(labels, flat_labels, count, rgb, np)
 
             if mode == "local_edges":
                 boundary = np.zeros((h, w), bool)
@@ -9574,6 +9713,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             out[:, :, 3] = alpha
             out = np.ascontiguousarray(out)
             qout = QImage(out.tobytes(), w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+            if families is not None and self.object_numbers:
+                fam_of, inks = families
+                self._draw_area_numbers(qout, None, inks, np, small=self._numbers_small_of(labels, fam_of, np))
             return self._blend_effect(pixmap, QPixmap.fromImage(qout),
                                       self.object_groups_opacity)
         except Exception as e:
@@ -15574,6 +15716,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             win.values_changed.connect(lambda n: self._settings.setValue("palette_value_steps", int(n)))
             win.values_changed.connect(self._values_from_palette)      # ◑ Levels, when linked
             self._snap_palette_window = win
+            QTimer.singleShot(0, self._push_group_swatches)            # 🎨 / 🧩 rows already made
         return self._snap_palette_window
 
     def _show_snap_palette_window(self):
@@ -18272,10 +18415,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             box = QRect(int(cols[0]), int(rows[0]), int(cols[-1] - cols[0]) + 1, int(rows[-1] - rows[0]) + 1)
             area = box.adjusted(-margin, -margin, margin, margin).intersected(under.rect())
             self._fx_palette_pin = live[4]
+            self._fx_piece = True       # (no numbers on a piece: they'd be the piece's)
             try:
                 piece = self._effect_chain_over_paint(with_stroke(area), "live-piece")
             finally:
                 self._fx_palette_pin = None
+                self._fx_piece = False
             painter = QPainter(live[2])
             painter.setCompositionMode(QPainter.CompositionMode_Source)
             painter.drawPixmap(box.topLeft(), piece, box.translated(-area.topLeft()))
@@ -20742,6 +20887,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                      "Blend the effect over the original image (0 = original)"),
                 ],
                 choices=None,
+                toggles=[("numbers", "Numbers", self.color_numbers,
+                          "Write each colour field's number on it - the colours are in the "
+                          "\U0001f489 Palette panel, numbered alike (1 = darkest)")],
                 reset_tip="Reset color groups to its defaults",
             )
         if key == 'form_lines':
@@ -20797,6 +20945,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 ("local_edges", "Lines", "Local colors plus object outlines"),
                 ("id", "IDs", "Cryptomatte ID colors"),
             ]),
+            toggles=[("numbers", "Numbers", self.object_numbers,
+                      "Write a number on each object: its colour family - the families are in "
+                      "the \U0001f489 Palette panel, numbered alike (1 = darkest)")],
             reset_tip="Reset object groups to its defaults",
         )
 
@@ -20853,6 +21004,15 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if key == 'form_lines' and name == 'over_image':
             self.form_lines_over_image = bool(state)
             self._refresh_form_lines()
+        elif key in ('color_groups', 'object_groups') and name == 'numbers':
+            attr = 'color_numbers' if key == 'color_groups' else 'object_numbers'
+            setattr(self, attr, bool(state))
+            self._settings.setValue(attr, bool(state))
+            if getattr(self, self._EFFECT_ENABLED_ATTR[key], False):
+                self.enhancement_cache.clear()
+                self.scaled_cache.clear()
+                if self.current_image:
+                    self.display_image(self.current_image)
         elif key == 'value_filter':
             if name == 'numbers':
                 self.value_numbers = bool(state)
@@ -21002,6 +21162,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         ring is what tells you the effect itself is running.
         """
         enabled = bool(getattr(self, self._EFFECT_ENABLED_ATTR[key], False))
+        if not enabled and key in ('color_groups', 'object_groups'):
+            self._group_swatches_set(key, None)     # its numbered colours leave the palette
         btn = getattr(self, f"{key}_btn", None)
         if btn is not None:
             btn.setStyleSheet(

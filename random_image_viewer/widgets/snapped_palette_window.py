@@ -150,6 +150,17 @@ class SnappedPaletteWindow(QWidget):
         inner.addWidget(self._values_row, 0)
         self._build_values()
 
+        # ── 🎨 / 🧩 the numbered colours of Color groups / Object groups
+        # (while those effects are on) - the numbers written on the picture ──
+        self._groups_box = QWidget()
+        self._groups_box.setStyleSheet("background: transparent;")
+        self._groups_layout = QVBoxLayout(self._groups_box)
+        self._groups_layout.setContentsMargins(0, 0, 0, 0)
+        self._groups_layout.setSpacing(2)
+        inner.addWidget(self._groups_box, 0)
+        self._group_rows = []
+        self._groups_box.setVisible(False)
+
         # ── Rows container ──
         self._rows_container = QWidget()
         self._rows_container.setStyleSheet("background: transparent;")
@@ -275,6 +286,62 @@ class SnappedPaletteWindow(QWidget):
                 f"QToolButton:hover {{ border: 1px solid #ffcc00; }}")
             sw.clicked.connect(lambda checked=False, c=hex_color: self.swatch_clicked.emit(c))
             self._values_layout.addWidget(sw, 1)
+
+    GROUP_PER_LINE = 12     # numbered group swatches side by side at most
+
+    def set_group_rows(self, rows):
+        """[(title, [hex, ...])]: the numbered colours of the group effects,
+        1 = the first (darkest). [] hides them."""
+        rows = [(str(t), list(c)) for t, c in (rows or []) if c]
+        if rows == self._group_rows:
+            return
+        self._group_rows = rows
+        while self._groups_layout.count():
+            item = self._groups_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        for title, colors in rows:
+            label = QLabel(title)
+            label.setStyleSheet("QLabel { color: #a8a8a8; font-size: 8pt; background: transparent; }")
+            label.setToolTip("The colours of this effect, numbered as on the picture (1 = darkest). "
+                             "Click one to paint with it")
+            self._groups_layout.addWidget(label)
+            for at in range(0, len(colors), self.GROUP_PER_LINE):
+                line = QWidget(self._groups_box)
+                line.setStyleSheet("background: transparent;")
+                lay = QHBoxLayout(line)
+                lay.setContentsMargins(0, 0, 0, 0)
+                lay.setSpacing(2)
+                chunk = colors[at:at + self.GROUP_PER_LINE]
+                for i, hex_color in enumerate(chunk, at + 1):
+                    sw = QToolButton(line)
+                    sw.setMinimumSize(14, 20)
+                    sw.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                    sw.setText(str(i))
+                    r, g, b = (int(hex_color[k:k + 2], 16) for k in (1, 3, 5))
+                    ink = "#000" if (0.2126 * r + 0.7152 * g + 0.0722 * b) > 140 else "#ddd"
+                    sw.setToolTip(f"{title}  ·  {i}  ·  {hex_color.upper()}  —  click: paint with it")
+                    sw.setStyleSheet(
+                        f"QToolButton {{ background-color: {hex_color}; color: {ink}; font-size: 7pt;"
+                        f" border: 1px solid #444; margin: 0px; border-radius: 3px; }}"
+                        f"QToolButton:hover {{ border: 1px solid #ffcc00; }}")
+                    sw.clicked.connect(lambda checked=False, c=hex_color: self.swatch_clicked.emit(c))
+                    lay.addWidget(sw, 1)
+                if len(colors) > self.GROUP_PER_LINE:
+                    for _ in range(self.GROUP_PER_LINE - len(chunk)):     # columns stay put
+                        gap = QWidget(line)
+                        gap.setMinimumSize(14, 20)
+                        gap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                        lay.addWidget(gap, 1)
+                self._groups_layout.addWidget(line)
+        self._groups_box.setVisible(bool(rows))
+        if rows:
+            # (room for the rows: the panel grows if it was smaller)
+            need = self.sizeHint().height()
+            if self.height() < need:
+                self.resize(self.width(), need)
 
     def set_colors(self, colors):
         """Backward-compatible wrapper: treat the flat list as a single row."""
