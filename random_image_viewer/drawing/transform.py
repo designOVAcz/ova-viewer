@@ -110,8 +110,13 @@ def snapshot(marks):
     return kept
 
 
+EDITS = 0   # counts every in-place change below: bounds kept elsewhere go stale
+
+
 def restore(kept):
     """Put *kept* (from snapshot) back."""
+    global EDITS
+    EDITS += 1
     for kind, mark, state in kept:
         if kind == 'free_stroke':
             mark[:] = state[0]
@@ -139,6 +144,8 @@ def apply(marks, t):
     """Move / scale / turn *marks* by QTransform *t* (picture coords), in
     place. Sizes (stamps, pen widths, eraser radii) scale with it, stamps
     turn with it."""
+    global EDITS
+    EDITS += 1
     scale, turn = scale_and_turn(t)
 
     def moved(p):

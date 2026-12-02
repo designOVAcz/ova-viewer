@@ -1656,10 +1656,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                if marks is None or self._marks_follow_pen(marks) else ())
         key = (width, height, view[0], view[1], view[2].width(), view[2].height(), *view[3:],
                self.rotation_angle, self.flipped_h, self.flipped_v,
-               *pen, self.line_antialiasing, self.pen_pressure_enabled, self.guides_visible)
+               *pen, self.line_antialiasing, self.pen_pressure_enabled, self.guides_visible,
+               self.guides_opacity)
         # A zoom, pan, quarter turn, flip or resize only moves the pixels:
         # view_tf carries all of them (see _layer_image).
-        fixed = (*pen, self.line_antialiasing, self.pen_pressure_enabled, self.guides_visible, count)
+        fixed = (*pen, self.line_antialiasing, self.pen_pressure_enabled, self.guides_visible,
+                 self.guides_opacity, count)
         return key, fixed
 
     _SETTLE_SLICE_S = 0.025     # work per turn of the event loop while settling
@@ -2828,14 +2830,33 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             marks = self._with_studio_guides(marks, guide_off, hidden)
 
         guides = self.guides_visible
+        # 👁 the guides' own opacity (right-click 👁): over what each was drawn with
+        fade = min(1.0, max(0.0, float(self.guides_opacity)))
+        own_opacity = painter.opacity()
         tick = self._export_tick if self._exporting else self._lay_tick      # 💾 progress
+        try:
+            self._paint_marks_loop(painter, marks, guides, fade, own_opacity, hidden, tick,
+                                   to_display, rot, unrot_w, unrot_h, canvas_width, canvas_height,
+                                   original_size, scale_x, scale_y, offset_x, offset_y)
+        finally:
+            painter.setOpacity(own_opacity)
+        painter.setPen(pen)
+
+    def _paint_marks_loop(self, painter, marks, guides, fade, own_opacity, hidden, tick,
+                          to_display, rot, unrot_w, unrot_h, canvas_width, canvas_height,
+                          original_size, scale_x, scale_y, offset_x, offset_y):
         for kind, mark in marks:
             if tick is not None:
                 tick()
             if hidden and id(mark) in hidden:
                 continue
-            if not guides and self._is_guide(kind, mark):
+            is_guide = self._is_guide(kind, mark)
+            if not guides and is_guide:
                 continue                # 👁 off: the guides alone are hidden
+            if fade < 1.0:
+                if is_guide and fade <= 0.0:
+                    continue
+                painter.setOpacity(own_opacity * fade if is_guide else own_opacity)
             if kind == 'free_stroke' and getattr(mark, 'clip', None) and id(mark) not in self._clip_busy:
                 # A shape run over with the brush: kept inside the shape.
                 from PySide6.QtGui import QPainterPath
@@ -3022,8 +3043,6 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
             elif kind == 'erase':
                 self._paint_erase_stroke(painter, mark, to_display, scale_x)
-
-        painter.setPen(pen)
 
     _clip_busy = set()          # strokes being painted inside their clip (see _paint_layer_marks)
 
@@ -3490,8 +3509,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             #     lines.
             # Render from the clean base image in a single pass so every line
             # (new and existing) reflects the current transparency level.
-            if getattr(self, 'line_transparency', 255) < 255:
-                self.display_image(self.current_image)
+            if getattr(self, 'line_transparency', 255) < 255 or self.guides_opacity < 1.0:
+                self.display_image(self.current_image)      # (👁 faded guides: the same)
                 return
             # Erased marks, layer opacity and blend modes: the fast overlay path
             # paints onto the already-drawn pixmap, so they would pile up.
@@ -3842,6 +3861,20 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.value_filter_enabled = False  # Posterize to N grayscale tones (value study)
         self.value_levels = 4              # Number of value levels when posterize is enabled (2-10)
         self.value_filter_opacity = 100    # Blend over the original (0-100, 100=full effect)
+        # ◑ 'true': perceived lightness (CIE L*), the palette's ◐ Values greys
+        # exactly; 'luma': the quick bands of the stored RGB (as it always was)
+        self.value_filter_mode = 'true'
+        self.value_numbers = False         # each value area labelled with its number (1 = black)
+        self.value_link_palette = True     # Levels = the palette's ◐ Values count
+        try:
+            mode = str(self._settings.value("value_filter_mode", 'true'))
+            self.value_filter_mode = mode if mode in ('true', 'luma') else 'true'
+            self.value_numbers = str(self._settings.value("value_numbers", False)).lower() in ("true", "1")
+            self.value_link_palette = str(self._settings.value("value_link_palette", True)).lower() in ("true", "1")
+            if self.value_link_palette:
+                self.value_levels = max(2, min(10, int(self._settings.value("palette_value_steps", 10))))
+        except Exception:
+            pass
         # Color Groups (palette quantization) - flat color fields from the image's own colors
         self.color_groups_enabled = False  # Reduce image to N dominant colors (color map)
         self.color_groups_count = 8        # Number of palette colors (2-32)
@@ -4788,6 +4821,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.clear_lines_btn = clear_lines_btn = QToolButton(); clear_lines_btn.setText("🗑"); clear_lines_btn.setToolTip("Clear All Lines"); clear_lines_btn.setFixedSize(24,24); clear_lines_btn.clicked.connect(lambda: self.clear_lines(keep=False)); toolbar.addWidget(clear_lines_btn)
         add_spacer(2)
         self.toggle_lines_btn = QToolButton(); self.toggle_lines_btn.setText("👁"); self.toggle_lines_btn.setToolTip("Hide guides (ruler lines, free lines, polylines) - what is painted stays"); self.toggle_lines_btn.setCheckable(True); self.toggle_lines_btn.setChecked(True); self.toggle_lines_btn.setFixedSize(24,24); self.toggle_lines_btn.toggled.connect(self.toggle_line_visibility); toolbar.addWidget(self.toggle_lines_btn)
+        self.toggle_lines_btn.setToolTip(self._guides_tip())
+        self.toggle_lines_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.toggle_lines_btn.customContextMenuRequested.connect(self._guides_opacity_menu)
         add_spacer(2)
         self.toggle_image_btn = QToolButton(); self.toggle_image_btn.setText("🖼"); self.toggle_image_btn.setToolTip("Toggle Image Visibility (keep lines visible)"); self.toggle_image_btn.setCheckable(True); self.toggle_image_btn.setChecked(True); self.toggle_image_btn.setFixedSize(24,24); self.toggle_image_btn.toggled.connect(self.toggle_image_visibility); toolbar.addWidget(self.toggle_image_btn)
         add_section_divider()
@@ -4833,7 +4869,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         add_spacer(2)
         # Each effect keeps a single icon here and hosts its settings (including
         # an Opacity slider) in its own floating panel, like Curves 📈.
-        self.value_filter_btn = QToolButton(); self.value_filter_btn.setText("\u25d1"); self.value_filter_btn.setToolTip("Value Filter: posterize to N grayscale tones \u2014 click to turn it on and open its settings panel"); self.value_filter_btn.setCheckable(True); self.value_filter_btn.setFixedSize(24,24); self.value_filter_btn.toggled.connect(lambda c: self._toggle_effect_window('value_filter', c)); toolbar.addWidget(self.value_filter_btn)
+        self.value_filter_btn = QToolButton(); self.value_filter_btn.setText("\u25d1"); self.value_filter_btn.setToolTip("Values: the picture in N grey values (true values to match the palette's \u25d0 Values, or quick luma bands), numbers optional \u2014 click to turn it on and open its settings panel"); self.value_filter_btn.setCheckable(True); self.value_filter_btn.setFixedSize(24,24); self.value_filter_btn.toggled.connect(lambda c: self._toggle_effect_window('value_filter', c)); toolbar.addWidget(self.value_filter_btn)
         add_spacer(2)
         self.color_groups_btn = QToolButton(); self.color_groups_btn.setText("\U0001f3a8"); self.color_groups_btn.setToolTip("Color Groups: reduce the image to N flat colors \u2014 click to turn it on and open its settings panel"); self.color_groups_btn.setCheckable(True); self.color_groups_btn.setFixedSize(24,24); self.color_groups_btn.toggled.connect(lambda c: self._toggle_effect_window('color_groups', c)); toolbar.addWidget(self.color_groups_btn)
         add_spacer(2)
@@ -7093,7 +7129,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         
         # Cache key: enhancement settings, rotation and flips. This cache holds the
         # picture before marks go on, so a new mark leaves it good.
-        cache_key = f"{img_path}_{self.grayscale_value}_{self.contrast_value}_{self.gamma_value}_{self.rotation_angle}_{self.flipped_h}_{self.flipped_v}_{self.current_lut_name}_{self.lut_strength}_v{int(self.value_filter_enabled)}-{self.value_levels}-{self.value_filter_opacity}_c{int(self.color_groups_enabled)}-{self.color_groups_count}-{self.color_groups_field}-{self.color_groups_opacity}_o{int(self.object_groups_enabled)}-{self.object_groups_mode}-{self.object_groups_detail}-{self.object_groups_min_size}-{self.object_groups_opacity}_e{int(self.edge_detection_enabled)}-{self.edge_mode}-{self.edge_sensitivity}-{self.edge_opacity}-{self.edge_color.name() if self.edge_color else 'def'}_f{int(self.form_lines_enabled)}-{self.form_lines_mode}-{self.form_lines_density}-{self.form_lines_smooth}-{self.form_lines_opacity}-{int(self.form_lines_over_image)}_cv{self._curves_signature()}-{self.line_color.name()}_s{int(self.studio_mode)}{int(self.studio_fx_canvas)}{int(self.studio_fx_left)}"
+        cache_key = f"{img_path}_{self.grayscale_value}_{self.contrast_value}_{self.gamma_value}_{self.rotation_angle}_{self.flipped_h}_{self.flipped_v}_{self.current_lut_name}_{self.lut_strength}_v{int(self.value_filter_enabled)}-{self.value_levels}-{self.value_filter_opacity}{self._value_filter_sig()}_c{int(self.color_groups_enabled)}-{self.color_groups_count}-{self.color_groups_field}-{self.color_groups_opacity}_o{int(self.object_groups_enabled)}-{self.object_groups_mode}-{self.object_groups_detail}-{self.object_groups_min_size}-{self.object_groups_opacity}_e{int(self.edge_detection_enabled)}-{self.edge_mode}-{self.edge_sensitivity}-{self.edge_opacity}-{self.edge_color.name() if self.edge_color else 'def'}_f{int(self.form_lines_enabled)}-{self.form_lines_mode}-{self.form_lines_density}-{self.form_lines_smooth}-{self.form_lines_opacity}-{int(self.form_lines_over_image)}_cv{self._curves_signature()}-{self.line_color.name()}_s{int(self.studio_mode)}{int(self.studio_fx_canvas)}{int(self.studio_fx_left)}"
 
         # Check enhanced cache first
         if cache_key in self.enhancement_cache:
@@ -7345,10 +7381,69 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     def _fx_layers_on(self):
         """True when a shown layer with effects on has marks to put under
         them, and some effect is on to put them under."""
-        return (self.lines_visible and self.image_visible
-                and any(layer.visible and layer.effects and layer.has_content()
-                        for layer in self.layers)
-                and self._any_effect_on() and not self._fx_projected())
+        if not (self.lines_visible and self.image_visible and self._any_effect_on()
+                and not self._fx_projected()):
+            return False
+        layers = [layer for layer in self.layers
+                  if layer.visible and layer.effects and layer.has_content()]
+        if not layers:
+            return False
+        if self._studio_fx_picture_only():
+            # ◧ Studio, effects on the picture only: paint on the canvas half
+            # is never under them, so only paint reaching the picture counts.
+            # Painting beside a picture with 💡 gamma (or any effect) on went
+            # the slow plain way for every stroke - the GPU canvas off, the
+            # whole view put together on the CPU (~1 s on a big screen).
+            picture = self._studio_picture_rect()
+            if picture is not None:
+                return any(self._layer_reaches(layer, picture) for layer in layers)
+        return True
+
+    def _studio_picture_rect(self):
+        """◧ Where the picture lies on the Studio sheet (sheet coordinates,
+        as the marks are), or None."""
+        base = self.pixmap_cache.get(self.current_image) if self.current_image else None
+        if base is None or base.isNull():
+            return None
+        return QRectF(self._studio_offset(base), 0, base.width(), base.height())
+
+    def _layer_reaches(self, layer, rect):
+        """Does *layer*'s paint reach into *rect* (sheet coordinates)? Its
+        paper covers everything. True / False, or (truthy) the marks that do."""
+        if layer.fill is not None:
+            return True
+        reaching = self._marks_reaching(layer, rect)
+        return True if reaching is None else (tuple(reaching) or False)
+
+    def _marks_reaching(self, layer, rect):
+        """The marks of *layer* whose paint reaches into *rect*, in order
+        (None: not known). Kept per layer, worked out again when its marks
+        change (their count, the last of each kind, a move); each mark's
+        own answer is kept too, so a new stroke costs one mark's bounds."""
+        key = (layer.signature(), mark_transform.EDITS, rect.x(), rect.y(), rect.width(), rect.height()) + tuple(
+            id(marks[-1]) if marks else 0 for marks in layer.marks.values())
+        kept = layer.__dict__.get('_reach_marks')
+        if kept is not None and kept[0] == key:
+            return kept[1]
+        each = self.__dict__.get('_mark_reach')
+        if each is None or each[0] != key[1:6] or len(each[1]) > 50000:
+            each = self._mark_reach = (key[1:6], {})
+        known = each[1]
+        out = []
+        try:
+            for kind, mark in self._ordered_marks(layer):
+                hit = known.get(id(mark))
+                if hit is None or hit[0] is not mark:
+                    area = self._paint_bounds([(kind, mark)])
+                    # (the mark itself kept with the answer: its id is not
+                    # handed on to another while it is here)
+                    hit = known[id(mark)] = (mark, bool(not area.isEmpty() and area.intersects(rect)))
+                if hit[1]:
+                    out.append(mark)
+        except Exception:
+            return None
+        layer._reach_marks = (key, out)
+        return out
 
     def _fx_paint_signature(self):
         """What is painted under the effects, as a key: effects that sample
@@ -7473,6 +7568,76 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         p.drawPixmap(rect.topLeft(), filtered)
         p.end()
         return out
+
+    _FX_PATCH_MAX_SIDE = 4096   # px: the patch below, at most this long
+
+    def _gpu_fx_patch_ok(self):
+        """◧ Studio, effects on the picture only, paint (layers with effects
+        on) reaching into the picture: can the GPU canvas still show it, with
+        _studio_fx_patch laid over the picture? Not turned or flipped, and no
+        layer with effects off reaching the picture (it would go under the
+        patch, where it belongs over the effects)."""
+        if not (self._studio_fx_picture_only() and self.image_visible and self.lines_visible
+                and self.rotation_angle == 0 and not self.flipped_h and not self.flipped_v):
+            return False
+        picture = self._studio_picture_rect()
+        if picture is None:
+            return False
+        for layer in self.layers:
+            if (layer.visible and not layer.effects and layer.has_content()
+                    and self._layer_reaches(layer, picture)):
+                return False
+        return self._studio_fx_patch() is not None
+
+    def _studio_fx_patch(self):
+        """◧ Studio, effects on the picture only: the picture's part of the
+        sheet with the paint reaching into it, through the effects - what the
+        plain way shows there - as (image, sheet rect), at the picture's own
+        size. The GPU canvas lays it over the layers (see _gpu_scene), so it
+        stays the display: before, any paint on the picture with 💡 gamma or
+        another effect on sent every stroke - on the canvas half too - the
+        slow plain way, the whole view put together on the CPU at each pen-up.
+        Made again only when that paint or the effects change: a stroke on
+        the canvas half leaves it as it is. None when not possible."""
+        base = self.pixmap_cache.get(self.current_image) if self.current_image else None
+        picture = self._studio_picture_rect()
+        if base is None or base.isNull() or picture is None:
+            return None
+        reach = []
+        for layer in self.layers:
+            if not (layer.visible and layer.effects and layer.has_content()):
+                continue
+            if layer.fill is not None:
+                return None             # (paper over everything: the plain way)
+            marks = self._marks_reaching(layer, picture)
+            if marks is None:
+                return None
+            if marks:
+                reach.append((id(layer), layer.opacity, layer.blend, repr(layer.impasto),
+                              tuple(id(m) for m in marks)))
+        s = min(1.0, self._FX_PATCH_MAX_SIDE / max(base.width(), base.height()))
+        key = (self.current_image, base.cacheKey(), self._fx_settings_sig(), tuple(reach),
+               mark_transform.EDITS, s, picture.x(), self.canvas_color.rgba(),
+               tuple(id(layer) for layer in self.layers))
+        kept = self.__dict__.get('_fx_patch_kept')
+        if kept is not None and kept[0] == key:
+            return kept[1]
+        try:
+            pw, ph = max(1, round(base.width() * s)), max(1, round(base.height() * s))
+            patch = base.scaled(pw, ph, Qt.IgnoreAspectRatio, Qt.SmoothTransformation) if s < 1.0 else base.copy()
+            if reach:
+                uw, uh = self._sheet_unrotated()
+                painter = QPainter(patch)
+                self._paint_marks(painter, pw, ph, QSize(uw, uh), s, s, -picture.x() * s, 0,
+                                  which=lambda layer: layer.effects)
+                painter.end()
+            out = self._effect_chain_over_paint(patch, self._fx_paint_signature())
+        except Exception as e:
+            print(f"◧ Studio effects patch failed, the plain way: {e}")
+            return None
+        result = (out, QRectF(picture.x(), picture.y(), picture.width(), picture.height()))
+        self._fx_patch_kept = (key, result)
+        return result
 
     _FX_SETTING_PREFIXES = ('grayscale_', 'contrast_', 'gamma_', 'lut_', 'current_lut',
                             'curves_', 'value_', 'color_groups_', 'object_groups_',
@@ -8692,11 +8857,17 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             return effected
 
     def apply_value_filter(self, pixmap):
-        """Posterize the image into N evenly-spaced grayscale tones (value study).
+        """◑ Values: the picture in N grey values (a value study).
 
-        Converts to luminance (Rec. 709) and quantizes to ``self.value_levels``
-        discrete brightness bands. Returns a new grayscale QPixmap. If the
-        filter is disabled or numpy is unavailable, returns ``pixmap`` unchanged.
+        'true' (True values): each pixel's perceived lightness - CIE L* of
+        its real luminance (the sRGB curve undone first) - to the nearest of
+        the palette's ◐ Values greys (value_scale: N steps even in L*), so
+        an area here is exactly one of those swatches, numbered alike.
+        'luma' (Luma bands): the quick way it always was - Rec. 709 weights
+        on the stored (gamma) RGB, N even bands to N even greys; saturated
+        reds and blues come out one or two values too dark there.
+        With value_numbers each area large enough gets its number (1 =
+        black). Returns a new pixmap; *pixmap* unchanged when off.
         """
         try:
             if not pixmap or pixmap.isNull() or not self.value_filter_enabled:
@@ -8718,27 +8889,114 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             # Read in place (BGRA bytes), no copy of the whole frame.
             arr = np.frombuffer(image.constBits(), dtype=np.uint8,
                                 count=bpl * h).reshape(h, bpl)[:, : w * 4].reshape(h, w, 4)
-            # Rec. 709 luminance, then N bands mapped to N evenly spaced
-            # tones - by a 256-entry table. Two OpenCV passes: the float
-            # arrays channel by channel took ~70 ms a full-screen frame, and
-            # ran on every redraw while painting with the filter on.
-            levels = np.linspace(0, 255, n, dtype=np.uint8)
-            table = levels[np.clip(np.arange(256) * n // 256, 0, n - 1)].astype(np.uint8)
-            try:
-                import cv2
-                lum = cv2.transform(arr, np.array([[0.0722, 0.7152, 0.2126, 0.0]], np.float32))
-                quantized = cv2.LUT(lum, table)
-            except Exception:
-                lum = (0.0722 * arr[:, :, 0] + 0.7152 * arr[:, :, 1]
-                       + 0.2126 * arr[:, :, 2]).astype(np.uint8)
-                quantized = table[lum]
-            quantized = np.ascontiguousarray(quantized.reshape(h, w))
+            bands = self._value_bands(arr, n, np)
+            tones = self._value_tones(n, np)
+            quantized = np.ascontiguousarray(tones[bands])
             out = QImage(quantized.data, w, h, w, QImage.Format.Format_Grayscale8).copy()
+            if self.value_numbers:
+                out = out.convertToFormat(QImage.Format.Format_RGB32)
+                self._draw_value_numbers(out, bands, tones, np)
             return self._blend_effect(pixmap, QPixmap.fromImage(out),
                                       self.value_filter_opacity)
         except Exception as e:
             print(f"apply_value_filter error: {e}")
             return pixmap
+
+    def _value_tones(self, n, np):
+        """The N greys (uint8) the values are shown in, darkest first."""
+        if self.value_filter_mode == 'luma':
+            return np.linspace(0, 255, n, dtype=np.uint8)
+        from random_image_viewer.widgets.snapped_palette_window import value_scale
+        return np.array([int(hex_[1:3], 16) for hex_, _l in value_scale(n)], np.uint8)
+
+
+    def _value_bands(self, arr, n, np):
+        """(h, w) uint8: each pixel's value, 0 (black) .. n-1, from BGRA *arr*."""
+        h, w = arr.shape[:2]
+        try:
+            import cv2
+        except Exception:
+            cv2 = None
+        if self.value_filter_mode == 'luma':
+            table = np.clip(np.arange(256) * n // 256, 0, n - 1).astype(np.uint8)
+            if cv2 is not None:
+                # Two OpenCV passes: the float arrays channel by channel took
+                # ~70 ms a full-screen frame, on every redraw while painting.
+                lum = cv2.transform(arr, np.array([[0.0722, 0.7152, 0.2126, 0.0]], np.float32))
+                return np.ascontiguousarray(cv2.LUT(lum, table).reshape(h, w))
+            lum = (0.0722 * arr[:, :, 0] + 0.7152 * arr[:, :, 1]
+                   + 0.2126 * arr[:, :, 2]).astype(np.uint8)
+            return table[lum]
+        kept = self.__dict__.get('_value_tables')
+        if kept is None or kept[0] != n:
+            c = np.arange(256, dtype=np.float64) / 255.0
+            light = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+            to_light = np.round(light * 65535).astype(np.uint16)       # sRGB -> light, 16 bit
+            y = np.arange(65536, dtype=np.float64) / 65535.0
+            lstar = np.where(y > 216 / 24389, 116.0 * np.cbrt(y) - 16.0, y * 24389 / 27)
+            # the nearest of the N values (even steps of L*), as the swatches
+            band = np.clip(np.rint(lstar * (n - 1) / 100.0), 0, n - 1).astype(np.uint8)
+            kept = self._value_tables = (n, to_light, band)
+        _n, to_light, band = kept
+        weights = (0.0722, 0.7152, 0.2126)              # B, G, R (Rec. 709, on light)
+        if cv2 is not None:
+            # in 16-bit integers: ~35 ms a 2400 x 1500 frame (as floats ~110)
+            y = cv2.transform(cv2.LUT(arr, to_light),
+                              np.array([[*weights, 0.0]], np.float32)).reshape(h, w)
+        else:
+            light = to_light[arr[..., :3]].astype(np.float32)
+            y = np.clip(light @ np.array(weights, np.float32) + 0.5, 0, 65535).astype(np.uint16)
+        return band[y]
+
+    def _draw_value_numbers(self, out, bands, tones, np):
+        """◑ Numbers: each value area (big enough to hold one) gets its
+        number, 1 = black, at its most inward point - the palette's ◐
+        Values numbering. Into *out* (RGB32, the size of *bands*)."""
+        import cv2
+        h, w = bands.shape
+        # Found on a small copy, cleaned of specks: areas, not pixels.
+        scale = min(1.0, 480.0 / max(w, h))
+        sw, sh = max(1, round(w * scale)), max(1, round(h * scale))
+        small = cv2.resize(bands, (sw, sh), interpolation=cv2.INTER_NEAREST)
+        small = cv2.medianBlur(small, 5)
+        font_px = max(7, round(max(w, h) / 100.0))      # small: a note on the area, not a label
+        reach = max(3.0, font_px * 0.75 * scale)        # room a number needs, on the copy
+        spots = []
+        for v in np.unique(small):
+            mask = (small == v).astype(np.uint8)
+            count, labels, stats, _c = cv2.connectedComponentsWithStats(mask, connectivity=4)
+            if count <= 1:
+                continue
+            # (a border of 0 round it: outside the picture counts as an edge,
+            # or the numbers sat on the picture's rim)
+            dist = cv2.distanceTransform(cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0),
+                                         cv2.DIST_L2, 3)[1:-1, 1:-1]
+            order = np.argsort(-stats[1:, cv2.CC_STAT_AREA])[:60] + 1
+            for lab in order:
+                if stats[lab, cv2.CC_STAT_AREA] < reach * reach * 3:
+                    break
+                x0, y0 = stats[lab, cv2.CC_STAT_LEFT], stats[lab, cv2.CC_STAT_TOP]
+                bw, bh = stats[lab, cv2.CC_STAT_WIDTH], stats[lab, cv2.CC_STAT_HEIGHT]
+                d = np.where(labels[y0:y0 + bh, x0:x0 + bw] == lab, dist[y0:y0 + bh, x0:x0 + bw], 0)
+                at = np.unravel_index(int(np.argmax(d)), d.shape)
+                if d[at] < reach:
+                    continue        # too thin for a number
+                spots.append((int(v), (x0 + at[1] + 0.5) / scale, (y0 + at[0] + 0.5) / scale))
+        if not spots:
+            return
+        p = QPainter(out)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        font = p.font()
+        font.setPixelSize(font_px)
+        font.setBold(True)
+        p.setFont(font)
+        box = font_px * 2
+        for v, x, y in spots:
+            ink = QColor(0, 0, 0) if int(tones[v]) > 128 else QColor(255, 255, 255)
+            p.setPen(ink)
+            p.drawText(QRectF(x - box / 2, y - box / 2, box, box), Qt.AlignCenter, str(v + 1))
+        p.end()
 
     def _kmeans_palette(self, sample, k, np, iters=8, start=None):
         """Compute ``k`` dominant colours from ``sample`` (N,3) via k-means.
@@ -8863,8 +9121,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         lut = f"{int(self.lut_enabled)}.{self.current_lut_name}.{self.lut_strength}"
         enh = f"{self.grayscale_value}.{self.contrast_value}.{self.gamma_value}"
         vf = (f"{int(self.value_filter_enabled)}.{self.value_levels}"
-              f".{self.value_filter_opacity}")
+              f".{self.value_filter_opacity}{self._value_filter_sig()}")
         return f"{lut}|{enh}|{self._curves_signature()}|{vf}"
+
+    def _value_filter_sig(self):
+        return f"{self.value_filter_mode}{int(self.value_numbers)}"
 
     def apply_color_groups(self, pixmap):
         """Reduce the image to N dominant colours sampled from the image itself.
@@ -15311,6 +15572,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             except (TypeError, ValueError):
                 pass
             win.values_changed.connect(lambda n: self._settings.setValue("palette_value_steps", int(n)))
+            win.values_changed.connect(self._values_from_palette)      # ◑ Levels, when linked
             self._snap_palette_window = win
         return self._snap_palette_window
 
@@ -16040,7 +16302,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
     _DOCK_MARGIN = 8
     _DOCK_GAP = 6
-    _DOCK_ZONE = 200            # px from the canvas's edge: dropped in here, a panel docks there
+    # px from the canvas's edge: dropped in here, a panel docks there (was
+    # 200 - a panel put in a column of its own beside the dock snapped into it)
+    _DOCK_ZONE = 48
     _DOCK_ORDER = ('color', 'brush', 'layers', 'palette')
     _DOCK_TITLES = {'color': "🎨 Color", 'brush': "🖌 Brush", 'layers': "📚 Layers",
                     'palette': "💉 Palette"}
@@ -16259,11 +16523,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         geo = window.frameGeometry()
         if not area.adjusted(-self._DOCK_ZONE, 0, self._DOCK_ZONE, 0).intersects(geo):
             return None
-        # The right dock lies against the panels on the canvas (DRAW, FILE /
-        # NAV ...), not the window's edge: measured from there, or a panel
-        # dropped right beside them - where it would go - was too far off.
+        # Right: measured from the window's edge - dragged over the panels
+        # lying there (DRAW, FILE / NAV ...) up to the edge. (Measured from
+        # their left side, a panel put in a column of its own beside them
+        # always snapped into the dock.)
         gaps = [(geo.left() - area.left(), 'left'),
-                (self._dock_right_edge(area) - geo.right(), 'right')]
+                (area.right() - self._DOCK_MARGIN - geo.right(), 'right')]
         near = [g for g in gaps if g[0] <= self._DOCK_ZONE]
         return min(near)[1] if near else None      # (both: the nearer side)
 
@@ -18420,6 +18685,68 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     # (brush strokes, fills, snapshots) is the drawing itself.
     _GUIDE_KINDS = ('line', 'hline')        # (free lines and polylines: see _is_guide)
     guides_visible = True
+    guides_opacity = 1.0        # 👁 right-click: all guides at once, over what each was drawn with
+
+    def _guides_tip(self):
+        tip = ("Hide guides (ruler lines, free lines, polylines) - what is painted stays"
+               if self.guides_visible else "Show guides (ruler lines, free lines, polylines)")
+        return tip + f"\nRight-click: guides opacity ({round(self.guides_opacity * 100)}%)"
+
+    def _guides_opacity_menu(self, pos=None):
+        """👁 right-click: a slider for the opacity of all the guides drawn
+        so far (and to come) - each keeps its own, this fades them all."""
+        btn = self.toggle_lines_btn
+        menu = QMenu(btn)
+        box = QWidget(menu)
+        row = QHBoxLayout(box)
+        row.setContentsMargins(10, 6, 10, 6); row.setSpacing(6)
+        row.addWidget(QLabel("Guides"))
+        slider = ClickableSlider(Qt.Horizontal)
+        slider.setRange(0, 100)
+        slider.setSingleStep(5); slider.setPageStep(10)
+        slider.setFixedWidth(140)
+        slider.setValue(round(self.guides_opacity * 100))
+        value = QLabel(f"{slider.value()}%")
+        value.setFixedWidth(36)
+        row.addWidget(slider); row.addWidget(value)
+        slider.valueChanged.connect(lambda v: (value.setText(f"{v}%"), self.set_guides_opacity(v / 100.0)))
+        act = QWidgetAction(menu)
+        act.setDefaultWidget(box)
+        menu.addAction(act)
+        menu.addSeparator()
+        full = menu.addAction("Full opacity (100%)")
+        full.triggered.connect(lambda: self.set_guides_opacity(1.0))
+        at = btn.mapToGlobal(pos) if pos is not None else btn.mapToGlobal(btn.rect().bottomLeft())
+        menu.exec(at)
+
+    def set_guides_opacity(self, value):
+        """Opacity of all the guides (0..1); shows them if 👁 hid them."""
+        value = min(1.0, max(0.0, float(value)))
+        if value == self.guides_opacity:
+            return
+        self.guides_opacity = value
+        if value > 0 and not self.guides_visible:
+            self.toggle_line_visibility(True)
+        btn = getattr(self, 'toggle_lines_btn', None)
+        if btn is not None:
+            btn.setToolTip(self._guides_tip())
+        self.status.showMessage(f"👁 Guides at {round(value * 100)}% opacity", 1500)
+        # (many steps while the slider is dragged: one redraw for them)
+        timer = self.__dict__.get('_guides_fade_timer')
+        if timer is None:
+            timer = self._guides_fade_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(30)
+            timer.timeout.connect(self._redraw_for_guides)
+        timer.start()
+
+    def _redraw_for_guides(self):
+        if hasattr(self, '_lut_process_cache'):
+            self._lut_process_cache.clear()
+        self.enhancement_cache.clear()
+        self.scaled_cache.clear()
+        if self.current_image:
+            self.display_image(self.current_image)
 
     @classmethod
     def _is_guide(cls, kind, mark):
@@ -18443,8 +18770,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             if btn.isChecked() != self.guides_visible:
                 btn.blockSignals(True); btn.setChecked(self.guides_visible); btn.blockSignals(False)
             btn.setText("👁" if checked else "🙈")  # Eye open/closed
-            btn.setToolTip("Hide guides (ruler lines, free lines, polylines) - what is painted stays"
-                           if checked else "Show guides (ruler lines, free lines, polylines)")
+            btn.setToolTip(self._guides_tip())
         # (Guides are drawn over each layer's image, never into it: nothing
         # to lay again.)
         # Clear LUT cache since line visibility changed
@@ -19419,6 +19745,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 self.toggle_line_visibility(bool(mode['lines_visible']))
             except Exception:
                 self.lines_visible = bool(mode['lines_visible'])
+        self.guides_opacity = min(1.0, max(0.0, float(mode.get('guides_opacity', 1.0))))
+        if getattr(self, 'toggle_lines_btn', None) is not None:
+            self.toggle_lines_btn.setToolTip(self._guides_tip())
         self.rotation_angle = int(view.get('rotation', 0)) % 360
         self.flipped_h = bool(view.get('flip_h', False))
         self.flipped_v = bool(view.get('flip_v', False))
@@ -20376,15 +20705,30 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         """Return the EffectWindow spec (title / sliders / modes) for *key*."""
         if key == 'value_filter':
             return dict(
-                title="\u25d1 Value Filter",
+                title="\u25d1 Values",
                 controls=[
                     ("levels", "Levels", 2, 10, self.value_levels,
-                     "Number of grayscale tones (2-10)"),
+                     "Number of values from black to white (2-10)"),
                     ("opacity", "Opacity", 0, 100, self.value_filter_opacity,
                      "Blend the effect over the original image (0 = original)"),
                 ],
-                choices=None,
-                reset_tip="Reset the value filter to its defaults",
+                choices=(self.value_filter_mode, [
+                    ("true", "True values",
+                     "The real value of every colour: its perceived lightness (CIE L*), "
+                     "to the nearest of the palette's \u25d0 Values greys - an area here is "
+                     "exactly that swatch, same number"),
+                    ("luma", "Luma bands",
+                     "Quick bands of the stored RGB (the earlier Value Filter): close for "
+                     "muted colours, saturated reds and blues come out too dark"),
+                ]),
+                toggles=[
+                    ("numbers", "Numbers", self.value_numbers,
+                     "Write each area's value number on it (1 = black) - a value map "
+                     "to paint from"),
+                    ("link", "Same as palette", self.value_link_palette,
+                     "Levels and the palette's \u25d0 Values count move together"),
+                ],
+                reset_tip="Reset the values effect to its defaults",
             )
         if key == 'color_groups':
             return dict(
@@ -20509,11 +20853,50 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if key == 'form_lines' and name == 'over_image':
             self.form_lines_over_image = bool(state)
             self._refresh_form_lines()
+        elif key == 'value_filter':
+            if name == 'numbers':
+                self.value_numbers = bool(state)
+                self._settings.setValue("value_numbers", self.value_numbers)
+            elif name == 'link':
+                self.value_link_palette = bool(state)
+                self._settings.setValue("value_link_palette", self.value_link_palette)
+                if self.value_link_palette:
+                    self._values_to_palette(self.value_levels)
+            self._redraw_values()
+
+    def _redraw_values(self):
+        if self.value_filter_enabled:
+            self.enhancement_cache.clear()
+            self.scaled_cache.clear()
+            if self.current_image:
+                self.display_image(self.current_image)
+
+    def _values_to_palette(self, n):
+        """Levels moved, linked: the palette's ◐ Values count follows."""
+        self._settings.setValue("palette_value_steps", int(n))
+        win = getattr(self, '_snap_palette_window', None)
+        if win is not None:
+            win.set_value_steps(int(n))
+
+    def _values_from_palette(self, n):
+        """The palette's ◐ Values count changed: Levels follow when linked."""
+        if not self.value_link_palette or int(n) == self.value_levels:
+            return
+        self.value_levels = max(2, min(10, int(n)))
+        win = self._effect_windows.get('value_filter') if hasattr(self, '_effect_windows') else None
+        if win is not None:
+            win.set_values({"levels": self.value_levels})
+        self._redraw_values()
 
     def _on_effect_choice(self, key, mode):
         """A segmented mode button was clicked in one of the panels."""
         if key == 'edge_detection':
             self.set_edge_mode(mode)
+        elif key == 'value_filter':
+            if mode in ('true', 'luma') and mode != self.value_filter_mode:
+                self.value_filter_mode = mode
+                self._settings.setValue("value_filter_mode", mode)
+                self._redraw_values()
         elif key == 'form_lines':
             self.set_form_lines_mode(mode)
         elif key == 'object_groups':
@@ -20522,9 +20905,22 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     def _on_effect_reset(self, key):
         """Reset button in a panel clicked."""
         if key == 'value_filter':
-            self.value_levels = 4
             self.value_filter_opacity = 100
             self.value_filter_enabled = False
+            self.value_filter_mode = 'true'
+            self.value_numbers = False
+            self.value_link_palette = True
+            for name, val in (("value_filter_mode", 'true'), ("value_numbers", False),
+                              ("value_link_palette", True)):
+                self._settings.setValue(name, val)
+            try:
+                self.value_levels = max(2, min(10, int(self._settings.value("palette_value_steps", 10))))
+            except (TypeError, ValueError):
+                self.value_levels = 4
+            win = self._effect_windows.get('value_filter')
+            if win is not None:
+                win.set_choice('true')
+                win.set_toggles({"numbers": False, "link": True})
         elif key == 'color_groups':
             self.color_groups_count = 8
             self.color_groups_field = 0
@@ -20870,6 +21266,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         except (TypeError, ValueError):
             return
         self.value_levels = max(2, min(10, value))
+        if self.value_link_palette:
+            self._values_to_palette(self.value_levels)
         # Only need to re-render if the filter is currently on
         if self.value_filter_enabled:
             self.enhancement_cache.clear()
@@ -22484,6 +22882,17 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                         note.pop('impasto', None)
                 shown = self._pixel_exact(to_picture * to_view, canvas.width(), canvas.height())
                 items.append((source, shown, layer.opacity / 100.0, mode, note))
+        if self._fx_layers_on():
+            # ◧ the picture with its paint through the effects, over it all
+            # but the guides (see _studio_fx_patch)
+            patch = self._studio_fx_patch() if self._gpu_fx_patch_ok() else None
+            if patch is None:
+                return None
+            image, where = patch
+            patch_tf = QTransform()
+            patch_tf.translate(where.x(), where.y())
+            patch_tf.scale(where.width() / image.width(), where.height() / image.height())
+            items.append((image, patch_tf * to_view, 1.0, None, None))
         notes = (self.__dict__.get('_canvas_notes') or {}).get(target)
         if notes:
             for serial in [s_ for s_ in notes if s_ not in seen]:
@@ -22628,7 +23037,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         # _gpu_tool_overlay. Sent to the plain canvas, the whole view went
         # down to the window's resolution while one was in hand: at 150 %
         # every fine line and star 1.5x stretched and soft.)
-        if (self._fx_layers_on() or getattr(self, 'crop_mode', False) or getattr(self, 'select_mode', False)
+        # (paint under the effects: the plain way - but in ◧ Studio with the
+        # effects on the picture only, the picture's part laid over as one
+        # patch, see _studio_fx_patch)
+        if ((self._fx_layers_on() and not self._gpu_fx_patch_ok())
+                or getattr(self, 'crop_mode', False) or getattr(self, 'select_mode', False)
                 or getattr(self, 'eraser_mode', False)
                 or getattr(self, 'color_snap_mode', False) or self._sel is not None
                 or self.current_erase_stroke):
