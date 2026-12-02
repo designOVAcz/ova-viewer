@@ -1,0 +1,634 @@
+package com.ovaviewer.app.ui
+
+import kotlinx.coroutines.withContext
+import android.app.Application
+import android.graphics.Bitmap
+import coil3.imageLoader
+import coil3.request.ImageRequest
+import coil3.request.SuccessResult
+import coil3.request.allowHardware
+import coil3.toBitmap
+import com.ovaviewer.app.paint.BrushMode
+import com.ovaviewer.app.paint.BrushSettings
+import com.ovaviewer.app.paint.BrushTip
+import com.ovaviewer.app.paint.TipLibrary
+import com.ovaviewer.app.paint.PaintDoc
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.ovaviewer.app.data.CubeLoader
+import com.ovaviewer.app.data.CubeLut
+import com.ovaviewer.app.data.FoundFile
+import com.ovaviewer.app.data.GuideSel
+import com.ovaviewer.app.data.Kind
+import com.ovaviewer.app.data.MediaItem
+import com.ovaviewer.app.data.MediaScanner
+import com.ovaviewer.app.data.NaturalOrder
+import com.ovaviewer.app.data.Order
+import com.ovaviewer.app.data.Prefs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+
+enum class Screen { START, VIEWER, GRID, PDF, PAINT, CROP }
+
+/** The desktop's edge-detection looks. */
+enum class EdgeMode(val label: String) { WHITE_ON_BLACK("White on black"), BLACK_ON_WHITE("Black on white"), OVERLAY("Over picture") }
+
+/** Non-destructive view effects, matching the desktop's. */
+data class Effects(
+    val grayscale: Boolean = false,
+    val contrast: Float = 1f,
+    val brightness: Float = 0f,   // -1..1, a gamma curve
+    val valueLevels: Int = 0,     // < 2 = off, otherwise number of grey tones (2..10)
+    val lutStrength: Float = 1f,  // how much of the loaded LUT is mixed in
+    // Edge detection (plane changes)
+    val edges: Boolean = false,
+    val edgeSensitivity: Int = 50,
+    val edgeMode: EdgeMode = EdgeMode.WHITE_ON_BLACK,
+    val edgeOpacity: Float = 1f,
+    // Colour groups: the picture reduced to its own N colours
+    val groups: Boolean = false,
+    val groupCount: Int = 8,
+    val groupField: Int = 0,      // pre-smoothing, merges small regions into fields
+    val groupOpacity: Float = 1f,
+) {
+    /** Any effect besides the LUT. */
+    val active: Boolean get() = grayscale || contrast != 1f || brightness != 0f || valueLevels >= 2 || edges || groups
+}
+
+class ViewerViewModel(app: Application) : AndroidViewModel(app) {
+    private val prefs = Prefs(app)
+    private val resolver = app.contentResolver
+
+    var screen by mutableStateOf(Screen.START)
+    var folders by mutableStateOf<List<Uri>>(emptyList())
+        private set
+    var items by mutableStateOf<List<MediaItem>>(emptyList())
+        private set
+    var index by mutableIntStateOf(0)
+    var loading by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+
+    /** Opened from another app with one file ("Open with"): Back leaves the app. */
+    var singleMode by mutableStateOf(false)
+        private set
+
+    var order by mutableStateOf(prefs.order)
+        private set
+    var recursive by mutableStateOf(prefs.recursive)
+        private set
+    var kinds by mutableStateOf(prefs.kinds)
+        private set
+    var intervalSec by mutableFloatStateOf(prefs.intervalSec)
+        private set
+    var gridColumns by mutableIntStateOf(prefs.gridColumns)
+        private set
+
+    var slideshow by mutableStateOf(false)
+    var effects by mutableStateOf(Effects(lutStrength = prefs.lutStrength))
+        private set
+    var quarterTurns by mutableIntStateOf(0)
+    var flipped by mutableStateOf(false)
+
+    // Guides (composition grids)
+    var guidesOn by mutableStateOf(false)
+    var guides by mutableStateOf(prefs.guides)
+        private set
+    var guideOpacity by mutableFloatStateOf(prefs.guideOpacity)
+        private set
+    var guidesThick by mutableStateOf(false)
+
+    /** The picture's name and the info under it at the top (off: only the buttons). Kept. */
+    var showInfo by mutableStateOf(prefs.showInfo)
+        private set
+
+    fun toggleInfo(on: Boolean) { showInfo = on; prefs.showInfo = on }
+
+    // LUTs
+    var lutFolder by mutableStateOf<Uri?>(null)
+        private set
+    var lutFiles by mutableStateOf<List<FoundFile>>(emptyList())
+        private set
+    var lut by mutableStateOf<CubeLut?>(null)
+        private set
+    var lutLoading by mutableStateOf(false)
+        private set
+
+    /** The PDF open in the reader. */
+    var pdfItem by mutableStateOf<MediaItem?>(null)
+        private set
+
+    // -- Painting
+    /** Paintings made this session, by picture (the last few kept in memory). */
+    var paintDocs by mutableStateOf<Map<Uri, PaintDoc>>(emptyMap())
+        private set
+    var paintDoc by mutableStateOf<PaintDoc?>(null)
+        private set
+    var paintLoading by mutableStateOf(false)
+        private set
+    var brush by mutableStateOf(BrushSettings())
+    var brushColour by mutableIntStateOf(0xFF2E2A27.toInt())
+        private set
+    var recentColours by mutableStateOf(listOf<Int>())
+        private set
+    /** The painting open is a sketch (its own canvas, not over a picture): Back goes to the start. */
+    var sketchOpen by mutableStateOf(false)
+        private set
+    /** The last sketch, to carry on with. */
+    var lastSketch by mutableStateOf<PaintDoc?>(null)
+        private set
+    /** Brush (freehand), line or a shape; with fill (shapes) and 15° / square snapping. */
+    var paintTool by mutableStateOf(com.ovaviewer.app.paint.PaintTool.FREEHAND)
+    var shapeFill by mutableStateOf(false)
+    var shapeSnap by mutableStateOf(false)
+    /** Lines and shapes are guides (1 px, over the paint, not saved) instead of paint. */
+    var shapeGuide by mutableStateOf(false)
+    /** The texture tips in the library (files/brushes), in natural order. */
+    var tipFiles by mutableStateOf<List<java.io.File>>(emptyList())
+        private set
+    /** Hides every paint layer (the picture alone), in the viewer and while painting. */
+    var paintHidden by mutableStateOf(false)
+    /** A short note for the user (saved, couldn't open…), shown once. */
+    var message by mutableStateOf<String?>(null)
+
+    /** After this scan, go straight to the pictures (app start with folders, a folder picked). */
+    private var openWhenScanned = true
+
+    /** Where the paint bar was dragged to (kept while the app runs). */
+    var paintBarOffset by mutableStateOf(androidx.compose.ui.geometry.Offset.Zero)
+
+    private var scanned: List<MediaItem> = emptyList()
+    private var scanJob: Job? = null
+
+    init {
+        // Keep only folders whose access the system still grants.
+        val granted = resolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri }.toSet()
+        folders = prefs.folders.filter { it in granted }
+        if (folders.isNotEmpty()) rescan()
+        refreshTips()
+        prefs.lutFolder?.takeIf { it in granted }?.let { folder ->
+            lutFolder = folder
+            viewModelScope.launch {
+                lutFiles = runCatching { MediaScanner.scanFiles(getApplication(), folder, ".cube") }.getOrDefault(emptyList())
+                prefs.lutUri?.let { saved -> lutFiles.firstOrNull { it.uri == saved }?.let { selectLut(it) } }
+            }
+        }
+    }
+
+    // -- folders ------------------------------------------------------------------
+
+    fun addFolder(uri: Uri, replace: Boolean) {
+        openWhenScanned = true
+        runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        if (replace) folders.filter { it != uri && it != lutFolder }.forEach(::releaseFolder)
+        folders = if (replace) listOf(uri) else (folders + uri).distinct()
+        prefs.folders = folders
+        rescan()
+    }
+
+    fun removeFolder(uri: Uri) {
+        if (uri != lutFolder) releaseFolder(uri)
+        folders = folders - uri
+        prefs.folders = folders
+        rescan()
+    }
+
+    private fun releaseFolder(uri: Uri) {
+        runCatching { resolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+    }
+
+    fun rescan() {
+        scanJob?.cancel()
+        singleMode = false
+        if (folders.isEmpty()) {
+            scanned = emptyList(); items = emptyList(); index = 0; loading = false
+            return
+        }
+        loading = true
+        error = null
+        scanJob = viewModelScope.launch {
+            val found = ArrayList<MediaItem>()
+            for (folder in folders) {
+                try {
+                    found += MediaScanner.scan(getApplication(), folder, recursive)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = "Can't read ${MediaScanner.folderLabel(folder)}: ${e.message}"
+                }
+            }
+            scanned = found.distinctBy { it.uri }
+            applyOrder()
+            loading = false
+            if (openWhenScanned && items.isNotEmpty() && screen == Screen.START) screen = Screen.VIEWER
+            openWhenScanned = false
+        }
+    }
+
+    private fun applyOrder() {
+        val current = items.getOrNull(index)?.uri
+        val shown = scanned.filter { it.kind in kinds }
+        items = when (order) {
+            Order.RANDOM -> shown.shuffled()
+            // human order, by the path in the folder: chapter 2 before 10, page 1, 2, 3 … 10, 11
+            Order.NAME -> shown.sortedWith(compareBy(NaturalOrder) { NaturalOrder.keyOf(it) })
+            Order.NEWEST -> shown.sortedByDescending { it.modified }
+        }
+        index = if (order == Order.RANDOM) 0 else items.indexOfFirst { it.uri == current }.coerceAtLeast(0)
+    }
+
+    fun changeOrder(o: Order) {
+        order = o
+        prefs.order = o
+        applyOrder()
+    }
+
+    /** New random order (switches to random if it wasn't). */
+    fun reshuffle() {
+        if (order != Order.RANDOM) {
+            order = Order.RANDOM
+            prefs.order = Order.RANDOM
+        }
+        applyOrder()
+    }
+
+    fun changeRecursive(on: Boolean) {
+        recursive = on
+        prefs.recursive = on
+        rescan()
+    }
+
+    /** Shows or hides a kind of file; at least one kind stays on. */
+    fun toggleKind(k: Kind) {
+        val next = if (k in kinds) kinds - k else kinds + k
+        if (next.isEmpty()) return
+        kinds = next
+        prefs.kinds = next
+        applyOrder()
+    }
+
+    fun countOf(k: Kind): Int = scanned.count { it.kind == k }
+
+    fun changeInterval(sec: Float) {
+        intervalSec = sec
+        prefs.intervalSec = sec
+    }
+
+    fun changeColumns(delta: Int) {
+        gridColumns = (gridColumns + delta).coerceIn(1, 10)
+        prefs.gridColumns = gridColumns
+    }
+
+    fun openSingle(uri: Uri) {
+        scanJob?.cancel()
+        loading = false
+        val mime = runCatching { resolver.getType(uri) }.getOrNull() ?: ""
+        val name = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull() ?: uri.lastPathSegment ?: "File"
+        val item = MediaItem(uri, name, 0L, MediaScanner.kindOf(name, mime) ?: Kind.IMAGE)
+        scanned = listOf(item)
+        items = scanned
+        index = 0
+        singleMode = true
+        if (item.kind == Kind.PDF) openPdf(item) else screen = Screen.VIEWER
+    }
+
+    fun openPdf(item: MediaItem) {
+        pdfItem = item
+        slideshow = false
+        screen = Screen.PDF
+    }
+
+    fun rotate() {
+        quarterTurns = (quarterTurns + 1) % 4
+    }
+
+    // -- effects --------------------------------------------------------------------
+
+    fun changeEffects(e: Effects) {
+        if (e.lutStrength != effects.lutStrength) prefs.lutStrength = e.lutStrength
+        effects = e
+    }
+
+    fun resetEffects() {
+        effects = Effects(lutStrength = effects.lutStrength)
+        selectLut(null)
+    }
+
+    fun chooseLutFolder(uri: Uri) {
+        runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        lutFolder?.takeIf { it != uri && it !in folders }?.let(::releaseFolder)
+        lutFolder = uri
+        prefs.lutFolder = uri
+        viewModelScope.launch {
+            lutLoading = true
+            lutFiles = runCatching { MediaScanner.scanFiles(getApplication(), uri, ".cube") }
+                .onFailure { error = "Can't read the LUT folder: ${it.message}" }
+                .getOrDefault(emptyList())
+            lutLoading = false
+        }
+    }
+
+    fun selectLut(file: FoundFile?) {
+        if (file == null) {
+            lut = null
+            prefs.lutUri = null
+            return
+        }
+        viewModelScope.launch {
+            lutLoading = true
+            try {
+                lut = CubeLoader.load(getApplication(), file.uri, file.name)
+                prefs.lutUri = file.uri
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = "LUT ${file.name}: ${e.message}"
+            } finally {
+                lutLoading = false
+            }
+        }
+    }
+
+    // -- guides ---------------------------------------------------------------------
+
+    fun toggleGuidesOn() {
+        if (!guidesOn && guides.isEmpty()) storeGuides(listOf(GuideSel("thirds")))
+        guidesOn = !guidesOn
+    }
+
+    /** Adds or removes a grid; several can be laid on at once. */
+    fun toggleGuide(key: String) {
+        val next = if (guides.any { it.key == key }) guides.filter { it.key != key } else guides + GuideSel(key)
+        storeGuides(next)
+        guidesOn = next.isNotEmpty()
+    }
+
+    /** Turns an asymmetric grid (spiral, triangles…) to its next orientation. */
+    fun turnGuide(key: String) {
+        val n = CompGrids.byKey[key]?.orientations ?: 1
+        if (n < 2) return
+        // 4 orientations: every combination of the two mirrors. 2: mirror left-right, except
+        // 3-point perspective, which flips top-bottom (looking down -> looking up).
+        fun next(o: Int) = when {
+            key == "persp3" -> if (o == 0) 2 else 0
+            n == 2 -> (o + 1) % 2
+            else -> (o + 1) % 4
+        }
+        storeGuides(guides.map { if (it.key == key) it.copy(orient = next(it.orient)) else it })
+    }
+
+    fun changeGuideOpacity(v: Float) {
+        guideOpacity = v
+        prefs.guideOpacity = v
+    }
+
+    private fun storeGuides(g: List<GuideSel>) {
+        guides = g
+        prefs.guides = g
+    }
+
+    // -- painting -------------------------------------------------------------------
+
+    /** Opens the painting over [item] (a new one with one empty layer, or the one made before). */
+    fun startPaint(item: MediaItem) {
+        if (item.kind != Kind.IMAGE || paintLoading) return
+        slideshow = false
+        sketchOpen = false
+        paintDocs[item.uri]?.let { paintDoc = if (studio) studioFor(it) else it; screen = Screen.PAINT; return }
+        viewModelScope.launch {
+            paintLoading = true
+            try {
+                val app = getApplication<Application>()
+                // A working copy of at most ~2048 px: sharp on the phone, light on memory.
+                val request = ImageRequest.Builder(app).data(item.uri).size(2048, 2048).allowHardware(false).build()
+                val result = app.imageLoader.execute(request) as? SuccessResult ?: error("can't open the picture")
+                val src = result.image.toBitmap().let {
+                    if (it.config == Bitmap.Config.ARGB_8888 && it.isMutable) it else it.copy(Bitmap.Config.ARGB_8888, true)
+                }
+                val doc = PaintDoc(item.uri, item.name, src)
+                keepDoc(doc)
+                paintDoc = if (studio) studioFor(doc) else doc
+                screen = Screen.PAINT
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "Can't paint on this picture: " + e.message
+            } finally {
+                paintLoading = false
+            }
+        }
+    }
+
+    private fun keepDoc(doc: PaintDoc) {
+        val kept = LinkedHashMap(paintDocs)
+        while (kept.size >= 6) kept.remove(kept.keys.first())
+        kept[doc.uri] = doc
+        paintDocs = kept
+    }
+
+    /**
+     * ◧ Studio, as the desktop's: a blank canvas in the canvas blue-grey, the picture's size,
+     * beside the picture - paint what you see. Stays on from picture to picture.
+     */
+    var studio by mutableStateOf(false)
+        private set
+
+    /** Studio: the picture shown beside the study; off gives the study the whole screen. */
+    var studioRefShown by mutableStateOf(true)
+
+    fun toggleStudio() {
+        val d = paintDoc ?: return
+        if (d.isStudio) {
+            studio = false
+            d.base?.let { paintDoc = it }
+            return
+        }
+        if (d.isSketch) { message = "Studio paints from a picture: open one and Paint"; return }
+        studio = true
+        paintDoc = studioFor(d)
+    }
+
+    /** The Studio canvas for the painting [d] (made once, kept like the paintings). */
+    private fun studioFor(d: PaintDoc): PaintDoc {
+        val key = Uri.parse("ova-studio://study?of=" + Uri.encode(d.uri.toString()))
+        paintDocs[key]?.let { return it }
+        val canvas = Bitmap.createBitmap(d.width, d.height, Bitmap.Config.ARGB_8888)
+        canvas.eraseColor(0xFF96A0AF.toInt())
+        val doc = PaintDoc(key, "Study of " + d.name.substringBeforeLast('.') + ".png", canvas, reference = d.source, base = d)
+        keepDoc(doc)
+        return doc
+    }
+
+    // -- ✂ crop ----------------------------------------------------------------------
+
+    /** The picture being cropped (the crop screen). */
+    var cropItem by mutableStateOf<MediaItem?>(null)
+        private set
+
+    fun startCrop(item: MediaItem) {
+        if (item.kind != Kind.IMAGE) return
+        slideshow = false
+        cropItem = item
+        screen = Screen.CROP
+    }
+
+    /**
+     * What is inside [frame] (fractions of the picture as shown, turned as its EXIF says) saved
+     * at full size as a new picture in Pictures/Ova Viewer: PNG stays PNG, the rest JPEG 95.
+     */
+    fun saveCrop(item: MediaItem, frame: androidx.compose.ui.geometry.Rect) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            message = runCatching {
+                withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val png = item.name.endsWith(".png", true) || item.name.endsWith(".webp", true)
+                    val src = android.graphics.ImageDecoder.createSource(app.contentResolver, item.uri)
+                    val bmp = android.graphics.ImageDecoder.decodeBitmap(src) { dec, info, _ ->
+                        val w = info.size.width; val h = info.size.height
+                        dec.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                        // a very big picture: at most ~64 Mpx decoded, the crop taken from that
+                        val scale = kotlin.math.min(1.0, kotlin.math.sqrt(64e6 / (w.toDouble() * h)))
+                        val tw = (w * scale).toInt().coerceAtLeast(1); val th = (h * scale).toInt().coerceAtLeast(1)
+                        if (scale < 1.0) dec.setTargetSize(tw, th)
+                        dec.crop = android.graphics.Rect(
+                            (frame.left * tw).toInt().coerceIn(0, tw - 1), (frame.top * th).toInt().coerceIn(0, th - 1),
+                            (frame.right * tw).toInt().coerceIn(1, tw), (frame.bottom * th).toInt().coerceIn(1, th),
+                        )
+                    }
+                    val base = item.name.substringBeforeLast('.')
+                    val fileName = "${base}_crop_${System.currentTimeMillis() / 1000}." + if (png) "png" else "jpg"
+                    val resolver = app.contentResolver
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                        put(android.provider.MediaStore.Images.Media.MIME_TYPE, if (png) "image/png" else "image/jpeg")
+                        put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Ova Viewer")
+                        put(android.provider.MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                    val uri = resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: error("can't create the file")
+                    resolver.openOutputStream(uri)?.use {
+                        bmp.compress(if (png) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, if (png) 100 else 95, it)
+                    } ?: error("can't write the file")
+                    values.clear()
+                    values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    val size = "${bmp.width} × ${bmp.height}"
+                    bmp.recycle()
+                    "Cropped ($size): Pictures/Ova Viewer/$fileName"
+                }
+            }.getOrElse { "Can't crop: " + it.message }
+        }
+    }
+
+    /** Sets the brush colour while it is being adjusted (not yet a recent colour). */
+    fun setColour(argb: Int) {
+        brushColour = argb or (0xFF shl 24)
+    }
+
+    /**
+     * A new sketch: a blank canvas in the desktop's blue-grey (#96A0AF, _CANVAS_FILL - lighter
+     * than mid grey and cool, so warm and neutral greys stand apart from it), shaped like the
+     * screen, 2048 px on its long side.
+     */
+    fun newSketch(screenW: Int, screenH: Int) {
+        val long = 2048
+        val (w, h) = if (screenH >= screenW) (long * screenW / screenH.coerceAtLeast(1)) to long
+        else long to (long * screenH / screenW.coerceAtLeast(1))
+        val canvas = Bitmap.createBitmap(w.coerceAtLeast(256), h.coerceAtLeast(256), Bitmap.Config.ARGB_8888)
+        canvas.eraseColor(0xFF96A0AF.toInt())
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US).format(java.util.Date())
+        val doc = PaintDoc(Uri.parse("ova-sketch://$stamp"), "Sketch_$stamp.png", canvas)
+        lastSketch = doc
+        openSketch(doc)
+    }
+
+    fun openSketch(doc: PaintDoc) {
+        slideshow = false
+        sketchOpen = true
+        paintDoc = doc
+        screen = Screen.PAINT
+    }
+
+    fun leavePaint() {
+        screen = if (sketchOpen) Screen.START else Screen.VIEWER
+        sketchOpen = false
+    }
+
+    // -- the texture library -----------------------------------------------------------
+
+    fun refreshTips() {
+        tipFiles = TipLibrary.list(getApplication())
+    }
+
+    /** Paints with [file]'s texture (erasing stays erasing). */
+    fun selectTip(file: java.io.File) {
+        val mode = if (brush.mode == BrushMode.ERASE) BrushMode.ERASE else BrushMode.PAINT
+        brush = brush.copy(tip = BrushTip.TEXTURE, mode = mode, texture = file.path)
+        paintTool = com.ovaviewer.app.paint.PaintTool.FREEHAND   // a brush chosen: freehand again
+    }
+
+    /** The next / previous texture in the library. */
+    fun stepTip(delta: Int) {
+        val all = tipFiles
+        if (all.isEmpty()) return
+        val i = all.indexOfFirst { it.path == brush.texture }
+        selectTip(all[if (i < 0) 0 else (i + delta).mod(all.size)])
+    }
+
+    fun addTips(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val n = TipLibrary.import(getApplication(), uris)
+            refreshTips()
+            message = "Added $n texture" + (if (n == 1) "" else "s")
+        }
+    }
+
+    fun addTipFolder(tree: Uri) {
+        viewModelScope.launch {
+            val n = TipLibrary.importFolder(getApplication(), tree)
+            refreshTips()
+            message = "Added $n texture" + (if (n == 1) "" else "s")
+        }
+    }
+
+    fun removeTip(file: java.io.File) {
+        TipLibrary.remove(file)
+        if (brush.texture == file.path) brush = brush.copy(texture = null, tip = BrushTip.ROUND)
+        refreshTips()
+    }
+
+
+    fun pickColour(argb: Int) {
+        val c = argb or (0xFF shl 24)
+        brushColour = c
+        recentColours = (listOf(c) + recentColours).distinct().take(12)
+    }
+
+    fun savePainting() {
+        val doc = paintDoc ?: return
+        viewModelScope.launch {
+            message = runCatching { doc.saveFlattened(getApplication()) }
+                .fold({ "Saved to $it" }, { "Couldn't save: " + it.message })
+        }
+    }
+
+    fun dropPainting(uri: Uri) {
+        paintDocs = paintDocs - uri
+        if (paintDoc?.uri == uri) paintDoc = null
+    }
+}

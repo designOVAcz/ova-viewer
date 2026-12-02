@@ -291,6 +291,8 @@ def release_documents():
     with _FITZ_LOCK:
         while _FITZ_DOCS:
             _FITZ_DOCS.popitem()[1].close()
+    from random_image_viewer.services import page_render
+    page_render.release('thumbs')           # (its helpers had them open too)
     with _ARCHIVES_LOCK:
         while _ARCHIVES:
             backend, _pages, lock = _ARCHIVES.popitem()[1]
@@ -313,17 +315,11 @@ def _decode_bytes(data, edge):
 def _decode_page(path, n, edge):
     """Page *n* of a PDF / EPUB / CBZ / CBR at thumbnail size."""
     if os.path.splitext(path)[1].lower() in ('.pdf', '.epub'):
-        import pymupdf
-        with _FITZ_LOCK:
-            doc = _fitz_doc(path)
-            if not 0 <= n < doc.page_count:
-                return QImage()
-            page = doc[n]
-            r = page.rect
-            zoom = edge / max(r.width, r.height, 1)
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
-            return QImage(pix.samples, pix.width, pix.height, pix.stride,
-                          QImage.Format_RGB888).copy()
+        # In a helper process: PyMuPDF holds Python's lock for a whole
+        # render, and scanned pages (0.4-0.9 s each) froze the app for
+        # minutes while the grid filled (see page_render).
+        from random_image_viewer.services import page_render
+        return page_render.render_qimage(path, n, 'long', edge, kind='thumbs')
     backend, pages, lock = _archive(path)
     if not 0 <= n < len(pages):
         return QImage()

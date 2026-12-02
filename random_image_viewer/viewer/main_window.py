@@ -970,7 +970,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             painter.drawLine(cx, draw_y, cx, draw_y + zoomed_height)
             painter.drawLine(draw_x, cy, draw_x + zoomed_width, cy)
 
-        if self._comp_grids and self.__dict__.get('_comp_grids_shown', True):
+        if (self._comp_grids and self.__dict__.get('_comp_grids_shown', True)
+                and not self._guides_off_for_video()):
             from random_image_viewer.drawing import comp_grids
             grids = list(self._comp_grids.items())
             points = self.__dict__.get('_grid_points') or {}
@@ -992,9 +993,16 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     _GRID_HANDLE_R = 7          # px: the handle's radius ...
     _GRID_HANDLE_GRAB = 13      # ... and how near grabs it
 
+    def _guides_off_for_video(self):
+        """A video (or music) shown: the ▦ grids and the ∴ / ✛ point grids
+        stay off it, though on (their buttons keep their state, and they are
+        back on the next picture). The crosshair still shows."""
+        return is_video_file(self.current_image)
+
     def _grid_handles_on(self):
         win = self.__dict__.get('_grids_window')
         return bool(win is not None and win.isVisible() and self._comp_grids
+                    and not self._guides_off_for_video()
                     and self.__dict__.get('_comp_grids_shown', True)
                     and getattr(self, 'lines_visible', True))
 
@@ -1168,7 +1176,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     def _fixed_overlays_on(self):
         """Something is laid over the finished view: crosshair, ▦ grids, or
         ◧🔒 the clean reference."""
-        return bool(self.crosshair_overlay or self.grid_overlay or self._clean_reference_on())
+        grids = self.grid_overlay and not self._guides_off_for_video()
+        return bool(self.crosshair_overlay or grids or self._clean_reference_on())
 
     def _clean_reference_on(self):
         """◧🔒 Studio keeps the picture clean: effects, blends and anything
@@ -1236,7 +1245,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         Returns a copy with overlays painted, or the original if nothing to draw.
         """
         clean = self._clean_reference_on()
-        if not (self.crosshair_overlay or self.grid_overlay or clean):
+        grids = self.grid_overlay and not self._guides_off_for_video()
+        if not (self.crosshair_overlay or grids or clean):
             return pixmap
         if not getattr(self, 'lines_visible', True) and not clean:
             return pixmap
@@ -3730,6 +3740,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         # a stroke left open by a release the canvas never got (see _StrokeEndWatch)
         self._stroke_end_watch = _StrokeEndWatch(self)
         QApplication.instance().installEventFilter(self._stroke_end_watch)
+        # 🖊 the pen's side button opens right-click menus (✛ cross grid's ...)
+        from random_image_viewer.widgets.pen_menu import PenContextMenu
+        self._pen_context_menu = PenContextMenu(self)
+        QApplication.instance().installEventFilter(self._pen_context_menu)
         self._settle_wanted = {}        # layer id -> (w, h, view) to lay once it rests
         self._settle_job = None
         self._blend_under = None    # Blend: what is under the stroke, as Sample reads it
@@ -4438,6 +4452,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
         self.l_shortcut = QShortcut("L", self)
         self.l_shortcut.activated.connect(lambda: self.layers_btn.toggle())
+        # 👁 H: the selected layer hidden / shown, as its eye in 📚 Layers
+        self.h_shortcut = QShortcut("H", self)
+        self.h_shortcut.activated.connect(self.toggle_active_layer_visible)
 
         self.c_shortcut = QShortcut("C", self)
         self.c_shortcut.activated.connect(lambda: self.crop_btn.toggle())
@@ -4706,6 +4723,15 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.brush_blend_btn.long_pressed.connect(self._show_blend_menu)
         self.brush_blend_btn.wheelEvent = self._blend_wheel
         toolbar.addWidget(self.brush_blend_btn)
+        # 🎨 the brush colour, last in PAINT: a disc of it - click: the colour
+        # picker under it (again: away)
+        self.paint_color_btn = RoundToolButton("", checkable=False)
+        self.paint_color_btn.colour_source = lambda: self.line_color
+        self.paint_color_btn.setToolTip("Brush colour: click for the colour picker under it "
+                                        "(again: put it away)")
+        self.paint_color_btn.clicked.connect(
+            lambda: self.choose_line_color(anchor=self.paint_color_btn))
+        toolbar.addWidget(self.paint_color_btn)
         self._update_brush_button()
         self._update_brush_mode_button()
         add_spacer(4)
@@ -5038,7 +5064,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             # snap - all round, one size
             ("PAINT", [
                 'free_draw_tool_btn', 'brush_mode_btn', 'brush_blend_btn', 'brush_size_widget',
-                'color_snap_btn',
+                'color_snap_btn', 'paint_color_btn',
             ]),
             ("DRAW", [
                 'line_tool_btn', 'hline_tool_btn', 'free_line_tool_btn', 'polyline_btn',
@@ -11213,6 +11239,18 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self._update_layer_badge()
         self._redraw_layers()
 
+    def toggle_active_layer_visible(self):
+        """👁 H: the selected layer hidden, or shown again - its eye in 📚
+        Layers follows."""
+        layer = self.active_layer
+        if layer is None:
+            return
+        self.set_layer_visible(layer, not layer.visible)
+        self._refresh_layer_window()
+        self.status.showMessage(
+            f"👁 {layer.name}: " + ("shown" if layer.visible
+                                   else "hidden (H shows it again; painting on it stays unseen)"), 3000)
+
     def set_layer_opacity(self, value):
         self.active_layer.opacity = value
         self._update_layer_badge()
@@ -15853,13 +15891,16 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if win is not None:
             win.show_opacity(round(value * 100 / 255))     # the 🖌 panel's twin
 
-    def choose_line_color(self):
+    def choose_line_color(self, anchor=None):
         """Drop the inline colour picker under the colour button.
 
         The platform dialog is modal and hides the picture behind it, which is
         no use when the colour you want is a response to what you are looking
         at. This one previews live onto the canvas as you drag, and offers the
         colours already snapped from images as one-click swatches.
+
+        *anchor* (🎨 in PAINT): opened centred under that button instead -
+        not where it was left pinned; docked, it stays on its edge.
         """
         popup = getattr(self, '_color_popup', None)
         if popup is None:
@@ -15872,6 +15913,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             popup.second_picked.connect(self.set_second_color)
             popup.set_anchor(getattr(self, 'line_color_btn', None))
             popup.drag_finished.connect(lambda: self._dock_dragged('color'))
+            popup.snap_hook = self._color_snap_to_paint
             self._color_popup = popup
         # The button toggles: a second click puts the picker away again.
         if popup.isVisible():
@@ -15881,13 +15923,80 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             return
         self._sync_color_popup(force=True)
         popup.adjustSize()
+        popup.set_anchor(anchor if anchor is not None else getattr(self, 'line_color_btn', None))
+        if anchor is not None:
+            # 🎨 in PAINT: under it, out of the dock (left there, it opened
+            # on the window's edge, away from the button) - pinned, so a
+            # stroke does not click it away; the button puts it away again
+            state = self._dock_state()
+            if state.get('color'):
+                state['color'] = False
+                self._save_dock_state()
+            self._place_color_popup(popup, anchor, None, centred=True)
+            under = self._color_under_paint(popup, 0)
+            if under is not None and anchor is self.__dict__.get('paint_color_btn'):
+                popup.move(under)
+                self._color_on_paint = 0    # 🧲 stuck under PAINT, centred: follows it
+            popup.show()
+            popup.set_pinned(True)
+            self._color_popup_pos = popup.pos()
+            popup.raise_()
+            self._dock_place()          # (the docks close up where it was)
+            return
         self._place_color_popup(popup, getattr(self, 'line_color_btn', None),
                                 getattr(self, '_color_popup_pos', None))
+        if self._color_on_paint is not None and not self._dock_state().get('color'):
+            under = self._color_under_paint(popup, self._color_on_paint)
+            if under is not None:
+                popup.move(under)           # 🧲 left stuck under PAINT: back there
         popup.show()
         if self._dock_state().get('color'):
             popup.set_pinned(True)      # docked: it stays open on the edge
             self._dock_place()
         popup.raise_()
+
+    # 🧲 The colour picker stuck under 🖌 PAINT: its x offset from centred
+    # under it (None: not stuck). Dragged near PAINT's bottom edge it snaps
+    # there - lined up with PAINT's left edge, middle or right edge when
+    # near them - and, let go there, follows PAINT (window moved or resized).
+    _color_on_paint = None
+    _COLOR_SNAP = 14            # px
+
+    def _color_under_paint(self, popup, dx):
+        """Where *popup* (top-left, global) sits under PAINT with offset *dx*
+        from centred; None when PAINT is not shown."""
+        paint = getattr(self, '_panel_by_key', {}).get('PAINT')
+        if paint is None or not paint.isVisible():
+            return None
+        top_left = paint.mapToGlobal(QPoint(0, 0))
+        return QPoint(top_left.x() + (paint.width() - popup.width()) // 2 + int(dx),
+                      top_left.y() + paint.height())     # (touching: no gap)
+
+    def _color_snap_to_paint(self, pos):
+        """The picker dragged to *pos* (global top-left; None: Shift held, no
+        snapping): pulled under PAINT when near its bottom edge."""
+        popup = self.__dict__.get('_color_popup')
+        if popup is None:
+            return pos
+        popup._paint_snap = None
+        if pos is None:
+            return pos
+        home = self._color_under_paint(popup, 0)
+        if home is None:
+            return pos
+        paint = self._panel_by_key['PAINT']
+        left = paint.mapToGlobal(QPoint(0, 0)).x()
+        snap = self._COLOR_SNAP
+        overlaps = pos.x() < left + paint.width() and pos.x() + popup.width() > left
+        if not overlaps or abs(pos.y() - home.y()) > snap:
+            return pos
+        dx = pos.x() - home.x()
+        for want in (0, left - home.x(), left + paint.width() - popup.width() - home.x()):
+            if abs(dx - want) <= snap:      # centred, left edges, right edges lined up
+                dx = want
+                break
+        popup._paint_snap = dx
+        return QPoint(home.x() + dx, home.y())
 
     def _show_color_box_for_painting(self, always=False):
         """Free draw picked up: open the colour picker beside it, pinned so
@@ -16104,8 +16213,27 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 pos = targets.get(name)
                 if pos is not None and window.isVisible() and window.pos() != pos:
                     window.move(pos)
+            self._color_follow_paint()
         finally:
             self._dock_moving = False
+
+    def _color_follow_paint(self):
+        """The picker, 🧲 stuck under PAINT, moved back under it (PAINT moved,
+        dragged or resized)."""
+        popup = self.__dict__.get('_color_popup')
+        if (self._color_on_paint is None or popup is None or not popup.isVisible()
+                or self._dock_state().get('color')):
+            return
+        under = self._color_under_paint(popup, self._color_on_paint)
+        if under is None or popup.pos() == under:
+            return
+        was = self.__dict__.get('_dock_moving', False)
+        self._dock_moving = True        # (our move: not the picker dragged by hand)
+        try:
+            popup.move(under)
+            self._color_popup_pos = under
+        finally:
+            self._dock_moving = was
 
     def _dock_place_soon(self):
         if not getattr(self, '_dock_pending', False):
@@ -16208,6 +16336,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         state = self._dock_state()
         was = state.get(name)
         side = self._dock_side_for(window)
+        if name == 'color':
+            # 🧲 let go snapped under PAINT: stuck there (not docked) - else loose
+            self._color_on_paint = getattr(window, '_paint_snap', None)
+            window._paint_snap = None
+            if self._color_on_paint is not None:
+                side = None
         state[name] = side or False
         title = self._DOCK_TITLES[name]
         if side:
@@ -16243,6 +16377,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if popup is not None and popup.isVisible():
             popup.hide()
         self._color_popup_pos = self._brush_window_pos = self._layer_window_pos = None
+        self._color_on_paint = None         # (docked again: no longer stuck under PAINT)
 
     def _dock_event(self, obj, event):
         """From eventFilter: something the dock lines up with changed."""
@@ -16257,7 +16392,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                         and obj.frameGeometry().contains(QCursor.pos())):
                     self._dock_hint(obj)        # being dragged: the dock zone it is over
             elif event.type() == QEvent.Move and QApplication.mouseButtons() & Qt.LeftButton:
-                pass        # a canvas panel being dragged: the dock follows when it is dropped
+                # a canvas panel being dragged: the dock follows when it is
+                # dropped - but a picker 🧲 stuck under PAINT rides along now,
+                # as panels stuck to PAINT do
+                if obj is getattr(self, '_panel_by_key', {}).get('PAINT'):
+                    self._color_follow_paint()
             else:
                 self._dock_place_soon()
 
@@ -16269,13 +16408,21 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         return [c for row in getattr(self, 'snapped_rows', []) for c in row]
 
     @staticmethod
-    def _place_color_popup(popup, btn, pinned_pos):
-        """Put a colour picker under *btn*, kept on its screen."""
+    def _place_color_popup(popup, btn, pinned_pos, centred=False):
+        """Put a colour picker under *btn* (*centred* on it, else from its
+        left edge), kept on its screen."""
         if popup.is_pinned() and pinned_pos is not None:
             # A pinned picker comes back exactly where you left it.
             popup.move(pinned_pos)
         elif btn is not None:
-            target = btn.mapToGlobal(QPoint(0, btn.height() + 4))
+            below = btn.height() + 4
+            if centred:
+                # (🎨 in PAINT: under the panel it sits in, clear of its edge)
+                panel = btn.parentWidget().parentWidget() if btn.parentWidget() is not None else None
+                if panel is not None and type(panel).__name__ == 'FloatingPanel':
+                    below = btn.mapFrom(panel, QPoint(0, panel.height())).y() + 4
+            x0 = (btn.width() - popup.width()) // 2 if centred else 0
+            target = btn.mapToGlobal(QPoint(x0, below))
             try:
                 from PySide6.QtGui import QGuiApplication
                 screen = QGuiApplication.screenAt(target) or QGuiApplication.primaryScreen()
@@ -16294,9 +16441,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         new palette entries all change colour behind its back, and a picker
         left open on the canvas has to keep showing the truth.
         """
-        knob = self.__dict__.get('_jitter_knob')
-        if knob is not None:
-            knob.update()           # 🎲 its disc is the brush colour
+        for knob in (self.__dict__.get('_jitter_knob'), self.__dict__.get('paint_color_btn')):
+            if knob is not None:
+                knob.update()       # 🎲 / 🎨 their disc is the brush colour
         if self._canvas_popup is not None and self._canvas_popup.isVisible():
             self._canvas_popup.set_palette_colors(self._snapped_colors())
         popup = getattr(self, '_color_popup', None)
@@ -16316,9 +16463,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self.edge_color = QColor(color.red(), color.green(), color.blue())
             # Update button background to show selected color
             self.line_color_btn.setStyleSheet(f"QToolButton {{ background-color: {self.line_color.name()}; border: 1px solid #666; }}")
-            knob = self.__dict__.get('_jitter_knob')
-            if knob is not None:
-                knob.update()           # 🎲 its disc is the brush colour
+            for knob in (self.__dict__.get('_jitter_knob'), self.__dict__.get('paint_color_btn')):
+                if knob is not None:
+                    knob.update()       # 🎲 / 🎨 their disc is the brush colour
             # Clear LUT cache since line appearance changed
             if hasattr(self, '_lut_process_cache'):
                 self._lut_process_cache.clear()
@@ -18375,6 +18522,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         (canvas / label coordinates)."""
         if not (getattr(self, 'lines_visible', True) and self.current_image):
             return
+        if self._guides_off_for_video():
+            return
         if self.dot_grid:
             self._paint_point_grid(painter, self.dot_grid_spacing(), self._DOT_GRID_COLOUR, 0)
         if self.cross_grid:
@@ -18473,7 +18622,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
     def _crosses_exported(self):
         """✛ shows, so what is saved or copied has it too."""
-        return bool(self.current_image and self.cross_grid and getattr(self, 'lines_visible', True))
+        return bool(self.current_image and self.cross_grid and getattr(self, 'lines_visible', True)
+                    and not self._guides_off_for_video())
 
     def _export_crosses(self, image, rect, k):
         """The ✛ crosses onto *image* (*rect* of the sheet at *k* times, see
@@ -18800,9 +18950,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self._sync_grid_button()
         self._refresh_grid_view()       # ▦ the vanishing points' handles come / go with it
 
-    # Mid grey: dark and light strokes both read against it, which is why it
-    # is the traditional ground for a sketch.
-    _CANVAS_FILL = (128, 128, 128)
+    # A light blue-grey (#96A0AF): dark and light strokes both read against
+    # it, as on the traditional mid grey - but a neutral grey picked or
+    # mixed from a photo no longer melts into it, the cool ground sets warm
+    # and neutral greys apart. Studio's canvas, a new sketch, the canvas
+    # under a picture and a new Canvas layer all start on it.
+    _CANVAS_FILL = (150, 160, 175)
 
     def _insert_canvas_into_playlist(self, path):
         """Show a new canvas without replacing what you were browsing.
@@ -23829,6 +23982,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         grid = getattr(self, '_thumb_grid', None)
         if grid is not None:
             grid.shutdown()
+        from random_image_viewer.services import page_render
+        page_render.shutdown()                  # the PDF page helpers stop too
         super().closeEvent(event)
 
     # -- 🛟 not losing a painting (services/safety) -------------------------
@@ -24878,7 +25033,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if total and done < total:
             self.status.showMessage(f"Thumbnails {done * 100 // total}%  ({done}/{total})")
         else:
-            self.status.showMessage(f"Thumbnails ready · {len(self.images)} items", 3000)
+            # (what the grid shows: a PDF's / comic's pages are its items, and
+            # the file list is empty then - it said "0 items")
+            grid = self.__dict__.get('_thumb_grid')
+            count = len(getattr(grid, '_items', None) or self.images)
+            self.status.showMessage(f"Thumbnails ready · {count} items", 3000)
 
     def _grid_show_file_types(self):
         if self.type_filter_btn.isChecked():

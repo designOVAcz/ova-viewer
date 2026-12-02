@@ -240,7 +240,15 @@ class _Header(QLabel):
 
     def mouseMoveEvent(self, event):
         if self._offset is not None and (event.buttons() & Qt.LeftButton):
-            self._window.move(event.globalPosition().toPoint() - self._offset)
+            pos = event.globalPosition().toPoint() - self._offset
+            # 🧲 the app may pull it onto a panel (snap_hook(pos) -> pos;
+            # Shift: no snapping)
+            hook = getattr(self._window, 'snap_hook', None)
+            if hook is not None and not (event.modifiers() & Qt.ShiftModifier):
+                pos = hook(pos)
+            elif hook is not None:
+                hook(None)          # (not snapped)
+            self._window.move(pos)
             if not self._moved:
                 self._moved = True
                 self.dragged.emit()

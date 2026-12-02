@@ -111,6 +111,8 @@ class PdfDocument:
 
         # Render synchronously (first display of this page)
         path = self._do_render(page_num)
+        if not path:
+            return None             # (failed: tried again next time, not cached)
 
         with self._lock:
             self._cache[page_num] = path
@@ -142,25 +144,12 @@ class PdfDocument:
             if self._hires_key == cache_key and self._hires_img is not None:
                 return self._hires_img
 
-        import pymupdf as fitz
-        from PySide6.QtGui import QImage
-
-        with self._fitz_lock:
-            page = self._doc.load_page(page_num)
-            rect = page.rect
-            page_long_edge_pt = max(rect.width, rect.height)
-            if page_long_edge_pt <= 0:
-                return None
-            # Points → pixels at 72 DPI baseline; choose a zoom so the rendered
-            # long edge lands on the requested target.
-            zoom = target / page_long_edge_pt
-            mat = fitz.Matrix(zoom, zoom)
-            pix = page.get_pixmap(matrix=mat, alpha=False)
-            # Build a QImage that owns its own copy of the samples buffer so it
-            # stays valid after the fitz pixmap is freed.
-            fmt = QImage.Format.Format_RGB888
-            img = QImage(pix.samples, pix.width, pix.height,
-                         pix.stride, fmt).copy()
+        # The long edge on the target, in a helper process (see page_render:
+        # rendered here, PyMuPDF held Python's lock throughout).
+        from random_image_viewer.services import page_render
+        img = page_render.render_qimage(self.pdf_path, page_num, 'long', target)
+        if img.isNull():
+            return None
 
         with self._lock:
             self._hires_key = cache_key
@@ -189,25 +178,16 @@ class PdfDocument:
             if self._hires_key == cache_key and self._hires_img is not None:
                 return self._hires_img
 
-        import pymupdf as fitz
         from PySide6.QtGui import QImage, QPainter
         from PySide6.QtCore import Qt
+        from random_image_viewer.services import page_render
 
         page_imgs = []
         for offset in range(count):
             pn = start_page + offset
             if pn >= self.page_count:
                 break
-            with self._fitz_lock:
-                page = self._doc.load_page(pn)
-                rect = page.rect
-                if rect.height <= 0:
-                    continue
-                zoom = target_height / rect.height
-                mat = fitz.Matrix(zoom, zoom)
-                pix = page.get_pixmap(matrix=mat, alpha=False)
-                img = QImage(pix.samples, pix.width, pix.height,
-                             pix.stride, QImage.Format.Format_RGB888).copy()
+            img = page_render.render_qimage(self.pdf_path, pn, 'height', target_height)
             if not img.isNull():
                 page_imgs.append(img)
 
@@ -369,41 +349,31 @@ class PdfDocument:
                 self._doc.close()
         except Exception:
             pass
+        from random_image_viewer.services import page_render
+        page_render.forget(self.pdf_path)      # (the helper lets go of the file too)
 
     # ── internal ────────────────────────────────────────────────
 
     def _do_render(self, page_num):
-        import pymupdf as fitz
-        # PyMuPDF is not thread-safe — serialize document access so that
-        # the main thread (synchronous renders) and the prefetch worker
-        # never touch self._doc concurrently.
-        with self._fitz_lock:
-            page = self._doc.load_page(page_num)
-            rect = page.rect
-            page_long_edge_pt = max(rect.width, rect.height)
-            # Start with the file-level adaptive zoom, then clamp so the
-            # rendered pixmap never exceeds _MAX_RENDER_LONG_EDGE on its
-            # longest side. This keeps comic-book / scanned PDFs (whose
-            # native pages are already thousands of points wide) from
-            # producing 100+ megapixel pixmaps that hang the UI.
-            zoom = self._zoom
-            if page_long_edge_pt > 0:
-                max_zoom = _MAX_RENDER_LONG_EDGE / page_long_edge_pt
-                if max_zoom < zoom:
-                    zoom = max_zoom
-            mat = fitz.Matrix(zoom, zoom)
-            pix = page.get_pixmap(matrix=mat, alpha=False)
-            out_path = os.path.join(
-                self._temp_dir, f"page_{page_num + 1:04d}.jpg")
-            pix.save(out_path, jpg_quality=85)
-        return out_path
+        # The file-level adaptive zoom, clamped so the page never exceeds
+        # _MAX_RENDER_LONG_EDGE on its longest side (comic-book / scanned
+        # PDFs whose pages are thousands of points wide made 100+ megapixel
+        # pixmaps). Rendered and saved in a helper process (see page_render:
+        # here PyMuPDF held Python's lock for the whole render - the window
+        # froze, and the grid's thumbnails starved it for minutes). The one
+        # 'view' helper renders one page at a time, so the prefetch thread
+        # and the page shown never touch a document together.
+        from random_image_viewer.services import page_render
+        out_path = os.path.join(self._temp_dir, f"page_{page_num + 1:04d}.jpg")
+        return page_render.render_jpeg(self.pdf_path, page_num, 'zoom', self._zoom,
+                                       _MAX_RENDER_LONG_EDGE, out_path)
 
     def _prefetch_one(self, page_num):
         try:
             path = self._do_render(page_num)
             with self._lock:
                 self._prefetch_pending.discard(page_num)
-                if page_num not in self._cache:
+                if path and page_num not in self._cache:
                     self._cache[page_num] = path
                     self._cache.move_to_end(page_num)
                     self._evict()

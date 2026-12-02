@@ -42,7 +42,11 @@ class ScrubKnob(QWidget):
     started = Signal()                  # a drag began (show its preview)
 
     D = 34                              # the knob's diameter
-    ARROWS = 11                         # room each side for ‹ ›
+    # Room each side: as a round button's (RoundToolButton: D + 4 wide), so
+    # the gaps in PAINT come out even. The ‹ › shown on hover sit just inside
+    # the rim - they had 11 px each side of their own, and the two knobs
+    # stood twice as far apart as the buttons.
+    ARROWS = 2
 
     def __init__(self, title, minimum, maximum, value=0.0, rate=1.0, step=1.0, parent=None):
         super().__init__(parent)
@@ -183,7 +187,7 @@ class ScrubKnob(QWidget):
             pen.setJoinStyle(Qt.RoundJoin)
             p.setPen(pen)
             cy = rect.center().y()
-            for x, d in ((self.ARROWS / 2.0 + 1, 1), (self.width() - self.ARROWS / 2.0 - 1, -1)):
+            for x, d in ((rect.left() + 4.5, 1), (rect.right() - 4.5, -1)):
                 p.drawPolyline([QPointF(x + 2 * d, cy - 3.5), QPointF(x - 1.5 * d, cy),
                                 QPointF(x + 2 * d, cy + 3.5)])
         p.end()
@@ -252,6 +256,7 @@ class RoundToolButton(QToolButton):
         super().__init__(parent)
         self.symbol = symbol
         self.image = None           # a QPixmap / QImage shown instead of the symbol
+        self.colour_source = None   # () -> QColor: a disc of that colour instead (🎨 in PAINT)
         self.sticky = sticky
         self.was_on = False         # (sticky) on already when last clicked
         self.setCheckable(checkable)
@@ -340,7 +345,16 @@ class RoundToolButton(QToolButton):
         p.setPen(QPen(self.ACCENT, 2) if on else QPen(RIM, 1))
         p.setBrush(FACE_HOT if (hot or on) else FACE)
         p.drawEllipse(rect.adjusted(1, 1, -1, -1) if on else rect)
-        if self.image is not None:
+        colour = self.colour_source() if self.colour_source is not None else None
+        if colour is not None:
+            # the colour itself, opaque, in a thin dark ring so white and
+            # the disc's own grey still read as a swatch
+            c = QColor(colour)
+            c.setAlpha(255)
+            p.setPen(QPen(QColor(0, 0, 0, 140), 1))
+            p.setBrush(c)
+            p.drawEllipse(rect.adjusted(5, 5, -5, -5))
+        elif self.image is not None:
             img = self.image
             dpr = img.devicePixelRatio() or 1.0
             w, h = img.width() / dpr, img.height() / dpr

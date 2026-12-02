@@ -72,6 +72,8 @@ class EpubDocument:
                 return self._cache[page_num]
 
         path = self._do_render(page_num)
+        if not path:
+            return None             # (failed: tried again next time, not cached)
 
         with self._lock:
             self._cache[page_num] = path
@@ -98,24 +100,26 @@ class EpubDocument:
             self._doc.close()
         except Exception:
             pass
+        from random_image_viewer.services import page_render
+        page_render.forget(self.epub_path)     # (the helper lets go of the file too)
 
     # ── internal ────────────────────────────────────────────────
 
     def _do_render(self, page_num):
-        import pymupdf as fitz
-        page = self._doc.load_page(page_num)
-        mat = fitz.Matrix(self._zoom, self._zoom)
-        pix = page.get_pixmap(matrix=mat, alpha=False)
+        # In the 'view' helper process (see services/page_render): rendered
+        # here, PyMuPDF held Python's lock for the whole page - and the two
+        # prefetch threads shared one document unguarded.
+        from random_image_viewer.services import page_render
         out_path = os.path.join(self._temp_dir, f"page_{page_num + 1:04d}.jpg")
-        pix.save(out_path, jpg_quality=92)
-        return out_path
+        return page_render.render_jpeg(self.epub_path, page_num, 'zoom', self._zoom, None,
+                                       out_path, quality=92)
 
     def _prefetch_one(self, page_num):
         try:
             path = self._do_render(page_num)
             with self._lock:
                 self._prefetch_pending.discard(page_num)
-                if page_num not in self._cache:
+                if path and page_num not in self._cache:
                     self._cache[page_num] = path
                     self._cache.move_to_end(page_num)
                     self._evict()
