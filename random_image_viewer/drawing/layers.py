@@ -56,6 +56,10 @@ class Layer:
         # the paint lit as relief - bristle grooves, raised edges.
         self.impasto = None
         self.impasto_lit = None     # (key, image): the last lit image, see _impasto_layer
+        # 📸 A snapshot of 🎨 color groups / 🧩 object groups keeps their
+        # numbered colours: [(title, [hex, ...])], shown in the 💉 Palette
+        # panel for as long as the layer is there (the effect off or not).
+        self.palette = []
         # A canvas layer: a sheet of paper (this colour) over the picture,
         # under the layer's own marks. None: a plain, see-through layer.
         self.fill = None

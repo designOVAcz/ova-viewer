@@ -669,6 +669,8 @@ class ImageLabel(QLabel):
         player = QMediaPlayer(self)
         sink = QVideoSink(self)
         audio = QAudioOutput(self)
+        from random_image_viewer.services.audio_follow import follow_default
+        follow_default(audio)       # 🔊 Windows switched to Bluetooth: the sound goes along
 
         player.setVideoOutput(sink)
         player.setAudioOutput(audio)
@@ -725,6 +727,8 @@ class ImageLabel(QLabel):
         from PySide6.QtCore import QUrl
         dub_player = QMediaPlayer(self)
         dub_audio = QAudioOutput(self)
+        from random_image_viewer.services.audio_follow import follow_default
+        follow_default(dub_audio)
         dub_player.setAudioOutput(dub_audio)
         dub_audio.setVolume(video_audio.volume())
         dub_audio.setMuted(video_audio.isMuted())
@@ -1035,30 +1039,19 @@ class ImageLabel(QLabel):
                 new_zoom = max(self.zoom_factor / 1.1, self.min_zoom)
 
             if new_zoom != self.zoom_factor:
-                # Calculate zoom center point
-                if new_zoom > old_zoom:  # Zooming in
-                    # Adjust pan offset to keep mouse position centered
-                    zoom_ratio = new_zoom / old_zoom
-                    widget_center_x = self.width() / 2
-                    widget_center_y = self.height() / 2
-
-                    # Calculate offset from center
-                    offset_from_center_x = mouse_pos.x() - widget_center_x
-                    offset_from_center_y = mouse_pos.y() - widget_center_y
-
-                    # Adjust pan to keep point under mouse
-                    self.pan_offset_x = self.pan_offset_x * zoom_ratio - offset_from_center_x * (zoom_ratio - 1)
-                    self.pan_offset_y = self.pan_offset_y * zoom_ratio - offset_from_center_y * (zoom_ratio - 1)
-                else:  # Zooming out
-                    zoom_ratio = new_zoom / old_zoom
-                    self.pan_offset_x *= zoom_ratio
-                    self.pan_offset_y *= zoom_ratio
-
                 # Zooming out stops once at the fit (100 %), so it is easy to
                 # land on; the next step goes smaller - the picture as a
                 # thumbnail, down to min_zoom.
                 if old_zoom > 1.0 > new_zoom:
                     new_zoom = 1.0
+                # In and out alike, the point under the pointer stays put.
+                # (Zooming out used to scale about the middle of the view, so
+                # a picture panned to one side slid back to the centre.)
+                zoom_ratio = new_zoom / old_zoom
+                offset_from_center_x = mouse_pos.x() - self.width() / 2
+                offset_from_center_y = mouse_pos.y() - self.height() / 2
+                self.pan_offset_x = self.pan_offset_x * zoom_ratio - offset_from_center_x * (zoom_ratio - 1)
+                self.pan_offset_y = self.pan_offset_y * zoom_ratio - offset_from_center_y * (zoom_ratio - 1)
                 self.zoom_factor = new_zoom
 
                 # At the fit or smaller the picture sits centred - except in
@@ -2063,19 +2056,22 @@ class ImageLabel(QLabel):
 
         super().mouseReleaseEvent(event)
 
-    def show_context_menu(self, pos):
-        """Show context menu with image and zoom options"""
+    def show_context_menu(self, pos, at_global=None):
+        """Show context menu with image and zoom options. *at_global*: a
+        screen point - the ☰ button in the status bar opens it there, at
+        any zoom (the right button pans then)."""
         if not self.parent_viewer:
             return
 
-        # Hide context menu when zoomed in to avoid interfering with panning
-        if hasattr(self, 'zoom_factor') and self.zoom_factor > 1.0:
-            return
-        # ◧ Studio pans with the right button at any zoom: after a drag, no
-        # menu; a plain right click still opens it.
-        dragged, self._right_dragged = getattr(self, '_right_dragged', False), False
-        if dragged and self._studio_pan():
-            return
+        if at_global is None:
+            # Hide context menu when zoomed in to avoid interfering with panning
+            if hasattr(self, 'zoom_factor') and self.zoom_factor > 1.0:
+                return
+            # ◧ Studio pans with the right button at any zoom: after a drag, no
+            # menu; a plain right click still opens it.
+            dragged, self._right_dragged = getattr(self, '_right_dragged', False), False
+            if dragged and self._studio_pan():
+                return
 
         menu = QMenu(self)
 
@@ -2176,6 +2172,15 @@ class ImageLabel(QLabel):
             swatch_action.toggled.connect(self.parent_viewer.toggle_colour_swatch)
             menu.addAction(swatch_action)
 
+        # --- 🎞 A video / GIF frame as a picture to paint on ---
+        if hasattr(self.parent_viewer, 'paint_over_frame') and self.parent_viewer._showing_moving():
+            frame_action = QAction("🎞 Paint over this frame (as a picture)", self)
+            frame_action.setToolTip("Paused, the frame at full size opened as a picture after the "
+                                    "video - every tool and panel work on it; back one to the video")
+            frame_action.triggered.connect(lambda: self.parent_viewer.paint_over_frame())
+            menu.addAction(frame_action)
+            menu.addSeparator()
+
         # --- 💼 Ova projects: the painting saved to carry on with later ---
         if hasattr(self.parent_viewer, 'save_project'):
             save_action = QAction("💼 Save project (.ova)…\tCtrl+S", self)
@@ -2272,6 +2277,17 @@ class ImageLabel(QLabel):
             menu.addAction(gamma_action)
 
         # Show the menu
+        if at_global is not None:
+            # (☰ in the status bar: the menu opens upward, its bottom-right
+            # corner at the button, kept on the screen)
+            hint = menu.sizeHint()
+            at = QPoint(at_global.x() - hint.width(), at_global.y() - hint.height())
+            screen = QApplication.screenAt(at_global) or self.screen()
+            area = screen.availableGeometry()
+            at.setX(max(area.left(), min(at.x(), area.right() - hint.width())))
+            at.setY(max(area.top(), min(at.y(), area.bottom() - hint.height())))
+            menu.exec(at)
+            return
         menu.exec(self.mapToGlobal(pos))
 
     def reset_zoom(self):

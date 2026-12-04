@@ -19,7 +19,7 @@ Signals:
     drag_finished()      — dropped after a drag (it may dock: see the main window)
 """
 
-from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel,
+from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QGridLayout, QLabel,
                                 QToolButton, QSizePolicy, QSizeGrip, QSpinBox)
 from PySide6.QtCore import Qt, Signal
 from random_image_viewer.widgets.title_drag import on_title_row
@@ -54,7 +54,7 @@ class SnappedPaletteWindow(QWidget):
 
     SWATCH_W = 18      # minimum width for a swatch
     SWATCH_H = 24      # minimum height for a swatch
-    PER_LINE = 10      # swatches side by side at most; more wrap to a new line
+    PER_LINE = 8       # swatches side by side at most, every row (values, groups too); more wrap to a new line
     DEFAULT_W = 260    # initial panel width
     DEFAULT_H = 140    # initial panel height
     MIN_W = 160
@@ -144,7 +144,8 @@ class SnappedPaletteWindow(QWidget):
         inner.addLayout(values_head)
         self._values_row = QWidget()
         self._values_row.setStyleSheet("background: transparent;")
-        self._values_layout = QHBoxLayout(self._values_row)
+        # (a grid: at most PER_LINE side by side, 9 and 10 on a second line)
+        self._values_layout = QGridLayout(self._values_row)
         self._values_layout.setContentsMargins(0, 0, 0, 0)
         self._values_layout.setSpacing(2)
         inner.addWidget(self._values_row, 0)
@@ -176,6 +177,7 @@ class SnappedPaletteWindow(QWidget):
             "QLabel { color: #888; font-size: 8pt; padding: 2px 4px;"
             " background: transparent; font-style: italic; }"
         )
+        self._empty_label.setWordWrap(True)     # (one line, it held the panel wide - a narrow one cut it off)
         inner.addWidget(self._empty_label)
 
         # ── Bottom: resize grip on the right ──
@@ -249,6 +251,21 @@ class SnappedPaletteWindow(QWidget):
         self._empty_label.setVisible(not non_empty)
         self._rows_container.setVisible(non_empty)
         # NOTE: do not call adjustSize() — preserve the user's resized window
+        self._fit_min_width()
+
+    def _fit_min_width(self):
+        """The panel can be made as narrow as its swatches allow, no
+        narrower: below that (MIN_W alone) the right-hand swatches were cut
+        off. Wider than that, it stays as you sized it."""
+        lay = self.layout()
+        if lay is None:
+            return
+        lay.activate()
+        need = max(self.MIN_W, lay.minimumSize().width())
+        if self.minimumWidth() != need:
+            self.setMinimumWidth(need)
+        if self.width() < need:
+            self.resize(need, self.height())
 
     def set_value_steps(self, steps):
         """The value scale's number of steps (2-10), without a signal."""
@@ -263,6 +280,7 @@ class SnappedPaletteWindow(QWidget):
     def _on_value_steps(self, steps):
         self._value_steps = int(steps)
         self._build_values()
+        self._fit_min_width()
         self.values_changed.emit(self._value_steps)
 
     def _build_values(self):
@@ -272,7 +290,11 @@ class SnappedPaletteWindow(QWidget):
             if w is not None:
                 w.setParent(None)
                 w.deleteLater()
-        for i, (hex_color, lightness) in enumerate(value_scale(self._value_steps), 1):
+        scale = value_scale(self._value_steps)
+        cols = min(len(scale), self.PER_LINE)
+        for c in range(self.PER_LINE):      # (columns alike; the unused ones take no room)
+            self._values_layout.setColumnStretch(c, 1 if c < cols else 0)
+        for i, (hex_color, lightness) in enumerate(scale, 1):
             sw = QToolButton(self._values_row)
             sw.setMinimumSize(14, self.SWATCH_H)
             sw.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -282,12 +304,12 @@ class SnappedPaletteWindow(QWidget):
                           "  —  click: paint with it")
             sw.setStyleSheet(
                 f"QToolButton {{ background-color: {hex_color}; color: {ink}; font-size: 7pt;"
-                f" border: 1px solid #444; margin: 0px; border-radius: 3px; }}"
+                f" border: 1px solid #444; margin: 0px; padding: 0px; border-radius: 3px; }}"
                 f"QToolButton:hover {{ border: 1px solid #ffcc00; }}")
             sw.clicked.connect(lambda checked=False, c=hex_color: self.swatch_clicked.emit(c))
-            self._values_layout.addWidget(sw, 1)
+            self._values_layout.addWidget(sw, (i - 1) // self.PER_LINE, (i - 1) % self.PER_LINE)
 
-    GROUP_PER_LINE = 12     # numbered group swatches side by side at most
+    GROUP_PER_LINE = PER_LINE   # numbered group swatches side by side at most (12 squeezed)
 
     def set_group_rows(self, rows):
         """[(title, [hex, ...])]: the numbered colours of the group effects,
@@ -317,7 +339,7 @@ class SnappedPaletteWindow(QWidget):
                 chunk = colors[at:at + self.GROUP_PER_LINE]
                 for i, hex_color in enumerate(chunk, at + 1):
                     sw = QToolButton(line)
-                    sw.setMinimumSize(14, 20)
+                    sw.setMinimumSize(14, self.SWATCH_H)        # (as tall as the ◐ Values swatches)
                     sw.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
                     sw.setText(str(i))
                     r, g, b = (int(hex_color[k:k + 2], 16) for k in (1, 3, 5))
@@ -325,18 +347,19 @@ class SnappedPaletteWindow(QWidget):
                     sw.setToolTip(f"{title}  ·  {i}  ·  {hex_color.upper()}  —  click: paint with it")
                     sw.setStyleSheet(
                         f"QToolButton {{ background-color: {hex_color}; color: {ink}; font-size: 7pt;"
-                        f" border: 1px solid #444; margin: 0px; border-radius: 3px; }}"
+                        f" border: 1px solid #444; margin: 0px; padding: 0px; border-radius: 3px; }}"
                         f"QToolButton:hover {{ border: 1px solid #ffcc00; }}")
                     sw.clicked.connect(lambda checked=False, c=hex_color: self.swatch_clicked.emit(c))
                     lay.addWidget(sw, 1)
                 if len(colors) > self.GROUP_PER_LINE:
                     for _ in range(self.GROUP_PER_LINE - len(chunk)):     # columns stay put
                         gap = QWidget(line)
-                        gap.setMinimumSize(14, 20)
+                        gap.setMinimumSize(14, self.SWATCH_H)
                         gap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
                         lay.addWidget(gap, 1)
                 self._groups_layout.addWidget(line)
         self._groups_box.setVisible(bool(rows))
+        self._fit_min_width()
         if rows:
             # (room for the rows: the panel grows if it was smaller)
             need = self.sizeHint().height()

@@ -418,6 +418,8 @@ class ThumbGrid(QAbstractScrollArea):
             return
         media = QMediaPlayer(self)
         out = QAudioOutput(self)
+        from random_image_viewer.services.audio_follow import follow_default
+        follow_default(out)         # 🔊 follows the Windows output device
         out.setVolume(0.6)
         media.setAudioOutput(out)
         media.positionChanged.connect(self._on_video_position)

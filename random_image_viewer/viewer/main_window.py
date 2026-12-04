@@ -1181,9 +1181,13 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
     def _clean_reference_on(self):
         """◧🔒 Studio keeps the picture clean: effects, blends and anything
-        on a layer go to the canvas, the picture is shown as it is."""
+        on a layer go to the canvas, the picture is shown as it is. ◧✨←
+        (the effects as a study on the canvas) keeps it clean too: there the
+        effects left the picture alone already, but a layer's blend still
+        changed it."""
         path = self.current_image
-        return bool(self.studio_mode and getattr(self, 'studio_ref_clean', False) and path
+        return bool(self.studio_mode and path
+                    and (getattr(self, 'studio_ref_clean', False) or getattr(self, 'studio_fx_left', False))
                     and self.image_visible and not is_video_file(path) and not is_animated_image(path)
                     and getattr(self, '_pdf_doc', None) is None)
 
@@ -3895,6 +3899,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.object_groups_min_size = 12     # Minimum region size (0-100, higher=fewer specks)
         self.object_groups_mode = "local"    # local | id | local_edges
         self.object_groups_opacity = 100     # Blend over the original (0-100, 100=full effect)
+        self.object_groups_colors = 0        # 🎨 limit the objects to this many colours (0 = each its own)
 
         # Floating per-effect settings panels (created lazily, like Curves)
         self._effect_windows = {}
@@ -4323,6 +4328,22 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         _reset_wrap_layout.setSpacing(4)
         _reset_wrap_layout.addWidget(self.panels_btn, 0, Qt.AlignVCenter)
         _reset_wrap_layout.addWidget(self.panel_reset_btn, 0, Qt.AlignVCenter)
+        # ☰ The canvas's right-click menu from a button: zoomed in (and in
+        # ◧ Studio at any zoom) the right button pans, so the menu was hard
+        # to get at.
+        self.menu_btn = QToolButton()
+        self.menu_btn.setText("☰")
+        self.menu_btn.setToolTip("Menu - the same as right-clicking the picture (open, save, project, "
+                                 "fullscreen, log, settings ...)")
+        self.menu_btn.setFixedSize(16, 16)
+        self.menu_btn.setCursor(Qt.PointingHandCursor)
+        self.menu_btn.setStyleSheet(
+            "QToolButton { border: none; padding: 0px; margin: 0px;"
+            " color: #888; font-size: 12px; }"
+            "QToolButton:hover { color: #fff; }"
+        )
+        self.menu_btn.clicked.connect(self._open_canvas_menu)
+        _reset_wrap_layout.addWidget(self.menu_btn, 0, Qt.AlignVCenter)
         self.statusBar().addPermanentWidget(_reset_wrap)
 
         # Background folder-scan state (see _begin_scan / _on_scan_finished).
@@ -4633,7 +4654,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.triangle_fill_btn = QToolButton(); self.triangle_fill_btn.setText("\u25b2"); self.triangle_fill_btn.setToolTip("Triangle Fill: drag out a filled triangle \u2014 drag down for one pointing up, drag up for one pointing down; hold Shift for an equilateral one"); self.triangle_fill_btn.setCheckable(True); self.triangle_fill_btn.setFixedSize(24,24); self.triangle_fill_btn.toggled.connect(lambda c: self.toggle_fill_tool('triangle', c)); toolbar.addWidget(self.triangle_fill_btn)
         add_spacer(2)
         self.layers_btn = QToolButton(); self.layers_btn.setText("📚"); self.layers_btn.setToolTip("Layers (L): opacity and blend mode for what you have already drawn"); self.layers_btn.setCheckable(True); self.layers_btn.setFixedSize(24,24); self.layers_btn.toggled.connect(self.toggle_layer_window); toolbar.addWidget(self.layers_btn)
-        self.snapshot_layer_btn = QToolButton(); self.snapshot_layer_btn.setText("📸"); self.snapshot_layer_btn.setToolTip("Snapshot to layer: what is on screen now (effects and marks too) onto a new layer, like 💾 saves it.\nRight-click: ⌇ only the picture's edges, on transparency (in ◧ Studio over the canvas)"); self.snapshot_layer_btn.setFixedSize(24,24); self.snapshot_layer_btn.clicked.connect(self.snapshot_to_layer); toolbar.addWidget(self.snapshot_layer_btn)
+        self.snapshot_layer_btn = QToolButton(); self.snapshot_layer_btn.setText("📸"); self.snapshot_layer_btn.setToolTip("Snapshot to layer: what is on screen now (effects and marks too) onto a new layer, like 💾 saves it.\nOver a video / GIF: 🎞 the frame as a picture to paint on (paused, full size, opened after the video).\nRight-click: ⌇ only the picture's edges, on transparency (in ◧ Studio over the canvas)"); self.snapshot_layer_btn.setFixedSize(24,24); self.snapshot_layer_btn.clicked.connect(self._on_snapshot_clicked); toolbar.addWidget(self.snapshot_layer_btn)
         self.snapshot_layer_btn.setContextMenuPolicy(Qt.CustomContextMenu)
         self.snapshot_layer_btn.customContextMenuRequested.connect(self._snapshot_menu)
         # 🖌 The main brush (B): round, the knobs' size, showing the tip in
@@ -4810,7 +4831,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         add_section_divider()
 
         # ── SECTION: Color ──
-        self.line_color_btn = QToolButton(); self.line_color_btn.setText("🎨"); self.line_color_btn.setToolTip("Choose Line Color"); self.line_color_btn.setFixedSize(24,24); self.line_color_btn.clicked.connect(self.choose_line_color); self.line_color_btn.setStyleSheet(f"QToolButton {{ background-color: {self.line_color.name()}; border:1px solid #666; }}"); toolbar.addWidget(self.line_color_btn)
+        self.line_color_btn = QToolButton(); self.line_color_btn.setText("🎨"); self.line_color_btn.setToolTip("Choose Line Color"); self.line_color_btn.setFixedSize(24,24); self.line_color_btn.clicked.connect(lambda: self.choose_line_color());  # (not connected straight: clicked's checked=False came in as anchor, and DRAW's 🎨 took PAINT's path - closing the box, or opening nothing) self.line_color_btn.setStyleSheet(f"QToolButton {{ background-color: {self.line_color.name()}; border:1px solid #666; }}"); toolbar.addWidget(self.line_color_btn)
         self.quick_color_btns = []
         for color_hex, color_name, emoji in [("#ffffff","White","⚪"),("#000000","Black","⚫"),("#808080","Grey","⚪")]:
             btn=QToolButton(); btn.setText(emoji); btn.setToolTip(f"Set Line Color to {color_name}"); btn.setFixedSize(18,24); btn.clicked.connect(lambda checked, c=color_hex: self.set_line_color(c)); btn.setStyleSheet("QToolButton { border:1px solid #444; margin:1px; }"); toolbar.addWidget(btn); self.quick_color_btns.append(btn)
@@ -6201,6 +6222,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             if elapsed < 0.020:  # cap at ~50 fps for processing
                 return
         self.image_label._video_last_frame_time = now
+        self._video_raw_frame = image       # 🎞 as decoded: Paint over this frame takes it
 
         frame_pixmap = QPixmap.fromImage(image)
         if frame_pixmap.isNull():
@@ -7136,7 +7158,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         
         # Cache key: enhancement settings, rotation and flips. This cache holds the
         # picture before marks go on, so a new mark leaves it good.
-        cache_key = f"{img_path}_{self.grayscale_value}_{self.contrast_value}_{self.gamma_value}_{self.rotation_angle}_{self.flipped_h}_{self.flipped_v}_{self.current_lut_name}_{self.lut_strength}_v{int(self.value_filter_enabled)}-{self.value_levels}-{self.value_filter_opacity}{self._value_filter_sig()}{self._numbers_sig()}_c{int(self.color_groups_enabled)}-{self.color_groups_count}-{self.color_groups_field}-{self.color_groups_opacity}_o{int(self.object_groups_enabled)}-{self.object_groups_mode}-{self.object_groups_detail}-{self.object_groups_min_size}-{self.object_groups_opacity}_e{int(self.edge_detection_enabled)}-{self.edge_mode}-{self.edge_sensitivity}-{self.edge_opacity}-{self.edge_color.name() if self.edge_color else 'def'}_f{int(self.form_lines_enabled)}-{self.form_lines_mode}-{self.form_lines_density}-{self.form_lines_smooth}-{self.form_lines_opacity}-{int(self.form_lines_over_image)}_cv{self._curves_signature()}-{self.line_color.name()}_s{int(self.studio_mode)}{int(self.studio_fx_canvas)}{int(self.studio_fx_left)}"
+        cache_key = f"{img_path}_{self.grayscale_value}_{self.contrast_value}_{self.gamma_value}_{self.rotation_angle}_{self.flipped_h}_{self.flipped_v}_{self.current_lut_name}_{self.lut_strength}_v{int(self.value_filter_enabled)}-{self.value_levels}-{self.value_filter_opacity}{self._value_filter_sig()}{self._numbers_sig()}_c{int(self.color_groups_enabled)}-{self.color_groups_count}-{self.color_groups_field}-{self.color_groups_opacity}_o{int(self.object_groups_enabled)}-{self.object_groups_mode}-{self.object_groups_detail}-{self.object_groups_min_size}-{self.object_groups_opacity}-k{self.object_groups_colors}_e{int(self.edge_detection_enabled)}-{self.edge_mode}-{self.edge_sensitivity}-{self.edge_opacity}-{self.edge_color.name() if self.edge_color else 'def'}_f{int(self.form_lines_enabled)}-{self.form_lines_mode}-{self.form_lines_density}-{self.form_lines_smooth}-{self.form_lines_opacity}-{int(self.form_lines_over_image)}_cv{self._curves_signature()}-{self.line_color.name()}_s{int(self.studio_mode)}{int(self.studio_fx_canvas)}{int(self.studio_fx_left)}"
 
         # Check enhanced cache first
         if cache_key in self.enhancement_cache:
@@ -7713,6 +7735,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self._studio_kept = None
         self.enhancement_cache.clear()
         self.scaled_cache.clear()
+        self._invalidate_line_caches()      # (the clean picture over its half comes or goes)
         if self.current_image:
             self.display_image(self.current_image)
         if self.studio_mode:
@@ -7753,6 +7776,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.active_layer.name = f"Study {self._layer_count}"
         self.drawn_images.append({'image': image, 'corners': [(0.0, 0.0), (float(W), 0.0), (0.0, float(H))]})
         self._undo_stack.append('image')
+        self._keep_group_palette(self.active_layer)     # (its numbers keep their colours)
         self.active_layer.raster = None
         self._refresh_layer_window()
         self._redraw_layers()
@@ -9053,12 +9077,35 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     _GROUP_ROW_TITLES = {'color_groups': "🎨 Color groups", 'object_groups': "🧩 Object colours"}
 
     def _push_group_swatches(self):
+        """The palette panel's numbered rows: the group effects on now, then
+        the ones a 📸 snapshot kept on its layer (see _keep_group_palette)."""
         win = getattr(self, '_snap_palette_window', None)
         if win is None:
             return
         rows = self.__dict__.get('_group_swatches', {})
-        win.set_group_rows([(self._GROUP_ROW_TITLES[k], rows[k])
-                            for k in ('color_groups', 'object_groups') if rows.get(k)])
+        out = [(self._GROUP_ROW_TITLES[k], rows[k])
+               for k in ('color_groups', 'object_groups') if rows.get(k)]
+        for layer in getattr(self, 'layers', []):
+            for title, colors in getattr(layer, 'palette', None) or []:
+                if colors:
+                    out.append((f"📸 {layer.name} · {title}", list(colors)))
+        win.set_group_rows(out)
+
+    def _keep_group_palette(self, layer):
+        """📸 A snapshot / 📸✨ study of the view with 🎨 color groups or 🧩
+        object groups on: their numbered colours kept with the new *layer*,
+        so the numbers it shows still have their palette once the effect is
+        off. They go when the layer goes (and are saved in the 💼 project)."""
+        rows = self.__dict__.get('_group_swatches', {})
+        kept = []
+        for key in ('color_groups', 'object_groups'):
+            on = getattr(self, self._EFFECT_ENABLED_ATTR[key], False)
+            if on and rows.get(key):
+                kept.append((self._GROUP_ROW_TITLES[key], list(rows[key])))
+        layer.palette = kept
+        if kept:
+            self._push_group_swatches()
+        return bool(kept)
 
     @staticmethod
     def _hex_of(rgb):
@@ -9103,11 +9150,13 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
     _OBJECT_FAMILIES = 12       # \U0001f9e9 object colours are numbered in this many families
 
-    def _object_families(self, labels, flat_labels, count, rgb, np):
+    def _object_families(self, labels, flat_labels, count, rgb, np, k=None):
         """\U0001f9e9 The objects' own colours gathered into a few families (k-means
         on their mean colours, weighted by size), numbered dark to light: a
-        row in the palette panel, and (number index per object, inks) for
-        the numbers. None when there is nothing to number."""
+        row in the palette panel, and (number index per object, inks,
+        family colours dark to light (n, 3)) for the numbers and the 🎨
+        Colors limit. *k*: how many families (default _OBJECT_FAMILIES).
+        None when there is nothing to number."""
         sizes = np.bincount(flat_labels, minlength=count).astype(np.float64)
         keep = sizes > 0
         if not keep.any():
@@ -9119,7 +9168,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         # a sample where each object counts by its size (at least once)
         reps = np.where(keep, np.maximum(1, np.rint(sizes / sizes.sum() * 4000)), 0).astype(np.int64)
         sample = np.repeat(means, reps, axis=0).astype(np.float32)
-        k = int(min(self._OBJECT_FAMILIES, int(keep.sum())))
+        k = int(min(k or self._OBJECT_FAMILIES, int(keep.sum())))
         centres = np.asarray(self._kmeans_palette(sample, k, np), np.float64)
         lstar = self._rgb_lstar(np.clip(centres, 0, 255), np)
         order = np.argsort(lstar)
@@ -9130,7 +9179,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if not self.__dict__.get('_fx_piece'):
             self._group_swatches_set('object_groups', [self._hex_of(centres[i]) for i in order])
         inks = {int(rank[i]): (str(int(rank[i]) + 1), bool(lstar[i] > 55)) for i in range(len(centres))}
-        return fam_of, inks
+        return fam_of, inks, centres[order]
 
     def _kmeans_palette(self, sample, k, np, iters=8, start=None):
         """Compute ``k`` dominant colours from ``sample`` (N,3) via k-means.
@@ -9698,8 +9747,16 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                         minlength=count) / sizes
                 lut = np.clip(np.rint(means), 0, 255).astype(np.uint8)
 
+            # 🎨 Colors: the objects limited to that many colours - each one
+            # filled with its family's colour (the families the palette row
+            # and the numbers show). 0: each object its own colour.
+            limit = int(getattr(self, 'object_groups_colors', 0) or 0)
+            limit = limit if limit >= 2 and mode != "id" else 0
+            families = self._object_families(labels, flat_labels, count, rgb, np, k=limit or None)
+            if limit and families is not None:
+                fam_of, _inks, colours = families
+                lut = np.clip(np.rint(colours[fam_of]), 0, 255).astype(np.uint8)
             out_rgb = lut[labels]
-            families = self._object_families(labels, flat_labels, count, rgb, np)
 
             if mode == "local_edges":
                 boundary = np.zeros((h, w), bool)
@@ -9714,7 +9771,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             out = np.ascontiguousarray(out)
             qout = QImage(out.tobytes(), w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
             if families is not None and self.object_numbers:
-                fam_of, inks = families
+                fam_of, inks, _colours = families
                 self._draw_area_numbers(qout, None, inks, np, small=self._numbers_small_of(labels, fam_of, np))
             return self._blend_effect(pixmap, QPixmap.fromImage(qout),
                                       self.object_groups_opacity)
@@ -11244,6 +11301,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     def _refresh_layer_window(self):
         self._update_layer_chip()
         self._update_layer_badge()
+        self._push_group_swatches()     # 📸 a layer's kept colours come and go with it
         if self._layer_window is not None:
             self._layer_window.set_layers(self.layers, self.active_layer)
             self._layer_window.set_background(self.canvas_color)
@@ -11495,13 +11553,111 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.drawn_images.append({'image': image,
                                   'corners': [(p.x(), p.y()) for p in corners]})
         self._undo_stack.append('image')
+        kept = self._keep_group_palette(self.active_layer)
         self._refresh_layer_window()
         self._redraw_layers()
-        self.status.showMessage(f"View copied to {self.active_layer.name}", 3000)
+        self.status.showMessage(f"View copied to {self.active_layer.name}"
+                                + (" - its numbered colours stay in 💉 Palette" if kept else ""), 3000)
+
+    def _on_snapshot_clicked(self):
+        """📸: over a video / GIF, the frame as a picture to paint on (see
+        paint_over_frame); over a picture, the view onto a layer."""
+        if self._showing_moving():
+            self.paint_over_frame()
+        else:
+            self.snapshot_to_layer()
+
+    def _showing_moving(self):
+        path = self.current_image
+        return bool(path and (is_video_file(path) or is_animated_image(path))
+                    and not is_audio_file(path))
+
+    def _frame_at_full_size(self):
+        """(QImage of the frame on screen at the file's own size, its name
+        part) of the video / GIF shown, or (None, why)."""
+        path = self.current_image
+        label = self.image_label
+        if is_video_file(path):
+            image = self.__dict__.get('_video_raw_frame')
+            if image is None or image.isNull():
+                return None, "no frame shown yet - play or seek the video first"
+            player = getattr(label, '_media_player', None)
+            ms = int(player.position()) if player is not None else 0
+            return image.copy(), f"{ms // 60000:02d}m{ms // 1000 % 60:02d}s{ms % 1000:03d}"
+        movie = getattr(label, '_current_movie', None)
+        number = movie.currentFrameNumber() if movie is not None else 0
+        # (the movie's own frames are scaled to the view: read the file again)
+        from PySide6.QtGui import QImageReader
+        reader = QImageReader(path)
+        image = QImage()
+        if number > 0 and reader.jumpToImage(number):
+            image = reader.read()
+        if image.isNull():
+            reader = QImageReader(path)
+            for _ in range(max(0, number) + 1):
+                frame = reader.read()
+                if frame.isNull():
+                    break
+                image = frame
+        if image.isNull() and movie is not None:
+            image = movie.currentImage()
+        if image.isNull():
+            return None, "the frame could not be read"
+        return image, f"frame{number + 1:04d}"
+
+    def paint_over_frame(self):
+        """🎞→🖼 The video / GIF frame on screen as a picture of its own to
+        paint on: paused, the frame at the file's full size saved as a PNG
+        (in the canvas temp folder) and opened right after the video in the
+        playlist - every tool, layer, effect, panel, 💾 and 💼 then work on
+        it as on any picture. The video stays where it was: back one."""
+        path = self.current_image
+        if not self._showing_moving():
+            self.status.showMessage("🎞 Paint over a frame: open a video or an animated GIF first", 4000)
+            return None
+        label = self.image_label
+        if label.is_video_playing():
+            label.video_toggle_play_pause()
+        movie = getattr(label, '_current_movie', None)
+        if movie is not None and label.is_animation_playing():
+            movie.setPaused(True)
+        image, part = self._frame_at_full_size()
+        if image is None:
+            self.status.showMessage(f"🎞 Paint over a frame: {part}", 4000)
+            return None
+        import tempfile
+        folder = os.path.join(tempfile.gettempdir(), "ova_viewer_canvas")
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError:
+            folder = tempfile.gettempdir()
+        stem = os.path.splitext(os.path.basename(path))[0][:60]
+        out = os.path.join(folder, f"{stem}_{part}.png")
+        image = image.convertToFormat(QImage.Format_RGB32)     # a frame is opaque
+        if not image.save(out, "PNG"):
+            self.status.showMessage("🎞 The frame could not be saved", 4000)
+            return None
+        if not self._insert_canvas_into_playlist(out):
+            self.status.showMessage("🎞 The frame could not be opened", 4000)
+            return None
+        self.status.showMessage(
+            f"🎞 Frame {image.width()}×{image.height()} to paint on - {os.path.basename(out)}; "
+            f"back one (←) to the video", 6000)
+        # Ready to paint, as a new sketch: the brush, unless a tool is on.
+        if self.image_label._no_tool_engaged():
+            btn = getattr(self, 'free_draw_tool_btn', None)
+            if btn is not None and not btn.isChecked():
+                btn.setChecked(True)
+            elif not self.free_draw_mode:
+                self.toggle_free_draw(True)
+        QTimer.singleShot(0, self._sketch_panels)
+        return out
 
     def _snapshot_menu(self, pos):
         from PySide6.QtWidgets import QMenu
         menu = QMenu(self)
+        if self._showing_moving():
+            menu.addAction("🎞 This frame as a picture to paint on", self.paint_over_frame)
         menu.addAction("📸 The view onto a layer", self.snapshot_to_layer)
         menu.addAction("⌇ The picture's edges onto a layer (transparent"
                        + (", over the canvas)" if self.studio_mode else ")"), self.edges_to_layer)
@@ -16320,12 +16476,21 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             popup.drag_finished.connect(lambda: self._dock_dragged('color'))
             popup.snap_hook = self._color_snap_to_paint
             self._color_popup = popup
-        # The button toggles: a second click puts the picker away again.
+        # The button toggles: a second click puts the picker away again -
+        # the same 🎨 that opened it. The other one (🎨 in PAINT / 🎨 in
+        # DRAW) brings it over to itself instead: closing it from there
+        # felt like that button did nothing.
+        source = 'paint' if anchor is not None else 'draw'
         if popup.isVisible():
-            if popup.is_pinned():
-                self._color_popup_pos = popup.pos()
-            popup.hide()
-            return
+            opened = self.__dict__.get('_color_opened_from')     # None: not by a 🎨 (either closes it)
+            if opened is not None and opened != source:
+                popup.hide()                # (and open again below, at this button)
+            else:
+                if popup.is_pinned() and source == 'draw' and not self.__dict__.get('_color_paint_by_button'):
+                    self._color_popup_pos = popup.pos()
+                popup.hide()
+                return
+        self._color_opened_from = source
         self._sync_color_popup(force=True)
         popup.adjustSize()
         popup.set_anchor(anchor if anchor is not None else getattr(self, 'line_color_btn', None))
@@ -16342,12 +16507,18 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             if under is not None and anchor is self.__dict__.get('paint_color_btn'):
                 popup.move(under)
                 self._color_on_paint = 0    # 🧲 stuck under PAINT, centred: follows it
+                self._color_paint_by_button = True  # (put there by the button, not dragged)
             popup.show()
             popup.set_pinned(True)
-            self._color_popup_pos = popup.pos()
+            # (where 🎨 in DRAW opens it, _color_popup_pos, is left as it was)
             popup.raise_()
             self._dock_place()          # (the docks close up where it was)
             return
+        if self.__dict__.get('_color_paint_by_button'):
+            # 🎨 in PAINT put it under PAINT; 🎨 in DRAW opens it by DRAW
+            # (stuck there by a drag of yours, it still goes back there)
+            self._color_on_paint = None
+            self._color_paint_by_button = False
         self._place_color_popup(popup, getattr(self, 'line_color_btn', None),
                                 getattr(self, '_color_popup_pos', None))
         if self._color_on_paint is not None and not self._dock_state().get('color'):
@@ -16403,6 +16574,16 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         popup._paint_snap = dx
         return QPoint(home.x() + dx, home.y())
 
+    def _open_canvas_menu(self):
+        """☰: the canvas's right-click menu, opened above the button."""
+        label = getattr(self, 'image_label', None)
+        btn = getattr(self, 'menu_btn', None)
+        if label is None or btn is None:
+            return
+        # (opened upward from the status bar; Qt keeps it on the screen)
+        at = btn.mapToGlobal(QPoint(btn.width(), 0))
+        label.show_context_menu(QPoint(0, 0), at_global=at)
+
     def _show_color_box_for_painting(self, always=False):
         """Free draw picked up: open the colour picker beside it, pinned so
         the first stroke does not click it away. Left alone when already open,
@@ -16429,6 +16610,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         finally:
             popup.setAttribute(Qt.WA_ShowWithoutActivating, False)
         popup.set_pinned(True)
+        self._color_opened_from = None      # (opened by itself: either 🎨 puts it away)
         self.activateWindow()
 
     # -- the docks: the canvas's left and right edges -----------------------
@@ -16747,6 +16929,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if name == 'color':
             # 🧲 let go snapped under PAINT: stuck there (not docked) - else loose
             self._color_on_paint = getattr(window, '_paint_snap', None)
+            self._color_paint_by_button = False     # (where you put it, by hand)
+            self._color_opened_from = None          # (either 🎨 then puts it away)
             window._paint_snap = None
             if self._color_on_paint is not None:
                 side = None
@@ -19816,12 +20000,37 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 return False
             if not path.lower().endswith(project_file.SUFFIX):
                 path += project_file.SUFFIX
+        # ⏳ The thin amber line along the bottom, as other busy work: the
+        # save runs in this call, so each step is painted straight away. (The
+        # floating card, a window of its own, did not show while Windows
+        # waited on the app: only the spinning cursor for 5-7 s.)
+        busy = getattr(self, '_busy_line', None)
+        name = os.path.basename(path)
+        last = [0.0]
+
+        def progress(fraction, what=None):
+            now = time.monotonic()
+            if now - last[0] < 0.033 and fraction < 1.0:
+                return
+            last[0] = now
+            if busy is not None:
+                busy.show_progress(fraction)
+                busy.repaint()
+            self.status.showMessage(f"💼 Saving {name} - {what or ''} {fraction * 100:.0f}%")
+            self.status.repaint()
+            _still_answering()
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            with self._working(f"💼 Saving {os.path.basename(path)}") as card:
-                project_file.save_project(self, path, progress=card.set)
+            progress(0.01, "starting")
+            project_file.save_project(self, path, progress=progress)
         except Exception as e:
             self.status.showMessage(f"💼 Project not saved: {e}", 6000)
             return False
+        finally:
+            QApplication.restoreOverrideCursor()
+            if busy is not None and getattr(self, '_settle_job', None) is None:
+                busy.hide()
         self._project_path = path
         self._project_picture = self.current_image
         self._project_saved_marks = self._marks_signature()
@@ -20937,6 +21146,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                  "How different two touching areas must be to stay separate objects"),
                 ("minsize", "Min size", 0, 100, self.object_groups_min_size,
                  "Minimum object size (0 keeps every speck)"),
+                ("colors", "Colors", 0, 24, self.object_groups_colors,
+                 "Limit the objects to this many colours: each object takes its colour family's "
+                 "colour (the families in the \U0001f489 Palette panel). 0 = every object its own colour"),
                 ("opacity", "Opacity", 0, 100, self.object_groups_opacity,
                  "Blend the effect over the original image (0 = original)"),
             ],
@@ -20996,6 +21208,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 self.update_object_groups_detail(value)
             elif control == 'minsize':
                 self.update_object_groups_min_size(value)
+            elif control == 'colors':
+                self.update_object_groups_colors(value)
             elif control == 'opacity':
                 self.update_object_groups_opacity(value)
 
@@ -21102,6 +21316,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         else:
             self.object_groups_detail = 45
             self.object_groups_min_size = 12
+            self.object_groups_colors = 0
             self.object_groups_mode = "local"
             self.object_groups_opacity = 100
             self.object_groups_enabled = False
@@ -21153,6 +21368,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     "opacity": self.form_lines_opacity}
         return {"detail": self.object_groups_detail,
                 "minsize": self.object_groups_min_size,
+                "colors": self.object_groups_colors,
                 "opacity": self.object_groups_opacity}
 
     def _sync_effect_window(self, key):
@@ -21510,6 +21726,15 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.object_groups_detail = max(0, min(100, value))
         self._refresh_object_groups()
 
+    def update_object_groups_colors(self, value):
+        """🎨 Limit the objects to this many colours (0 or 1: each its own)."""
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return
+        self.object_groups_colors = max(0, min(24, value))
+        self._refresh_object_groups()
+
     def update_object_groups_min_size(self, value):
         """Change the minimum object size (0-100). Does not auto-enable."""
         try:
@@ -21631,6 +21856,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.object_groups_enabled = False
         self.object_groups_detail = 45
         self.object_groups_min_size = 12
+        self.object_groups_colors = 0
         self.object_groups_mode = "local"
         self.object_groups_opacity = 100
         self.edge_opacity = 100

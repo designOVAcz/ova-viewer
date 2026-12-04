@@ -39,7 +39,7 @@ FORMAT = "ova-project"
 VERSION = 2         # 2: stamps as rows, layer images kept (1 still opens)
 SUFFIX = ".ova"
 
-_LAYER_FIELDS = ('name', 'visible', 'opacity', 'blend', 'effects', 'impasto')
+_LAYER_FIELDS = ('name', 'visible', 'opacity', 'blend', 'effects', 'impasto', 'palette')
 
 
 def is_project(path):
@@ -293,6 +293,7 @@ def snapshot(viewer, thumbnail=True, patches=True):
         entry = {k: getattr(layer, k, None) for k in _LAYER_FIELDS}
         if isinstance(entry.get('impasto'), dict):
             entry['impasto'] = dict(entry['impasto'])
+        entry['palette'] = [[str(t), [str(c) for c in cols]] for t, cols in (entry.get('palette') or [])]
         entry['tag'] = layer.tag.name() if getattr(layer, 'tag', None) is not None else None
         entry['fill'] = layer.fill.name(QColor.HexArgb) if layer.fill is not None else None
         marks = {field: list(items) for field, items in layer.marks.items()}
@@ -523,6 +524,8 @@ def load_project(viewer, path, progress=None):
             for k in ('visible', 'opacity', 'blend', 'effects', 'impasto'):
                 if k in entry:
                     setattr(layer, k, entry[k])
+            layer.palette = [(str(t), [str(c) for c in cols]) for t, cols in (entry.get('palette') or [])
+                             if isinstance(cols, list)]     # 📸 kept numbered colours (older files: none)
             if entry.get('tag'):
                 layer.tag = QColor(entry['tag'])
             layer.fill = QColor(entry['fill']) if entry.get('fill') else None
