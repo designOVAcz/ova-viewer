@@ -323,6 +323,9 @@ def snapshot(viewer, thumbnail=True, patches=True):
         'layer_count': int(getattr(viewer, '_layer_count', len(layers))),
         'palette': [list(row) for row in getattr(viewer, 'snapped_rows', [])],
     }
+    if hasattr(viewer, '_toon_state'):
+        # 🍭 the color rules: on / off, settings, colours picked by hand
+        head['color_rules'] = viewer._toon_state()
     thumb = None
     if thumbnail:
         try:
@@ -407,7 +410,7 @@ def _write_snapshot(snap, path, progress, strict, pause=None):
         manifest['layers'] = layers
         # (the same order of keys as ever: layers before active_layer)
         order = ['format', 'version', 'saved', 'app', 'picture', 'mode', 'view', 'layers',
-                 'active_layer', 'layer_count', 'palette']
+                 'active_layer', 'layer_count', 'palette', 'color_rules']
         manifest = {k: manifest[k] for k in order if k in manifest}
         progress(0.78, "packing the marks")
         text = re.sub(r'"\\u0000RAW(\d+)\\u0000"', lambda m: raw[int(m.group(1))], dumps(manifest))
@@ -539,6 +542,8 @@ def load_project(viewer, path, progress=None):
             layer.saved_raster = None if stale else _load_raster(zf, entry)      # taken by apply_project
             layers.append(layer)
     progress(0.33, "painting the layers")
+    if hasattr(viewer, '_toon_restore'):
+        viewer._toon_restore(manifest.get('color_rules'))     # (older projects: none - left as is)
     viewer.apply_project(picture, manifest, layers, progress=progress)
     progress(1.0, "opened")
     return picture

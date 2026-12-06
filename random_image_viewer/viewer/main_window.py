@@ -134,6 +134,19 @@ def _same_transform(a, b, tol=1e-6):
         (b.m11(), b.m12(), b.m21(), b.m22(), b.dx(), b.dy())))
 
 
+class _ResizeHook(QObject):
+    """Calls *callback* when the widget it watches is resized or shown."""
+
+    def __init__(self, callback, parent=None):
+        super().__init__(parent)
+        self._callback = callback
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Resize, QEvent.Show, QEvent.LayoutRequest):
+            self._callback()
+        return False
+
+
 class _BusyLine(QWidget):
     """A thin line along the bottom of the status bar: work under way in
     the background (marks being laid again after a zoom), filled as far as
@@ -3819,7 +3832,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                                    if os.path.isfile(p)]
         except (TypeError, ValueError):
             self.brush_textures = []
-        if (self.brush_settings['texture'] and self.brush_settings['texture'] not in (brushes.BRISTLES, brushes.DUST, brushes.SPRAY, brushes.RAKE, brushes.SOFT, brushes.HAIRS)
+        if (self.brush_settings['texture'] and self.brush_settings['texture'] not in (brushes.BRISTLES, brushes.DUST, brushes.SPRAY, brushes.RAKE, brushes.SOFT, brushes.HAIRS, brushes.WATER)
                 and not os.path.isfile(self.brush_settings['texture'])):
             self.brush_settings['texture'] = ''
         self._brush_window = None
@@ -3916,6 +3929,19 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.form_lines_smooth = 45           # 0-100: surface texture ignored before reading form
         self.form_lines_opacity = 100         # Blend over the original (0-100, 100=full effect)
         self.form_lines_over_image = False    # Draw on the photo instead of on white paper
+        # 🦚 Iridescence - the colours turn round the hue wheel (values kept),
+        # by tone and by the form's turn, like oil on water / a beetle's shell
+        self.iris_enabled = False
+        self.iris_shift = 60          # 0-360°: every colour turns this far
+        self.iris_spread = 35         # 0-100: the hue cycles through the tones (0-3 rounds dark→light)
+        self.iris_flow = 25           # 0-100: the hue changes as the surface turns
+        self.iris_vivid = 15          # 0-100: greys and dull colours take on colour too
+        self.iris_opacity = 100       # Blend over the original (0-100)
+        # 🍭 Color Rules - each colour family gets one replacement colour,
+        # consistent in every value (dull → saturated, greys → hues, families
+        # pushed apart for contrast), values kept; optional toon flattening
+        self.toon_enabled = False
+        self._reset_toon()
         # Edge line color override. None = each mode's default (white on dark,
         # black on light, line color over image). Set by the line-color tools.
         self.edge_color = None
@@ -4067,6 +4093,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     def tabletEvent(self, event):
         """Forward tablet events to the ImageLabel for proper pressure handling"""
         if hasattr(self, 'image_label') and self.image_label:
+            # One the canvas let pass comes up here: it saw it already - its
+            # second round (the lean, the hover, the cursor all again) made
+            # every pen move cost twice.
+            if self.image_label.tablet_event_seen(event):
+                event.ignore()
+                return
             # Forward the tablet event to the ImageLabel
             self.image_label.tabletEvent(event)
 
@@ -4262,15 +4294,18 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             "QLabel { color: #5f6368; font-size: 10px; padding-right: 8px; }")
         self.statusBar().addPermanentWidget(self.startup_label)
 
-        # Which layer the brush is on: a small chip by the file name (click:
-        # 📚), shown once there is more than one layer to mix up.
-        self.layer_chip = QToolButton()
+        # Which layer the brush is on: a small chip in the middle of the
+        # status bar (click: 📚), shown once there is more than one layer to
+        # mix up. Not in the bar's layout (that only packs left or right):
+        # laid over it, centred, and centred again as the bar resizes.
+        self.layer_chip = QToolButton(self.statusBar())
         self.layer_chip.setAutoRaise(True)
         self.layer_chip.setCursor(Qt.PointingHandCursor)
         self.layer_chip.clicked.connect(
             lambda: self.layers_btn.click() if hasattr(self, 'layers_btn') else None)
         self.layer_chip.hide()
-        self.statusBar().addPermanentWidget(self.layer_chip)
+        self._chip_hook = _ResizeHook(self._place_layer_chip, self.statusBar())
+        self.statusBar().installEventFilter(self._chip_hook)
 
         self.path_label = QLabel()
 
@@ -4907,6 +4942,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         add_spacer(2)
         self.form_lines_btn = QToolButton(); self.form_lines_btn.setText("\u3030\ufe0f"); self.form_lines_btn.setToolTip("Form Lines: cross-contour lines that follow the form \u2014 click to turn it on and open its settings panel"); self.form_lines_btn.setCheckable(True); self.form_lines_btn.setFixedSize(24,24); self.form_lines_btn.toggled.connect(lambda c: self._toggle_effect_window('form_lines', c)); toolbar.addWidget(self.form_lines_btn)
         add_spacer(2)
+        self.iris_btn = QToolButton(); self.iris_btn.setText("\U0001f99a"); self.iris_btn.setToolTip("Iridescence: the colours shift round the hue wheel - by tone and by the form's turn, like oil on water - values kept — click to turn it on and open its settings panel"); self.iris_btn.setCheckable(True); self.iris_btn.setFixedSize(24,24); self.iris_btn.toggled.connect(lambda c: self._toggle_effect_window('iris', c)); toolbar.addWidget(self.iris_btn)
+        add_spacer(2)
+        self.toon_btn = QToolButton(); self.toon_btn.setText("\U0001f36d"); self.toon_btn.setToolTip("Color Rules: every colour family gets its own replacement colour, the same in every value - dull to saturated, greys to hues, families pushed apart for contrast - values kept, optional toon look — click to turn it on and open its settings panel"); self.toon_btn.setCheckable(True); self.toon_btn.setFixedSize(24,24); self.toon_btn.toggled.connect(lambda c: self._toggle_effect_window('toon', c)); toolbar.addWidget(self.toon_btn)
+        add_spacer(2)
         # Curves (classical RGB levels): opens a dedicated floating panel
         self.curves_btn = QToolButton(); self.curves_btn.setText("📈"); self.curves_btn.setToolTip("Curves (RGB levels): open panel with Black/White/Midtone per channel"); self.curves_btn.setCheckable(True); self.curves_btn.setFixedSize(24,24); self.curves_btn.toggled.connect(self._toggle_curves_window); toolbar.addWidget(self.curves_btn)
         add_section_divider()
@@ -5155,7 +5194,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 'grayscale_toggle_btn', 'contrast_toggle_btn', 'gamma_toggle_btn',
                 'lut_toggle_btn', 'value_filter_btn',
                 'color_groups_btn', 'object_groups_btn',
-                'edge_detection_btn', 'form_lines_btn',
+                'edge_detection_btn', 'form_lines_btn', 'iris_btn', 'toon_btn',
                 'curves_btn', 'studio_fx_btn', 'studio_fx_left_btn', 'studio_ref_clean_btn',
                 'studio_fx_bake_btn',
                 'grayscale_slider', 'contrast_slider', 'gamma_slider',
@@ -5431,7 +5470,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         found = list(self._dock_windows().values())
         found += list((getattr(self, '_effect_windows', None) or {}).values())
         for attr in ('_curves_window', '_colour_swatch', '_canvas_popup', '_gradient_popup',
-                     '_type_filter_window'):
+                     '_type_filter_window', '_toon_gallery'):
             win = self.__dict__.get(attr) or getattr(self, attr, None)
             if win is not None:
                 found.append(win)
@@ -6240,6 +6279,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if self.curves_enabled:
             frame_pixmap = self.apply_curves(frame_pixmap)
 
+        # --- Apply iridescence (hue shift) ---
+        if self.iris_enabled:
+            frame_pixmap = self.apply_iridescence(frame_pixmap)
+        if self.toon_enabled:
+            frame_pixmap = self.apply_toon_colors(frame_pixmap)
+
         # --- Apply value filter (posterize) ---
         if self.value_filter_enabled:
             frame_pixmap = self.apply_value_filter(frame_pixmap)
@@ -6887,6 +6932,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if self.curves_enabled:
             frame_pixmap = self.apply_curves(frame_pixmap)
 
+        # --- Apply iridescence (hue shift) ---
+        if self.iris_enabled:
+            frame_pixmap = self.apply_iridescence(frame_pixmap)
+        if self.toon_enabled:
+            frame_pixmap = self.apply_toon_colors(frame_pixmap)
+
         # --- Apply value filter (posterize) ---
         if self.value_filter_enabled:
             frame_pixmap = self.apply_value_filter(frame_pixmap)
@@ -7096,7 +7147,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 bool(getattr(self, 'object_groups_enabled', False)),
                 bool(getattr(self, 'form_lines_enabled', False)),
                 bool(getattr(self, 'color_groups_enabled', False)),
-                bool(getattr(self, 'edge_detection_enabled', False)))
+                bool(getattr(self, 'edge_detection_enabled', False)),
+                bool(getattr(self, 'iris_enabled', False)),
+                bool(getattr(self, 'toon_enabled', False)))
 
     def _gpu_make_way(self):
         """🎮 A video / GIF is to play on the plain canvas: the GPU canvas (up
@@ -7110,8 +7163,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             gpu.put_away()
 
     def _panels_for_media(self, video):
-        """🎬 A video opened: the palettes out of the way (▣ off), as if you
-        had hidden them - back when a picture is shown again. Shown again by
+        """🎬 A video or ♪ song opened: the palettes out of the way (▣ off),
+        as if you had hidden them - back when a picture is shown again. Shown again by
         hand during the video (▣), they stay; already hidden, nothing to do."""
         if video:
             if not getattr(self, '_panels_hidden', False) and not self.__dict__.get('_panels_off_for_video'):
@@ -7123,9 +7176,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 self.set_panels_visible(True)
 
     def _display_image_now(self, img_path):
-        # (a video only: is_video_file counts music too - it plays through the
-        # same player - and songs keep their palettes)
-        self._panels_for_media(bool(img_path) and is_video_file(img_path) and not is_audio_file(img_path))
+        # (videos and ♪ songs alike: is_video_file counts music too - nothing
+        # to pick colours from or paint on in a song, so its palettes go too)
+        self._panels_for_media(bool(img_path) and is_video_file(img_path))
         # Video files: redirect to video display with full enhancement support
         if is_video_file(img_path):
             if self._video_playing and self.current_image == img_path:
@@ -7158,7 +7211,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         
         # Cache key: enhancement settings, rotation and flips. This cache holds the
         # picture before marks go on, so a new mark leaves it good.
-        cache_key = f"{img_path}_{self.grayscale_value}_{self.contrast_value}_{self.gamma_value}_{self.rotation_angle}_{self.flipped_h}_{self.flipped_v}_{self.current_lut_name}_{self.lut_strength}_v{int(self.value_filter_enabled)}-{self.value_levels}-{self.value_filter_opacity}{self._value_filter_sig()}{self._numbers_sig()}_c{int(self.color_groups_enabled)}-{self.color_groups_count}-{self.color_groups_field}-{self.color_groups_opacity}_o{int(self.object_groups_enabled)}-{self.object_groups_mode}-{self.object_groups_detail}-{self.object_groups_min_size}-{self.object_groups_opacity}-k{self.object_groups_colors}_e{int(self.edge_detection_enabled)}-{self.edge_mode}-{self.edge_sensitivity}-{self.edge_opacity}-{self.edge_color.name() if self.edge_color else 'def'}_f{int(self.form_lines_enabled)}-{self.form_lines_mode}-{self.form_lines_density}-{self.form_lines_smooth}-{self.form_lines_opacity}-{int(self.form_lines_over_image)}_cv{self._curves_signature()}-{self.line_color.name()}_s{int(self.studio_mode)}{int(self.studio_fx_canvas)}{int(self.studio_fx_left)}"
+        cache_key = f"{img_path}_{self.grayscale_value}_{self.contrast_value}_{self.gamma_value}_{self.rotation_angle}_{self.flipped_h}_{self.flipped_v}_{self.current_lut_name}_{self.lut_strength}_v{int(self.value_filter_enabled)}-{self.value_levels}-{self.value_filter_opacity}{self._value_filter_sig()}{self._numbers_sig()}_c{int(self.color_groups_enabled)}-{self.color_groups_count}-{self.color_groups_field}-{self.color_groups_opacity}_o{int(self.object_groups_enabled)}-{self.object_groups_mode}-{self.object_groups_detail}-{self.object_groups_min_size}-{self.object_groups_opacity}-k{self.object_groups_colors}_e{int(self.edge_detection_enabled)}-{self.edge_mode}-{self.edge_sensitivity}-{self.edge_opacity}-{self.edge_color.name() if self.edge_color else 'def'}_f{int(self.form_lines_enabled)}-{self.form_lines_mode}-{self.form_lines_density}-{self.form_lines_smooth}-{self.form_lines_opacity}-{int(self.form_lines_over_image)}{self._iris_sig()}{self._toon_sig()}_cv{self._curves_signature()}-{self.line_color.name()}_s{int(self.studio_mode)}{int(self.studio_fx_canvas)}{int(self.studio_fx_left)}"
 
         # Check enhanced cache first
         if cache_key in self.enhancement_cache:
@@ -7378,6 +7431,14 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if self.curves_enabled:
             pixmap = self.apply_curves(pixmap)
 
+        # 🦚 Iridescence (hue shift) before the value / colour reductions,
+        # so they read its colours
+        if self.iris_enabled:
+            pixmap = self.apply_iridescence(pixmap)
+        # 🍭 Color rules (families to their replacement colours)
+        if self.toon_enabled:
+            pixmap = self.apply_toon_colors(pixmap)
+
         # Apply value filter (posterize) AFTER color enhancements / LUT
         if self.value_filter_enabled:
             pixmap = self.apply_value_filter(pixmap)
@@ -7405,7 +7466,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     or (self.lut_enabled and self.current_lut and self.lut_strength > 0)
                     or self.curves_enabled or self.value_filter_enabled
                     or self.color_groups_enabled or self.object_groups_enabled
-                    or self.form_lines_enabled or self.edge_detection_enabled)
+                    or self.form_lines_enabled or self.edge_detection_enabled
+                    or self.iris_enabled or self.toon_enabled)
 
     def _fx_layers_on(self):
         """True when a shown layer with effects on has marks to put under
@@ -7670,7 +7732,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
     _FX_SETTING_PREFIXES = ('grayscale_', 'contrast_', 'gamma_', 'lut_', 'current_lut',
                             'curves_', 'value_', 'color_groups_', 'object_groups_',
-                            'form_lines_', 'edge_', 'studio_')
+                            'form_lines_', 'edge_', 'studio_', 'iris_', 'toon_')
 
     # ◧ Studio: the view's effects are for looking at the picture, so by
     # default they leave the grey canvas (and what is painted on it) alone;
@@ -9074,7 +9136,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             rows.pop(key, None)
         QTimer.singleShot(0, self._push_group_swatches)
 
-    _GROUP_ROW_TITLES = {'color_groups': "🎨 Color groups", 'object_groups': "🧩 Object colours"}
+    _GROUP_ROW_TITLES = {'color_groups': "🎨 Color groups", 'object_groups': "🧩 Object colours",
+                         'toon_from': "🍭 Rules: from", 'toon_to': "🍭 Rules: to"}
+    #: the numbered rows in the palette panel, in order, and whose effect they are
+    _GROUP_ROW_EFFECT = {'color_groups': 'color_groups', 'object_groups': 'object_groups',
+                         'toon_from': 'toon', 'toon_to': 'toon'}
 
     def _push_group_swatches(self):
         """The palette panel's numbered rows: the group effects on now, then
@@ -9084,7 +9150,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             return
         rows = self.__dict__.get('_group_swatches', {})
         out = [(self._GROUP_ROW_TITLES[k], rows[k])
-               for k in ('color_groups', 'object_groups') if rows.get(k)]
+               for k in self._GROUP_ROW_EFFECT if rows.get(k)]
         for layer in getattr(self, 'layers', []):
             for title, colors in getattr(layer, 'palette', None) or []:
                 if colors:
@@ -9098,8 +9164,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         off. They go when the layer goes (and are saved in the 💼 project)."""
         rows = self.__dict__.get('_group_swatches', {})
         kept = []
-        for key in ('color_groups', 'object_groups'):
-            on = getattr(self, self._EFFECT_ENABLED_ATTR[key], False)
+        for key, effect in self._GROUP_ROW_EFFECT.items():
+            on = getattr(self, self._EFFECT_ENABLED_ATTR[effect], False)
             if on and rows.get(key):
                 kept.append((self._GROUP_ROW_TITLES[key], list(rows[key])))
         layer.palette = kept
@@ -9895,6 +9961,384 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                         cv2.polylines(canvas, [np.array(pts, np.int32)], False,
                                       255, 1, cv2.LINE_AA)
         return canvas.astype(np.float32) / 255.0
+
+    def _iris_sig(self):
+        """🦚 The iridescence settings, for the effect cache key."""
+        if not getattr(self, 'iris_enabled', False):
+            return "_i0"
+        return (f"_i1-{self.iris_shift}-{self.iris_spread}-{self.iris_flow}"
+                f"-{self.iris_vivid}-{self.iris_opacity}")
+
+    #: The form field is read on a picture at most this big (it is smooth).
+    _IRIS_FIELD_MAX_DIM = 768
+
+    def apply_iridescence(self, pixmap):
+        """🦚 Turn the colours round the hue wheel, keeping their values.
+
+        Each colour's hue (its a*/b* angle in CIE Lab) is rotated by
+          - ``iris_shift`` degrees everywhere (a plain hue shift),
+          - plus up to three rounds from dark to light (``iris_spread``): bands
+            of colour through the tones, like oil on water,
+          - plus up to half a round as the surface turns towards / away from
+            an upper-left light (``iris_flow``): read from the smoothed shading,
+            a sheen over the forms like a beetle's shell.
+        L* is left alone, so the values - what a value study sees - stay.
+        ``iris_vivid`` gives greys and dull colours chroma along that same
+        turning hue, so they shimmer too. ``iris_opacity`` blends it back.
+        """
+        try:
+            if not pixmap or pixmap.isNull() or not self.iris_enabled:
+                return pixmap
+            if int(self.iris_opacity) <= 0:
+                return pixmap
+            try:
+                import cv2
+            except ImportError:
+                self.iris_enabled = False
+                self._sync_effect_window('iris')
+                self.statusBar().showMessage(
+                    "Iridescence requires opencv-python (pip install opencv-python)", 5000)
+                return pixmap
+            import numpy as np
+            image = pixmap.toImage()
+            if image.isNull():
+                return pixmap
+            if image.format() != QImage.Format.Format_RGBA8888:
+                image = image.convertToFormat(QImage.Format.Format_RGBA8888)
+            w, h = image.width(), image.height()
+            if w < 2 or h < 2:
+                return pixmap
+            bpl = image.bytesPerLine()
+            buf = bytes(image.constBits())[: bpl * h]
+            arr = np.frombuffer(buf, np.uint8).reshape(h, bpl)[:, : w * 4].reshape(h, w, 4)
+            rgb = arr[:, :, :3].astype(np.float32) * (1.0 / 255.0)
+            lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2Lab)
+            L, a, b = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+
+            theta = np.full((h, w), np.radians(float(self.iris_shift) % 360.0), np.float32)
+            spread = max(0, min(100, int(self.iris_spread))) / 100.0
+            if spread > 0:
+                theta += L * np.float32(spread * 3.0 * 2.0 * np.pi / 100.0)
+            flow = max(0, min(100, int(self.iris_flow))) / 100.0
+            if flow > 0:
+                scale = min(1.0, self._IRIS_FIELD_MAX_DIM / float(max(h, w)))
+                sw, sh = max(2, int(round(w * scale))), max(2, int(round(h * scale)))
+                small = cv2.resize(L, (sw, sh), interpolation=cv2.INTER_AREA) if scale < 1.0 else L
+                sigma = 1.0 + 0.012 * max(sw, sh)
+                small = cv2.GaussianBlur(small, (0, 0), sigma)
+                gx = cv2.Sobel(small, cv2.CV_32F, 1, 0, ksize=3)
+                gy = cv2.Sobel(small, cv2.CV_32F, 0, 1, ksize=3)
+                mag = np.sqrt(gx * gx + gy * gy)
+                # facing the upper-left light: brighter that way
+                facing = -(gx + gy) * np.float32(0.70710678) / (mag + 1e-6)
+                knee = float(np.median(mag)) + 1e-3
+                field = facing * (mag / (mag + knee))     # flat areas: no sheen
+                field = cv2.GaussianBlur(field, (0, 0), max(1.0, sigma * 0.5))
+                if (sw, sh) != (w, h):
+                    field = cv2.resize(field, (w, h), interpolation=cv2.INTER_LINEAR)
+                theta += field * np.float32(flow * np.pi)
+            c, s = np.cos(theta), np.sin(theta)
+            a2 = a * c - b * s
+            b2 = a * s + b * c
+            vivid = max(0, min(100, int(self.iris_vivid))) / 100.0
+            if vivid > 0:
+                K = np.float32(50.0)
+                chroma = np.sqrt(a * a + b * b)
+                add = np.float32(vivid) * K * np.clip(1.0 - chroma / K, 0.0, 1.0)
+                # less at the black and white ends, where colour cannot go
+                add *= np.clip(np.minimum(L, 100.0 - L) / 25.0, 0.0, 1.0)
+                a2 += add * c
+                b2 += add * s
+            lab[:, :, 1], lab[:, :, 2] = a2, b2
+            out_rgb = cv2.cvtColor(lab, cv2.COLOR_Lab2RGB)
+            out = np.empty((h, w, 4), np.uint8)
+            out[:, :, :3] = np.clip(out_rgb * 255.0 + 0.5, 0, 255).astype(np.uint8)
+            out[:, :, 3] = arr[:, :, 3]
+            qout = QImage(out.tobytes(), w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+            return self._blend_effect(pixmap, QPixmap.fromImage(qout), self.iris_opacity)
+        except Exception as e:
+            print(f"apply_iridescence error: {e}")
+            return pixmap
+
+    def _toon_sig(self):
+        """🍭 The color rules' settings, for the effect cache key."""
+        if not getattr(self, 'toon_enabled', False):
+            return "_t0"
+        vals = "-".join(str(getattr(self, f"toon_{c[0]}")) for c in self._TOON_CONTROLS)
+        picked = ",".join(f"{k}{v}" for k, v in sorted(self.toon_overrides.items()))
+        return (f"_t1-{vals}-{int(self.toon_numbers)}{int(self.toon_lines)}"
+                f"-{self.toon_harmony}-{picked}")
+
+    #: 🍭 the toon flattening runs on a copy at most this big
+    _TOON_FLAT_MAX_DIM = 900
+
+    def _toon_flattened(self, rgb, flat, cv2, np):
+        """🍭 *rgb* (h, w, 3 uint8) merged into painted patches (mean shift on a
+        smaller copy, scaled back), kept for the next slider move."""
+        if flat <= 0:
+            return rgb
+        import hashlib
+        h, w = rgb.shape[:2]
+        sig = (w, h, flat, hashlib.md5(np.ascontiguousarray(rgb[::5, ::5]).tobytes()).hexdigest())
+        kept = self.__dict__.get('_toon_flat_kept')
+        if kept is not None and kept[0] == sig:
+            return kept[1]
+        scale = min(1.0, self._TOON_FLAT_MAX_DIM / float(max(h, w)))
+        small = rgb if scale >= 1.0 else cv2.resize(
+            rgb, (max(2, round(w * scale)), max(2, round(h * scale))), interpolation=cv2.INTER_AREA)
+        small = cv2.pyrMeanShiftFiltering(np.ascontiguousarray(small),
+                                          3.0 + flat * 0.10, 6.0 + flat * 0.34)
+        out = small if scale >= 1.0 else cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+        self._toon_flat_kept = (sig, out)
+        return out
+
+    #: 🍭 colour harmonies: their hues round the wheel, from the base hue (°)
+    _TOON_HARMONIES = {
+        'compl': (0.0, 180.0),                  # opposites
+        'triad': (0.0, 120.0, 240.0),           # three evenly apart
+        'analog': (-30.0, 0.0, 30.0),           # neighbours: close colours
+        'split': (0.0, 150.0, 210.0),           # one and the two beside its opposite
+        'tetrad': (0.0, 90.0, 180.0, 270.0),    # two pairs of opposites
+    }
+
+    @staticmethod
+    def _toon_targets(fam_L, fam_a, fam_b, counts, spread, turn, np,
+                      harmony='free', variant=0):
+        """🍭 The rules: each family's (mean colour) replacement hue, degrees.
+
+        'free' (the picture's own hues, pushed apart): greys have no hue of
+        their own - a warm / cool tint is taken as their hue (warm grey →
+        yellow, cool grey → blue); a true neutral takes the complement of
+        the picture's main colour (pink among greens). Then the families are
+        pushed apart round the wheel - keeping their order - towards even
+        spacing (*spread* 0..1).
+
+        A harmony (_TOON_HARMONIES): the families, in their order round the
+        wheel from the main colour, are shared out over the harmony's hues
+        (based on the main colour's hue); families sharing one hue fan out
+        round it by up to ±30° (*spread*), so they stay apart.
+
+        *variant* > 0: another palette - the base hue thrown anywhere and the
+        families dealt to the hues in another order (colours exchanged), the
+        same every time for one number. All turned by *turn* at the end."""
+        import random as _random
+        K = len(fam_L)
+        hue = np.degrees(np.arctan2(fam_b, fam_a)) % 360.0
+        chroma = np.hypot(fam_a, fam_b)
+        colourful = chroma >= 6.0
+        if colourful.any():
+            main = int(np.argmax(np.where(colourful, counts * chroma, -1)))
+            complement = (hue[main] + 180.0) % 360.0
+        else:
+            complement = 330.0                  # all grey: a pink start
+        neutral = chroma < 1.5
+        hue = np.where(neutral, complement, hue)
+        main_hue = (complement + 180.0) % 360.0
+        rng = _random.Random(int(variant) * 7919 + K) if variant else None
+        anchors = RandomImageViewer._TOON_HARMONIES.get(harmony)
+        if anchors is not None:
+            base = main_hue if rng is None else rng.uniform(0.0, 360.0)
+            # the families in their order round the wheel, from the main colour
+            order = list(np.argsort((hue - main_hue) % 360.0))
+            if rng is not None:
+                rng.shuffle(order)                  # dealt another way: colours exchanged
+            groups = np.array_split(np.array(order, np.int64), len(anchors))
+            target = np.empty(K)
+            fan = 30.0 * spread
+            for anchor, group in zip(anchors, groups):
+                n = len(group)
+                for j, i in enumerate(group):
+                    off = 0.0 if n < 2 else fan * (2.0 * j / (n - 1) - 1.0)
+                    target[i] = base + anchor + off
+            return (target + turn) % 360.0
+        if rng is not None:
+            # free, another palette: the hues exchanged between families
+            # and the whole set thrown round the wheel
+            perm = list(range(K))
+            rng.shuffle(perm)
+            hue = (hue[perm] + rng.uniform(0.0, 360.0)) % 360.0
+        if K > 1 and spread > 0:
+            order = np.argsort(hue)
+            step = 360.0 / K
+            even = np.arange(K) * step
+            # the even ring turned to sit as close as it can to the hues as they are
+            d = np.radians(hue[order] - even)
+            offset = np.degrees(np.arctan2(np.sin(d).mean(), np.cos(d).mean()))
+            target = np.empty(K)
+            target[order] = (even + offset) % 360.0
+            move = (target - hue + 180.0) % 360.0 - 180.0
+            hue = hue + spread * move
+        return (hue + turn) % 360.0
+
+    def apply_toon_colors(self, pixmap):
+        """🍭 Color rules: the picture's colour families, each to its own
+        replacement colour - the same in every value.
+
+        After the painters' rule cards ("brown → orange, khaki → green, warm
+        grey → yellow, cool grey → blue... but be consistent"):
+          - the picture is read in ``toon_families`` families (k-means on
+            a*, b* and a little L*, after the ``toon_flat`` toon flattening);
+          - each family gets one replacement hue (see _toon_targets: greys
+            to their tint or the complement, families pushed apart by
+            ``toon_spread`` for contrast, all turned by ``toon_turn``);
+          - its chroma is ``toon_chroma`` - dull → saturated, but "in the
+            middle of the chart": less towards black and white;
+          - ``toon_keep`` lets each pixel keep some of its own variation in
+            the family (turned the same way); 0 = one flat colour;
+          - L* is kept (``toon_bands`` steps it, cel shading), so the values
+            stay what they were.
+        The rules - each family's colour before and after - are the palette
+        panel's 'from' / 'to' rows, numbered alike; Numbers writes them on the
+        areas, Lines draws toon outlines between families."""
+        try:
+            if not pixmap or pixmap.isNull() or not self.toon_enabled:
+                return pixmap
+            if int(self.toon_opacity) <= 0:
+                return pixmap
+            try:
+                import cv2
+            except ImportError:
+                self.toon_enabled = False
+                self._sync_effect_window('toon')
+                self.statusBar().showMessage(
+                    "Color Rules requires opencv-python (pip install opencv-python)", 5000)
+                return pixmap
+            import numpy as np
+            image = pixmap.toImage()
+            if image.isNull():
+                return pixmap
+            if image.format() != QImage.Format.Format_RGBA8888:
+                image = image.convertToFormat(QImage.Format.Format_RGBA8888)
+            w, h = image.width(), image.height()
+            if w < 4 or h < 4:
+                return pixmap
+            bpl = image.bytesPerLine()
+            buf = bytes(image.constBits())[: bpl * h]
+            arr = np.frombuffer(buf, np.uint8).reshape(h, bpl)[:, : w * 4].reshape(h, w, 4)
+            rgb = np.ascontiguousarray(arr[:, :, :3])
+            flat = max(0, min(100, int(self.toon_flat)))
+            src = self._toon_flattened(rgb, flat, cv2, np)
+            lab = cv2.cvtColor(src.astype(np.float32) * (1.0 / 255.0), cv2.COLOR_RGB2Lab)
+            L, a, b = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+
+            # the families: k-means on a sample, every pixel to its nearest
+            K = max(2, min(12, int(self.toon_families)))
+            LW = np.float32(0.35)               # value counts a little: dark / light of one hue can part
+            # near black / white the hue is mostly noise (a JPEG's blocks in the
+            # shadows): there the families part by value, not by that noise
+            trust = np.clip(np.minimum(L, 100.0 - L) / 22.0, 0.12, 1.0).astype(np.float32)
+            a_f, b_f = a * trust, b * trust
+            feat = np.stack([a_f, b_f, L * LW], axis=-1).reshape(-1, 3)
+            stride = max(1, feat.shape[0] // 30000)
+            sample = np.ascontiguousarray(feat[::stride])
+            K = min(K, max(2, len(np.unique(np.round(sample[:4000]), axis=0))))
+            cv2.setRNGSeed(12345)               # the same families every time: consistent
+            crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.5)
+            _c, _lab, centres = cv2.kmeans(sample, K, None, crit, 2, cv2.KMEANS_PP_CENTERS)
+            best = np.full((h, w), np.inf, np.float32)
+            fam = np.zeros((h, w), np.uint8)
+            for i, (ca, cb, cl) in enumerate(centres):
+                d = (a_f - ca) ** 2 + (b_f - cb) ** 2 + (L * LW - cl) ** 2
+                closer = d < best
+                best[closer] = d[closer]
+                fam[closer] = i
+            if flat >= 10:
+                fam = cv2.medianBlur(fam, 5)    # the patches clean, no specks
+
+            flat_fam = fam.ravel()
+            counts = np.bincount(flat_fam, minlength=K).astype(np.float64)
+            safe = np.maximum(counts, 1)
+            fam_L = np.bincount(flat_fam, L.ravel(), K) / safe
+            fam_a = np.bincount(flat_fam, a.ravel(), K) / safe
+            fam_b = np.bincount(flat_fam, b.ravel(), K) / safe
+            hue_to = self._toon_targets(fam_L, fam_a, fam_b, counts,
+                                        max(0, min(100, int(self.toon_spread))) / 100.0,
+                                        float(int(self.toon_turn) % 360), np,
+                                        harmony=self.toon_harmony, variant=int(self.toon_variant))
+            chroma_to = 10.0 + 0.6 * max(0, min(100, int(self.toon_chroma)))   # 10..70
+
+            def middle(lv):
+                """less colour towards black and white: the chart's middle"""
+                return np.clip(np.minimum(lv, 100.0 - lv) / 30.0, 0.3, 1.0)
+
+            # the families numbered dark to light (the palette's rows, Numbers)
+            order = np.argsort(fam_L)
+            rank = np.empty(K, np.int64)
+            rank[order] = np.arange(K)
+            # each family's chroma (in the chart's middle); a colour picked by
+            # hand for a family (double-click its 'to' swatch) sets its hue and
+            # chroma - so at that family's own value it is that very colour
+            fam_chroma = np.full(K, chroma_to, np.float64)
+            for i in range(K):
+                picked = self.toon_overrides.get(int(rank[i]) + 1)
+                if picked:
+                    q = QColor(picked)
+                    plab = cv2.cvtColor(np.float32([[[q.redF(), q.greenF(), q.blueF()]]]),
+                                        cv2.COLOR_RGB2Lab)[0, 0]
+                    hue_to[i] = math.degrees(math.atan2(plab[2], plab[1])) % 360.0
+                    fam_chroma[i] = math.hypot(plab[1], plab[2]) / float(middle(fam_L[i]))
+            hue_from = np.degrees(np.arctan2(fam_b, fam_a))
+            turn_by = np.radians(hue_to - hue_from).astype(np.float32)
+
+            # value: kept, or stepped into bands
+            bands = int(self.toon_bands)
+            L_out = L
+            if bands >= 2:
+                step = np.float32(100.0 / bands)
+                L_out = np.clip((np.floor(L / step) + 0.5) * step, 0, 100).astype(np.float32)
+            # colour: the family's replacement, plus some of the pixel's own way
+            ht = np.radians(hue_to).astype(np.float32)
+            dir_a, dir_b = np.cos(ht)[fam], np.sin(ht)[fam]
+            c_pix = fam_chroma.astype(np.float32)[fam] * middle(L_out).astype(np.float32)
+            keep = max(0, min(100, int(self.toon_keep))) / 100.0
+            a_out = c_pix * dir_a
+            b_out = c_pix * dir_b
+            if keep > 0:
+                da = a - fam_a.astype(np.float32)[fam]
+                db = b - fam_b.astype(np.float32)[fam]
+                tc, ts = np.cos(turn_by)[fam], np.sin(turn_by)[fam]
+                a_out = a_out + np.float32(keep) * (da * tc - db * ts)
+                b_out = b_out + np.float32(keep) * (da * ts + db * tc)
+            if self.toon_lines:
+                edge = np.zeros((h, w), bool)
+                edge[:, 1:] |= fam[:, 1:] != fam[:, :-1]
+                edge[1:, :] |= fam[1:, :] != fam[:-1, :]
+                if max(w, h) > 1400:
+                    edge = cv2.dilate(edge.astype(np.uint8), np.ones((2, 2), np.uint8)).astype(bool)
+                L_out = np.where(edge, L_out * 0.3, L_out).astype(np.float32)
+                a_out = np.where(edge, a_out * 0.5, a_out)
+                b_out = np.where(edge, b_out * 0.5, b_out)
+            out_lab = np.stack([L_out, a_out, b_out], axis=-1).astype(np.float32)
+            out_rgb = cv2.cvtColor(out_lab, cv2.COLOR_Lab2RGB)
+            out = np.empty((h, w, 4), np.uint8)
+            out[:, :, :3] = np.clip(out_rgb * 255.0 + 0.5, 0, 255).astype(np.uint8)
+            out[:, :, 3] = arr[:, :, 3]
+            qout = QImage(np.ascontiguousarray(out).tobytes(), w, h, w * 4,
+                          QImage.Format.Format_RGBA8888).copy()
+
+            # the rules, numbered dark to light: the palette's from / to rows
+            def hexes(lab_rows):
+                rgb_rows = cv2.cvtColor(np.asarray(lab_rows, np.float32).reshape(1, -1, 3),
+                                        cv2.COLOR_Lab2RGB).reshape(-1, 3) * 255.0
+                return [self._hex_of(rgb_rows[i]) for i in order]
+            c_fam = fam_chroma * middle(fam_L)
+            to_rows = np.stack([fam_L, c_fam * np.cos(np.radians(hue_to)),
+                                c_fam * np.sin(np.radians(hue_to))], axis=-1)
+            from_hex = hexes(np.stack([fam_L, fam_a, fam_b], axis=-1))
+            to_hex = hexes(to_rows)
+            self._toon_last_rows = (from_hex, to_hex)       # (🎲 the previews' palette strips)
+            if not self.__dict__.get('_fx_piece'):
+                self._group_swatches_set('toon_from', from_hex)
+                self._group_swatches_set('toon_to', to_hex)
+            if self.toon_numbers:
+                inks = {int(rank[i]): (str(int(rank[i]) + 1), bool(fam_L[i] > 55)) for i in range(K)}
+                self._draw_area_numbers(qout, rank[fam], inks, np)
+            return self._blend_effect(pixmap, QPixmap.fromImage(qout), self.toon_opacity)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            print(f"apply_toon_colors error: {e}")
+            return pixmap
 
     def apply_form_lines(self, pixmap):
         """Draw cross-contour line work that follows the subject's form.
@@ -11227,11 +11671,27 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         # it 2 px taller than the bar - shown at the 2nd layer, it grew the
         # status bar, the canvas shrank and the docked panels jumped (once,
         # at the first added layer). 20 + border fits the bar as it is.
+        # (the bar's own background: a long message running under it does not show through)
+        bar_bg = self.statusBar().palette().color(self.statusBar().backgroundRole()).name()
         chip.setStyleSheet(
             f"QToolButton {{ color: {color}; font-size: 10px; padding: 0 6px; min-height: 20px; {strike}"
-            f" border: 1px solid #4a4f55; border-radius: 8px; }}"
+            f" border: 1px solid #4a4f55; border-radius: 8px; background: {bar_bg}; }}"
             f" QToolButton:hover {{ border-color: #8a9096; }}")
         chip.show()
+        self._place_layer_chip()
+
+    def _place_layer_chip(self):
+        """The layer chip centred in the status bar (see its setup)."""
+        chip = self.__dict__.get('layer_chip')
+        if chip is None or not chip.isVisible():
+            return
+        bar = self.statusBar()
+        chip.adjustSize()
+        x = (bar.width() - chip.width()) // 2
+        y = (bar.height() - chip.height()) // 2
+        if chip.pos() != QPoint(x, y):
+            chip.move(x, y)
+        chip.raise_()
 
     def _update_layer_badge(self, flash=False):
         """◧ Studio: the ✎ badge at the top of the canvas - the layer painted
@@ -11860,6 +12320,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             path = brushes.soft_path(self.brush_settings)       # ... and its softness
         elif path == brushes.HAIRS:
             path = brushes.hairs_path(self.brush_settings)      # 🖌 ... and its hairs
+        elif path == brushes.WATER:
+            path = brushes.water_path(self.brush_settings)      # 💧 ... and its water
         return brushes.load_texture(path) if path else None
 
     def _history_picture(self):
@@ -12215,7 +12677,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
     def _brush_window_textures(self):
         entries = []
-        for path in [brushes.SOFT, brushes.HAIRS, brushes.BRISTLES, brushes.RAKE, brushes.DUST,
+        for path in [brushes.SOFT, brushes.HAIRS, brushes.WATER, brushes.BRISTLES, brushes.RAKE, brushes.DUST,
                      brushes.SPRAY] + self.brush_textures:   # the built-in tips first
             texture = brushes.load_texture(path)
             if texture is not None:
@@ -12473,8 +12935,18 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if now - getattr(self, '_cursor_refresh_t', 0.0) < 0.03:
             return
         self._cursor_refresh_t = now
-        if self._texture_cursor_key()[:-2] != getattr(self, '_cursor_key', None):
-            self.image_label.setCursor(self._brush_cursor())
+        key = self._texture_cursor_key()
+        shown = getattr(self, '_cursor_key', None)
+        if key[:-2] == shown:
+            return
+        # A hand's lean trembles: on a 4° step's edge it flipped the cursor
+        # to and fro. Only the angle changed, by less than 3°: left as it is.
+        at = self.__dict__.get('_cursor_angle')
+        if (at is not None and shown is not None and len(shown) == len(key) - 2
+                and key[:2] == shown[:2] and key[3:-2] == shown[3:]):
+            if abs((math.degrees(key[-2]) - at + 180.0) % 360.0 - 180.0) < 3.0:
+                return
+        self.image_label.setCursor(self._brush_cursor())
 
     def _pick_brush_colour(self, screen_pos):
         """Make the colour on screen at *screen_pos* (label coords) the brush
@@ -15278,17 +15750,32 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if texture is not None:
             key = self._texture_cursor_key()
             self._cursor_key = key[:-2]
-            dpr =self.image_label.devicePixelRatioF() if hasattr(self, 'image_label') else 1.0
-            kept = getattr(self, '_cursor_outline', None)
-            full = (key, dpr, int(self.line_thickness))
-            if kept is not None and kept[0] == full:
-                image = kept[1]
-            else:
-                image = texture.outline(max(4, self.line_thickness),
-                                        QTransform().rotateRadians(key[-2]) * key[-1], dpr)
-                self._cursor_outline = (full, image)
+            self._cursor_angle = math.degrees(key[-2])
+            dpr = self.image_label.devicePixelRatioF() if hasattr(self, 'image_label') else 1.0
+            # Ready cursors kept by angle step (and tip, size, view turn, rim
+            # colour): the lean going back and forth over the same angles
+            # takes them as they are - no outline traced, no rim, no new
+            # Windows cursor (~2-7 ms each, up to 30 times a second).
+            cache = self.__dict__.get('_cursor_cache')
+            if cache is None:
+                from collections import OrderedDict
+                cache = self._cursor_cache = OrderedDict()
+            ck = (key[:-2], dpr, rim.rgba())
+            ready = cache.get(ck)
+            if ready is not None:
+                cache.move_to_end(ck)
+                return ready
+            # (the outline at the step's own angle, so a kept one is right
+            # whatever angle within the step comes next)
+            stepped = math.radians(key[2] * 4)
+            image = texture.outline(max(4, self.line_thickness),
+                                    QTransform().rotateRadians(stepped) * key[-1], dpr)
             if image is not None:
-                return QCursor(QPixmap.fromImage(self._rimmed_outline(image, rim)))
+                ready = QCursor(QPixmap.fromImage(self._rimmed_outline(image, rim)))
+                cache[ck] = ready
+                while len(cache) > self._CURSOR_CACHE_MAX:
+                    cache.popitem(last=False)
+                return ready
         d = max(6, min(128, int(self.line_thickness)))
         pix = QPixmap(d + 7, d + 7)
         pix.fill(Qt.transparent)
@@ -15302,6 +15789,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         p.drawEllipse(4, 4, d - 2, d - 2)
         p.end()
         return QCursor(pix)          # hot spot in the centre: the stroke's centre
+
+    _CURSOR_CACHE_MAX = 180     # ready outline cursors kept (2 tips × 90 angle steps)
 
     # Below this size (px) a hair tip's outline is a white blob that hides
     # the paint; it gets a thin ring with a crosshair outside it instead.
@@ -15862,6 +16351,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if self._snap_palette_window is None:
             win = SnappedPaletteWindow(self)
             win.swatch_clicked.connect(self._palette_swatch_clicked)
+            win.group_swatch_double_clicked.connect(self._toon_pick_rule_colour)    # 🍭
             win.swatch_removed.connect(self._remove_from_snapped_palette)
             win.closed.connect(self._hide_snap_palette_window)
             win.drag_finished.connect(lambda: self._dock_dragged('palette'))
@@ -16307,6 +16797,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             path = brushes.rake_path(settings)
         elif path == brushes.SOFT:
             path = brushes.soft_path(settings)
+        elif path == brushes.WATER:
+            path = brushes.water_path(settings)
         texture = brushes.load_texture(path)
         if texture is None:
             return None
@@ -18210,7 +18702,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 or not self._stamp_trail.settings['flat'] or texture is None
                 # (speckled all along: the CPU's FlatStroke lays that)
                 or self._stamp_trail.speckled
-                or getattr(texture, 'procedural', False) or self.__dict__.get('_gpu_flat_failed')):
+                or getattr(texture, 'procedural', False) or self.__dict__.get('_gpu_flat_failed')
+                # (💧 the watercolour wash is worked out on the CPU: see brushes.WaterStroke)
+                or getattr(texture, 'watercolor', None)):
             return None
         try:
             from random_image_viewer.drawing.gpu_paint import GpuLayer, GpuFlatStroke
@@ -21053,7 +21547,38 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         'object_groups': 'object_groups_enabled',
         'edge_detection': 'edge_detection_enabled',
         'form_lines': 'form_lines_enabled',
+        'iris': 'iris_enabled',
+        'toon': 'toon_enabled',
     }
+
+    #: 🍭 Color Rules sliders: (key, label, lo, hi, default, tooltip)
+    _TOON_CONTROLS = (
+        ("families", "Families", 2, 12, 6,
+         "How many colour families the picture is read in - each gets one "
+         "replacement colour, the same in every value"),
+        ("turn", "Turn", 0, 360, 0,
+         "Turn every replacement colour round the hue wheel (°)"),
+        ("variant", "Variant", 0, 99, 0,
+         "Another palette: each number deals the colours out another way - the "
+         "families exchange colours and the harmony starts elsewhere on the wheel. "
+         "0 = from the picture's own main colour"),
+        ("spread", "Contrast", 0, 100, 50,
+         "Free: push the families apart round the wheel - close colours become "
+         "contrasting ones. A harmony: how far the families sharing one of its "
+         "colours fan out round it (0 = the very same hue)"),
+        ("chroma", "Chroma", 0, 100, 55,
+         "How saturated the replacements are: dull → saturated, but kept in the "
+         "middle of the chart - less in the darks and lights"),
+        ("keep", "Keep", 0, 100, 25,
+         "How much of each colour's own variation stays inside its family "
+         "(0 = one flat colour per family)"),
+        ("flat", "Flat", 0, 100, 40,
+         "Toon flattening: merge texture and noise into painted patches first"),
+        ("bands", "Bands", 0, 12, 0,
+         "Value steps, a toon's cel shading (0 = smooth values)"),
+        ("opacity", "Opacity", 0, 100, 100,
+         "Blend the effect over the original image (0 = original)"),
+    )
 
     def _effect_panel_spec(self, key):
         """Return the EffectWindow spec (title / sliders / modes) for *key*."""
@@ -21122,6 +21647,57 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                           "white paper \u2014 Opacity then fades only the lines")],
                 reset_tip="Reset form lines to its defaults",
             )
+        if key == 'toon':
+            return dict(
+                title="\U0001f36d Color Rules",
+                controls=[(k, lab, lo, hi, getattr(self, f"toon_{k}"), tip)
+                          for k, lab, lo, hi, _d, tip in self._TOON_CONTROLS],
+                choices=(self.toon_harmony, [
+                    ("free", "Free", "The picture's own colours, pushed apart (Contrast)"),
+                    ("compl", "Opp", "Complementary: two opposite colours - the strongest contrast"),
+                    ("triad", "Tri", "Triad: three colours evenly round the wheel"),
+                    ("analog", "Near", "Analogous: close neighbours - calm, harmonious"),
+                    ("split", "Split", "Split complementary: one colour and the two beside its opposite"),
+                    ("tetrad", "Quad", "Tetrad: two pairs of opposites - rich, many colours"),
+                ]),
+                toggles=[
+                    ("numbers", "Numbers", self.toon_numbers,
+                     "Write each area's family number on it - the rules are in the "
+                     "\U0001f489 Palette panel: 'from' and 'to' rows, numbered alike "
+                     "(1 = darkest)"),
+                    ("lines", "Lines", self.toon_lines,
+                     "Dark toon outlines where one family meets another"),
+                ],
+                buttons=[
+                    ("dice", "\U0001f3b2", "A random palette: another Variant of this harmony "
+                                           "(the same number gives it back - see Variant)"),
+                    ("gallery", "\U0001f3b2 Previews…",
+                     "Random palette generator: your picture in nine random palettes "
+                     "(harmonies and variants) - click one to use it"),
+                ],
+                reset_tip="Reset color rules to its defaults",
+            )
+        if key == 'iris':
+            return dict(
+                title="\U0001f99a Iridescence",
+                controls=[
+                    ("shift", "Shift", 0, 360, self.iris_shift,
+                     "Turn every colour this far round the hue wheel (°) - "
+                     "with Tones and Form at 0 this is a plain hue shift"),
+                    ("spread", "Tones", 0, 100, self.iris_spread,
+                     "The hue keeps turning from dark to light: bands of colour "
+                     "through the tones, like oil on water (100 = three rounds)"),
+                    ("flow", "Form", 0, 100, self.iris_flow,
+                     "The hue changes as the surface turns towards / away from the "
+                     "light - a sheen over the forms, like a beetle's shell"),
+                    ("vivid", "Vivid", 0, 100, self.iris_vivid,
+                     "Greys and dull colours take on the shifting colour too"),
+                    ("opacity", "Opacity", 0, 100, self.iris_opacity,
+                     "Blend the effect over the original image (0 = original)"),
+                ],
+                choices=None,
+                reset_tip="Reset iridescence to its defaults",
+            )
         if key == 'edge_detection':
             return dict(
                 title="\U0001f4d0 Edge Detection",
@@ -21173,6 +21749,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self.toggle_edge_detection(checked)
         elif key == 'form_lines':
             self.toggle_form_lines(checked)
+        elif key == 'iris':
+            self.toggle_iridescence(checked)
+        elif key == 'toon':
+            self.toggle_toon_colors(checked)
         else:
             self.toggle_object_groups(checked)
 
@@ -21203,6 +21783,18 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             elif control == 'opacity':
                 self.form_lines_opacity = max(0, min(100, int(value)))
             self._refresh_form_lines()
+        elif key == 'iris':
+            hi = 360 if control == 'shift' else 100
+            if control in ('shift', 'spread', 'flow', 'vivid', 'opacity'):
+                setattr(self, f"iris_{control}", max(0, min(hi, int(value))))
+            self._refresh_iridescence()
+        elif key == 'toon':
+            for k, _lab, lo, hi, _d, _tip in self._TOON_CONTROLS:
+                if k == control:
+                    if k == 'families' and int(value) != self.toon_families:
+                        self.toon_overrides = {}    # other families: the picked colours no longer fit
+                    setattr(self, f"toon_{k}", max(lo, min(hi, int(value))))
+            self._refresh_toon()
         else:
             if control == 'detail':
                 self.update_object_groups_detail(value)
@@ -21218,6 +21810,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if key == 'form_lines' and name == 'over_image':
             self.form_lines_over_image = bool(state)
             self._refresh_form_lines()
+        elif key == 'toon' and name in ('numbers', 'lines'):
+            setattr(self, f"toon_{name}", bool(state))
+            self._refresh_toon()
         elif key in ('color_groups', 'object_groups') and name == 'numbers':
             attr = 'color_numbers' if key == 'color_groups' else 'object_numbers'
             setattr(self, attr, bool(state))
@@ -21273,6 +21868,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 self._redraw_values()
         elif key == 'form_lines':
             self.set_form_lines_mode(mode)
+        elif key == 'toon':
+            if mode in ('free',) + tuple(self._TOON_HARMONIES) and mode != self.toon_harmony:
+                self.toon_harmony = mode
+                self._refresh_toon()
         elif key == 'object_groups':
             self.set_object_groups_mode(mode)
 
@@ -21308,6 +21907,14 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self.form_lines_mode = "contour"
             self.form_lines_over_image = False
             self.form_lines_enabled = False
+        elif key == 'iris':
+            self._reset_iris()
+        elif key == 'toon':
+            self.toon_enabled = False
+            self._reset_toon()
+            win = self._effect_windows.get('toon')
+            if win is not None:
+                win.set_toggles({"numbers": False, "lines": False})
         elif key == 'edge_detection':
             self.edge_sensitivity = 50
             self.edge_opacity = 100
@@ -21334,7 +21941,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             win = EffectWindow(spec["title"], spec["controls"],
                                choices=spec["choices"],
                                toggles=spec.get("toggles"),
-                               reset_tip=spec["reset_tip"], parent=self)
+                               reset_tip=spec["reset_tip"], parent=self,
+                               buttons=spec.get("buttons"))
+            win.button_clicked.connect(lambda name, k=key: self._on_effect_button(k, name))
             win.enable_toggled.connect(
                 lambda checked, k=key: self._on_effect_enable(k, checked))
             win.value_changed.connect(
@@ -21366,6 +21975,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             return {"density": self.form_lines_density,
                     "smooth": self.form_lines_smooth,
                     "opacity": self.form_lines_opacity}
+        if key == 'toon':
+            return {c[0]: getattr(self, f"toon_{c[0]}") for c in self._TOON_CONTROLS}
+        if key == 'iris':
+            return {k: getattr(self, f"iris_{k}")
+                    for k in ("shift", "spread", "flow", "vivid", "opacity")}
         return {"detail": self.object_groups_detail,
                 "minsize": self.object_groups_min_size,
                 "colors": self.object_groups_colors,
@@ -21378,8 +21992,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         ring is what tells you the effect itself is running.
         """
         enabled = bool(getattr(self, self._EFFECT_ENABLED_ATTR[key], False))
-        if not enabled and key in ('color_groups', 'object_groups'):
-            self._group_swatches_set(key, None)     # its numbered colours leave the palette
+        if not enabled:
+            for row, effect in self._GROUP_ROW_EFFECT.items():
+                if effect == key:
+                    self._group_swatches_set(row, None)     # its numbered colours leave the palette
         btn = getattr(self, f"{key}_btn", None)
         if btn is not None:
             btn.setStyleSheet(
@@ -21397,6 +22013,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         elif key == 'form_lines':
             win.set_choice(self.form_lines_mode)
             win.set_toggles({"over_image": self.form_lines_over_image})
+        elif key == 'toon':
+            win.set_choice(self.toon_harmony)
+            win.set_toggles({"numbers": self.toon_numbers, "lines": self.toon_lines})
 
     def _toggle_effect_window(self, key, checked):
         """Toggle an effect and its settings panel together from the toolbar.
@@ -21512,6 +22131,234 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.scaled_cache.clear()
         if self.current_image:
             self.display_image(self.current_image)
+
+    def _refresh_iridescence(self):
+        """🦚 Re-render only when the iridescence is actually on."""
+        if self.iris_enabled:
+            self.enhancement_cache.clear()
+            self.scaled_cache.clear()
+            if self.current_image:
+                self.display_image(self.current_image)
+
+    def toggle_iridescence(self, checked):
+        """🦚 Turn the iridescence (hue shift) on / off."""
+        self.iris_enabled = bool(checked)
+        self._sync_effect_window('iris')
+        self.enhancement_cache.clear()
+        self.scaled_cache.clear()
+        if self.current_image:
+            self.display_image(self.current_image)
+
+    def _refresh_toon(self):
+        """🍭 Re-render only when the color rules are actually on."""
+        if self.toon_enabled:
+            self.enhancement_cache.clear()
+            self.scaled_cache.clear()
+            if self.current_image:
+                self.display_image(self.current_image)
+
+    def toggle_toon_colors(self, checked):
+        """🍭 Turn the color rules on / off."""
+        self.toon_enabled = bool(checked)
+        self._sync_effect_window('toon')
+        self.enhancement_cache.clear()
+        self.scaled_cache.clear()
+        if self.current_image:
+            self.display_image(self.current_image)
+
+    def _reset_toon(self):
+        """🍭 Sliders and toggles back to their defaults (on / off is left)."""
+        for k, _lab, _lo, _hi, default, _tip in self._TOON_CONTROLS:
+            setattr(self, f"toon_{k}", default)
+        self.toon_numbers = False
+        self.toon_lines = False
+        self.toon_harmony = 'free'      # or one of _TOON_HARMONIES
+        self.toon_overrides = {}        # family number (1 = darkest) -> '#rrggbb' picked by hand
+
+    # -- 🎲 random palettes --------------------------------------------------
+
+    def _on_effect_button(self, key, name):
+        """One of an effect panel's extra buttons (see EffectWindow buttons)."""
+        if key == 'toon' and name == 'dice':
+            self._toon_roll_dice()
+        elif key == 'toon' and name == 'gallery':
+            self._toon_gallery_show()
+
+    def _toon_set(self, harmony=None, variant=None):
+        """🍭 Harmony / variant set from outside the panel (🎲, a preview): the
+        panel follows, the effect is turned on if it was off, redrawn."""
+        if harmony is not None:
+            self.toon_harmony = harmony
+        if variant is not None:
+            self.toon_variant = max(0, min(99, int(variant)))
+        if not self.toon_enabled:
+            self.toggle_toon_colors(True)
+        else:
+            self._sync_effect_window('toon')
+            self._refresh_toon()
+
+    def _toon_roll_dice(self):
+        """🎲 Another variant of this harmony, at random (never the one shown)."""
+        import random as _random
+        choices = [n for n in range(1, 100) if n != self.toon_variant]
+        n = _random.choice(choices)
+        self._toon_set(variant=n)
+        self.status.showMessage(f"🎲 Color Rules: variant {n} - the same number gives it back", 3000)
+
+    _TOON_GALLERY_SIZE = 9
+    _TOON_GALLERY_DIM = 240     # px: the picture is previewed this big (longer side)
+
+    def _toon_gallery_show(self):
+        """🎲 The random palette generator: the picture in nine random palettes."""
+        from random_image_viewer.widgets.palette_gallery import PaletteGallery
+        gal = self.__dict__.get('_toon_gallery')
+        if gal is None:
+            gal = self._toon_gallery = PaletteGallery(self)
+            gal.chosen.connect(self._toon_gallery_pick)
+            gal.reroll.connect(self._toon_gallery_deal)
+        if not self._toon_gallery_deal():
+            return
+        if not gal.isVisible():
+            win = self._effect_windows.get('toon')
+            if win is not None and win.isVisible():
+                gal.move(win.frameGeometry().topRight() + QPoint(8, 0))
+            gal.show()
+        gal.raise_()
+
+    def _toon_gallery_source(self):
+        """The picture the previews are made of, small."""
+        path = self.current_image
+        if not path or is_video_file(path) or is_animated_image(path):
+            return None
+        pic = QPixmap(path)
+        if pic.isNull():
+            return None
+        return pic.scaled(self._TOON_GALLERY_DIM, self._TOON_GALLERY_DIM,
+                          Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+    def _toon_gallery_deal(self):
+        """🎲 A new batch: each a random harmony and variant, the picture
+        through the color rules as now set otherwise (families, chroma, flat
+        ...). The effect's own state - and its cache of the big picture's
+        flattening - is left as it was. True when there was a picture."""
+        import random as _random
+        small = self._toon_gallery_source()
+        if small is None:
+            self.status.showMessage("🎲 Random palettes: open a still picture first", 4000)
+            return False
+        rng = _random.Random()
+        modes = list(self._TOON_HARMONIES) + ['free']
+        batch = []
+        seen = set()
+        while len(batch) < self._TOON_GALLERY_SIZE:
+            cfg = (rng.choice(modes), rng.randint(1, 99))
+            if cfg not in seen:
+                seen.add(cfg)
+                batch.append(cfg)
+        kept = {k: self.__dict__.get(k) for k in ('toon_enabled', 'toon_harmony', 'toon_variant',
+                                                  'toon_overrides', 'toon_numbers', '_toon_flat_kept',
+                                                  '_toon_last_rows')}
+        previews = []
+        names = {'free': "Free", 'compl': "Opposites", 'triad': "Triad", 'analog': "Near",
+                 'split': "Split", 'tetrad': "Quad"}
+        self._fx_piece = True           # (the palette panel's rows stay the picture's)
+        try:
+            self.toon_enabled, self.toon_overrides, self.toon_numbers = True, {}, False
+            for harmony, variant in batch:
+                self.toon_harmony, self.toon_variant = harmony, variant
+                out = self.apply_toon_colors(small)
+                colours = list((self.__dict__.get('_toon_last_rows') or ([], []))[1])
+                previews.append((out, colours, f"{names[harmony]} · variant {variant}"))
+        finally:
+            self._fx_piece = False
+            for k, v in kept.items():
+                if v is None:
+                    self.__dict__.pop(k, None)
+                else:
+                    setattr(self, k, v)
+        self._toon_gallery_batch = batch
+        current = next((i for i, cfg in enumerate(batch)
+                        if self.toon_enabled and cfg == (self.toon_harmony, self.toon_variant)), None)
+        self._toon_gallery.set_previews(previews, current)
+        return True
+
+    def _toon_gallery_pick(self, index):
+        """A preview clicked: its harmony and variant used on the picture."""
+        batch = self.__dict__.get('_toon_gallery_batch') or []
+        if 0 <= index < len(batch):
+            harmony, variant = batch[index]
+            self._toon_set(harmony, variant)
+            self.status.showMessage(f"🍭 Color Rules: {harmony}, variant {variant}", 3000)
+
+    # -- 💼 the color rules in a project -------------------------------------
+
+    def _toon_state(self):
+        """🍭 What a project keeps of the color rules: on / off, every slider,
+        the harmony, the toggles and the colours picked by hand."""
+        state = {'enabled': bool(self.toon_enabled), 'harmony': self.toon_harmony,
+                 'numbers': bool(self.toon_numbers), 'lines': bool(self.toon_lines),
+                 'picked': {str(k): v for k, v in sorted(self.toon_overrides.items())}}
+        for k, *_rest in self._TOON_CONTROLS:
+            state[k] = int(getattr(self, f"toon_{k}"))
+        return state
+
+    def _toon_restore(self, state):
+        """🍭 The color rules as a project kept them (see _toon_state). None
+        (a project saved before they were kept): as they are."""
+        if not isinstance(state, dict):
+            return
+        self._reset_toon()
+        for k, _lab, lo, hi, _d, _tip in self._TOON_CONTROLS:
+            try:
+                setattr(self, f"toon_{k}", max(lo, min(hi, int(state.get(k, getattr(self, f"toon_{k}"))))))
+            except (TypeError, ValueError):
+                pass
+        harmony = state.get('harmony', 'free')
+        self.toon_harmony = harmony if harmony in ('free',) + tuple(self._TOON_HARMONIES) else 'free'
+        self.toon_numbers = bool(state.get('numbers', False))
+        self.toon_lines = bool(state.get('lines', False))
+        picked = {}
+        for k, v in (state.get('picked') or {}).items():
+            try:
+                if QColor(v).isValid():
+                    picked[int(k)] = QColor(v).name()
+            except (TypeError, ValueError):
+                pass
+        self.toon_overrides = picked
+        self.toon_enabled = bool(state.get('enabled', False))
+        self._sync_effect_window('toon')
+        self.enhancement_cache.clear()
+        self.scaled_cache.clear()
+
+    def _toon_pick_rule_colour(self, title, number, current):
+        """🍭 A swatch double-clicked in the palette panel. On the 'to' row:
+        pick that family's colour by hand (its hue and chroma - the value
+        stays the picture's). On the 'from' row: that family back to the
+        rules (its own colour picked by hand forgotten)."""
+        if not getattr(self, 'toon_enabled', False):
+            return
+        if title.startswith(self._GROUP_ROW_TITLES['toon_from']):
+            if self.toon_overrides.pop(int(number), None) is not None:
+                self.status.showMessage(f"🍭 Family {number}: back to the rules", 3000)
+                self._refresh_toon()
+            return
+        if not title.startswith(self._GROUP_ROW_TITLES['toon_to']):
+            return
+        from PySide6.QtWidgets import QColorDialog
+        start = QColor(self.toon_overrides.get(int(number), current))
+        picked = QColorDialog.getColor(start, self, f"🍭 Family {number}: its colour")
+        if not picked.isValid():
+            return
+        self.toon_overrides[int(number)] = picked.name()
+        self.status.showMessage(
+            f"🍭 Family {number} → {picked.name()} (its values kept) · double-click its "
+            f"'from' swatch to give it back to the rules", 5000)
+        self._refresh_toon()
+
+    def _reset_iris(self):
+        self.iris_enabled = False
+        self.iris_shift, self.iris_spread, self.iris_flow = 60, 35, 25
+        self.iris_vivid, self.iris_opacity = 15, 100
 
     def set_form_lines_mode(self, mode):
         """Set the form-line technique (contour/hatch/wrap)."""
@@ -21866,8 +22713,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.form_lines_smooth = 45
         self.form_lines_opacity = 100
         self.form_lines_over_image = False
+        self._reset_iris()
+        self.toon_enabled = False
+        self._reset_toon()
         for key in ('value_filter', 'color_groups', 'object_groups',
-                    'edge_detection', 'form_lines'):
+                    'edge_detection', 'form_lines', 'iris', 'toon'):
             self._sync_effect_window(key)
 
         # Reset Curves (classical RGB levels)
@@ -23166,6 +24016,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     or getattr(self, 'color_groups_enabled', False)
                     or getattr(self, 'object_groups_enabled', False)
                     or getattr(self, 'form_lines_enabled', False)
+                    or getattr(self, 'iris_enabled', False)
+                    or getattr(self, 'toon_enabled', False)
                     or getattr(self, 'curves_enabled', False))
 
     def _gpu_view_get(self):
@@ -23832,6 +24684,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 or getattr(self, 'color_groups_enabled', False)
                 or getattr(self, 'object_groups_enabled', False)
                 or getattr(self, 'form_lines_enabled', False)
+                or getattr(self, 'iris_enabled', False)
+                or getattr(self, 'toon_enabled', False)
                 or getattr(self, 'curves_enabled', False)
                 or getattr(self, 'erase_strokes', None) or getattr(self, 'current_erase_stroke', None)):
             self.display_image(self.current_image)
@@ -25662,6 +26516,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 grid.progress.connect(self._on_grid_progress)
                 grid.pages_toggled.connect(self._on_grid_pages_toggled)
                 grid.audio_started.connect(self._on_grid_audio_started)
+                # ♪ the viewer's own song, shown and driven from its row (no
+                # second copy started from the beginning)
+                grid.external_song = self._grid_viewer_song
+                grid.external_song_toggle = self._grid_viewer_song_toggle
                 # The grid slideshow follows the viewer's ⚡ seconds, 🔀 order and
                 # ⏭ autoplay-next (clips play to their end before moving on).
                 grid.slideshow_settings = lambda: (self.timer_spin.value(), self.random_mode,
@@ -25777,6 +26635,26 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     go()
 
         player.mediaStatusChanged.connect(on_status)
+
+    def _grid_viewer_song(self):
+        """♪ The song open in the viewer, for its row in the grid: (path, ms,
+        duration ms, paused), or None when the viewer has no song loaded."""
+        path = self.current_image
+        label = getattr(self, 'image_label', None)
+        if not path or label is None or not is_audio_file(path):
+            return None
+        player = getattr(label, '_media_player', None)
+        if player is None:
+            return None
+        from PySide6.QtMultimedia import QMediaPlayer
+        playing = player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        return (path, int(player.position()), int(player.duration()), not playing)
+
+    def _grid_viewer_song_toggle(self):
+        """♪ Its row clicked in the grid: the viewer's song paused / resumed."""
+        label = getattr(self, 'image_label', None)
+        if label is not None:
+            label.video_toggle_play_pause()
 
     def _on_grid_audio_started(self, path):
         """♪ A song started in the grid: the one playing in the viewer stops,

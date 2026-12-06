@@ -95,6 +95,11 @@ DEFAULT_SETTINGS = {
     'hair_flat': 35,            # 🖌 ... 0: a round bundle, 100: a flat row of hairs
     'hair_shape': 40,           # 🖌 ... each hair's tip: 0 round, 100 a long flat dab (ribbons)
     'hair_wet': 0,              # 🖌 ... % each hair picks up the paint it passes and smears it on
+    'water_wet': 55,            # 💧 Watercolour: % how wet - a soft, feathered edge (dry: crisp, broken)
+    'water_edge': 60,           # 💧 ... % pigment pooled at the rim (wet edges), the middle paler
+    'water_grain': 45,          # 💧 ... % pigment settled into the paper's tooth (granulation)
+    'water_bleed': 40,          # 💧 ... % the edge wanders - an organic, bleeding outline
+    'water_paper': 40,          # 💧 ... the paper's tooth: % from fine (hot press) to coarse (rough)
     'smear_grab': 70,           # Smear: % how firmly hairs grab paint that stands out
     'smear_edge': 25,           # Smear: % how much it must stand out to be grabbed
     'smear_blur': 20,           # Smear: % how much the hairs also blend what they pass
@@ -130,6 +135,7 @@ SPRAY = ':spray'        # the procedural spray: specks drawn as dots, sharp at a
 RAKE = ':rake'          # a rake: tines in a row, dragged into parallel lines (see rake_path)
 SOFT = ':soft'          # a feathered round: solid middle, edge fading by Softness (see soft_path)
 HAIRS = ':hairs'        # 🖌 a procedural hair brush: uneven hairs, frayed ends (see hairs_path)
+WATER = ':water'        # 💧 a procedural watercolour wash: wet edges, granulation (see WaterStroke)
 SPRAY_SPREAD_MAX = 60      # (20 was too little to cover a large canvas)
 PARTICLE_COLOURS = 16   # 'particles' jitter: colours a stamp's specks are spread over
 PARTICLE_SETS = 16      # ... and the different colourings a stroke picks from
@@ -1235,6 +1241,52 @@ def _soft_tip(path):
     return tip
 
 
+_WATER_KEYS = (('w', 'water_wet'), ('e', 'water_edge'), ('g', 'water_grain'),
+               ('b', 'water_bleed'), ('p', 'water_paper'))
+
+
+def water_path(settings):
+    """💧 The Watercolour tip with its settings, as a path a stroke keeps (it
+    lays the same wash again at any zoom): ':water?w=<wet>&e=<edge>&g=<grain>
+    &b=<bleed>&p=<paper>', all %."""
+    parts = "&".join(f"{k}={max(0, min(100, int(settings.get(name, DEFAULT_SETTINGS[name]))))}"
+                     for k, name in _WATER_KEYS)
+    return f"{WATER}?{parts}"
+
+
+def _water_image(edge=128):
+    """💧 The tip's picture (the list's thumbnail, the cursor's outline): a
+    wash - pale middle, darker rim, a little grain."""
+    c = (edge - 1) / 2.0
+    yy, xx = np.mgrid[0:edge, 0:edge].astype(np.float32)
+    r = np.sqrt((xx - c) ** 2 + (yy - c) ** 2) / (edge / 2.0)
+    rng = np.random.default_rng(5)
+    grain = rng.random((edge, edge), dtype=np.float32)
+    inside = np.clip((1.0 - r) * edge / 3.0, 0.0, 1.0)
+    rim = np.exp(-((r - 0.9) / 0.07) ** 2)
+    alpha = inside * np.clip(0.45 + 0.55 * rim + 0.15 * (grain - 0.5), 0.0, 1.0)
+    bgra = np.empty((edge, edge, 4), np.uint8)
+    bgra[..., :3] = 255
+    bgra[..., 3] = (alpha * 255.0 + 0.5).astype(np.uint8)
+    return QImage(bgra.data, edge, edge, edge * 4, QImage.Format_ARGB32).copy()
+
+
+def _water_tip(path):
+    """💧 A Watercolour tip for *path* (see water_path, or WATER for the defaults)."""
+    values = {k: DEFAULT_SETTINGS[name] for k, name in _WATER_KEYS}
+    if '?' in path:
+        for part in path.split('?', 1)[1].split('&'):
+            try:
+                key, value = part.split('=', 1)
+                values[key] = max(0, min(100, int(value)))
+            except ValueError:
+                pass
+    tip = BrushTexture(path, _water_image(), "Watercolor (procedural)")
+    tip.watercolor = {name[6:]: values[k] / 100.0 for k, name in _WATER_KEYS}   # wet, edge, ...
+    tip.stamp_max = True        # (a stamp laid as it is: never speckled - see StampTrail)
+    return tip
+
+
 _BUILT_IN = {ROUND: (_round_image, "Round"), BRISTLES: (_bristle_image, "Bristles"),
              DUST: (_dust_image, "Dust (airbrush)"), SPRAY: (_spray_image, "Spray (procedural)")}
 
@@ -1288,6 +1340,10 @@ def load_texture(path):
         if path not in _textures:
             _textures[path] = _hairs_tip(path)
         return _textures[path]
+    if path and (path == WATER or path.startswith(WATER + '?')):
+        if path not in _textures:
+            _textures[path] = _water_tip(path)
+        return _textures[path]
     if path in _BUILT_IN:
         if path not in _textures:
             make, name = _BUILT_IN[path]
@@ -1338,6 +1394,11 @@ class StampTrail:
             self.settings['flat'] = False
         if getattr(texture, 'bristle_engine', False):
             self.settings['flat'] = True    # 🖌 bristles are laid as one stroke (BristleStroke)
+        if getattr(texture, 'watercolor', None):
+            # 💧 a wash: one even layer, never built up within the stroke (Krita's
+            # Wash mode), its stamps close enough to sweep a smooth wet area
+            self.settings['flat'] = True
+            self.settings['spacing'] = min(self.settings['spacing'], 12)
         self._sampler = sampler if self.settings['mode'] == 'smudge' else None
         self._carried = None    # smudge: the colour picked up so far
         self._load = 1.0        # smudge: how much of it is left (empty spots use it up)
@@ -3767,6 +3828,273 @@ def _bristle_segments_again(model, texture, stamps, view):
     return out
 
 
+_PAPER_TILE = 256
+_paper_tiles = {}
+
+
+def _paper_tile(kind):
+    """💧 A seamless noise tile (float32, _PAPER_TILE square), made once:
+    'grain' - the paper's tooth, fine and even, 0..1 (1 a ridge);
+    'bleed' - slow, cloudy wander for the wash's edge and blotches, -1..1.
+    White noise shaped in the frequency domain, so it repeats without a seam."""
+    tile = _paper_tiles.get(kind)
+    if tile is not None:
+        return tile
+    n = _PAPER_TILE
+    rng = np.random.default_rng(1729 if kind == 'grain' else 4242)
+    spec = np.fft.fft2(rng.standard_normal((n, n)))
+    fy = np.fft.fftfreq(n)[:, None] * n
+    fx = np.fft.fftfreq(n)[None, :] * n
+    f = np.sqrt(fx * fx + fy * fy)
+    if kind == 'grain':
+        # cells of a few tile pixels, a touch of coarser lumps under them
+        shape = np.exp(-((f - 48.0) / 26.0) ** 2) + 0.35 * np.exp(-((f - 14.0) / 8.0) ** 2)
+    else:
+        # fractal: big slow shapes with smaller ones riding on them
+        shape = np.where(f > 0, 1.0 / np.maximum(f, 1.0) ** 1.6, 0.0) * (f < 40)
+    field = np.real(np.fft.ifft2(spec * shape))
+    field = (field - field.mean()) / (field.std() + 1e-9)
+    if kind == 'grain':
+        tile = np.clip(0.5 + 0.22 * field, 0.0, 1.0)
+    else:
+        tile = np.clip(field / 2.2, -1.0, 1.0)
+    tile = np.ascontiguousarray(tile.astype(np.float32))
+    _paper_tiles[kind] = tile
+    return tile
+
+
+def _water_rgb(rgb):
+    """💧 One 0xRRGGBB for a stamp's colour (a jitter tuple: its mean / first)."""
+    if isinstance(rgb, int):
+        return rgb
+    try:
+        if rgb[0] < 0:
+            return int(particles_mean(rgb))
+        return int(rgb[1]) if len(rgb) > 1 else int(rgb[0])
+    except Exception:
+        return 0x3060a0
+
+
+class WaterStroke:
+    """💧 A watercolour wash: the procedural watercolour brush.
+
+    After the way Krita (and the painters' own practice) builds watercolour
+    out of a pixel brush, every part done procedurally:
+
+    * **Wash** (Krita's Wash painting mode): the stamps sweep a *wet area*
+      (the most any stamp gave a pixel) and a *pigment load* (the most any
+      gave it) - going over a spot again in one stroke does not darken it.
+      Strokes over strokes glaze.
+    * **Wet edges**: the pigment drifts to the rim of the wet area and dries
+      there - a dark edge, the middle paler (``edge``).
+    * **Granulation** (Krita's texture in Subtract / Darken): pigment settles
+      into the paper's tooth - a grain fixed to the *picture*, so it is the
+      same paper under every stroke and at any zoom (``grain``, ``paper``).
+    * **Wet / dry**: wet - the edge feathers out and the wash goes blotchy;
+      dry - a crisp edge that breaks on the paper's ridges (dry brush) where
+      the wet area thins out (``wet``).
+    * **Bleed**: the edge wanders with slow cloudy noise, an organic outline
+      instead of a row of round stamps (``bleed``).
+    * **Glaze** (Beer-Lambert): the colour is laid as how much light the
+      pigment lets through, per channel: over white the paper shows the pen
+      colour where the load is full, paler with less, deeper *and* richer
+      where it pooled - never a grey film. White pigment on white: nothing,
+      as in water.
+
+    The same face as FlatStroke (add / compose; *rect*: the device area it
+    covers), so the live preview, the pixels kept when the pen lifts and a
+    stroke laid again later (paint_stamps) are one and the same."""
+
+    def __init__(self, rect, source=None):
+        self.rect = rect
+        self.source = source            # (History: not for a wash - ignored)
+        h, w = max(1, rect.height()), max(1, rect.width())
+        self.shape = np.zeros((h, w), np.float32)   # the wet area (0..1, soft rim)
+        self.load = np.zeros((h, w), np.float32)    # the pigment load (stamp opacity)
+        self.rgb = None                 # the stroke's pigment (the first stamp's colour)
+        self.view = None                # picture -> device, as the stamps were laid
+        self.radius = None              # the first stamp's radius, device px
+        self.params = None
+        self._seed = (0.0, 0.0)         # where on the bleed tile this stroke starts
+
+    # -- the wet area ------------------------------------------------------
+
+    def margin(self):
+        """How far past a laid stamp compose() changes pixels: the rim's blur."""
+        return int(3 * self._rim_sigma()) + 3
+
+    def _rim_sigma(self):
+        p = self.params or {}
+        r = self.radius or 4.0
+        return max(1.0, r * (0.05 + 0.10 * p.get('wet', 0.5)))
+
+    def add(self, texture, stamps, view):
+        """Lay *stamps* (picture coords) through *view* (picture -> device).
+        Returns the device QRect that changed (the rim around it included)."""
+        self.params = getattr(texture, 'watercolor', None) or self.params or {}
+        self.view = QTransform(view)
+        scale = math.sqrt(abs(view.determinant())) or 1.0
+        H, W = self.shape.shape
+        ox, oy = self.rect.x(), self.rect.y()
+        x0d = y0d = None
+        x1d = y1d = None
+        for stamp in stamps:
+            x, y, size, _angle, opacity, rgb = stamp[:6]
+            R = size * scale / 2.0
+            if R < 0.3 or opacity <= 0:
+                continue
+            if self.rgb is None:
+                self.rgb = _water_rgb(rgb)
+                self.radius = R
+                # the bleed's place on its tile, from where the stroke starts
+                h = (int(x * 73856093) ^ int(y * 19349663)) & 0xFFFF
+                self._seed = (h % 251 * 1.7, (h // 251) % 251 * 2.3)
+            cx = view.m11() * x + view.m21() * y + view.dx() - ox
+            cy = view.m12() * x + view.m22() * y + view.dy() - oy
+            bx0, by0 = max(0, int(cx - R) - 1), max(0, int(cy - R) - 1)
+            bx1, by1 = min(W, int(cx + R) + 2), min(H, int(cy + R) + 2)
+            if bx0 >= bx1 or by0 >= by1:
+                continue
+            yy = (np.arange(by0, by1, dtype=np.float32) + 0.5 - cy)[:, None]
+            xx = (np.arange(bx0, bx1, dtype=np.float32) + 0.5 - cx)[None, :]
+            d = np.sqrt(xx * xx + yy * yy)
+            # a soft disc: full in the inner part, falling to 0 at its radius
+            disc = np.clip((R - d) / max(1.0, R * 0.45), 0.0, 1.0)
+            s = self.shape[by0:by1, bx0:bx1]
+            np.maximum(s, disc, out=s)
+            ld = self.load[by0:by1, bx0:bx1]
+            np.maximum(ld, np.float32(min(1.0, opacity)) * np.minimum(1.0, disc * 3.0), out=ld)
+            x0d = bx0 if x0d is None else min(x0d, bx0)
+            y0d = by0 if y0d is None else min(y0d, by0)
+            x1d = bx1 if x1d is None else max(x1d, bx1)
+            y1d = by1 if y1d is None else max(y1d, by1)
+        if x0d is None:
+            return None
+        m = self.margin()
+        return QRect(ox + x0d - m, oy + y0d - m, x1d - x0d + 2 * m, y1d - y0d + 2 * m).intersected(self.rect)
+
+    # -- the look -----------------------------------------------------------
+
+    def _field(self, kind, area, tile_px, shift=(0.0, 0.0)):
+        """The noise *kind* over buffer *area* (QRect, buffer coords), on the
+        paper: picture coords / *tile_px* (picture px per tile pixel)."""
+        import cv2
+        tile = _paper_tile(kind)
+        inv, ok = self.view.inverted()
+        if not ok:
+            inv = QTransform()
+        m = (QTransform.fromTranslate(area.x() + self.rect.x(), area.y() + self.rect.y())
+             * inv * QTransform.fromScale(1.0 / tile_px, 1.0 / tile_px)
+             * QTransform.fromTranslate(shift[0], shift[1]))
+        M = np.float32([[m.m11(), m.m21(), m.dx()], [m.m12(), m.m22(), m.dy()]])
+        return cv2.warpAffine(tile, M, (area.width(), area.height()),
+                              flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                              borderMode=cv2.BORDER_WRAP)
+
+    _GLAZE_STEPS = 1024     # pigment densities the glaze is worked out for
+    _GLAZE_MAX = 4.0        # ... up to this much (pooled rim, granulated, pressed)
+
+    def _glaze(self):
+        """💧 BGRA premultiplied bytes (_GLAZE_STEPS, 4) of the stroke's pigment
+        at each density d: the light it lets through per channel (linear
+        colour ** d, Beer-Lambert), as a colour + alpha that over white shows
+        exactly that - the pen colour at d = 1, paler below, deeper and richer
+        above. One colour per stroke, so worked out once."""
+        lut = self.__dict__.get('_glaze_lut')
+        if lut is not None and lut[0] == self.rgb:
+            return lut[1]
+        rgb = np.array([(self.rgb >> 16) & 255, (self.rgb >> 8) & 255, self.rgb & 255],
+                       np.float64) / 255.0
+        lin = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+        lin = np.clip(lin, 0.012, 1.0)
+        d = (np.arange(self._GLAZE_STEPS) + 0.5) * (self._GLAZE_MAX / self._GLAZE_STEPS)
+        d[0] = 0.0
+        T = lin[None, :] ** d[:, None]
+        Ts = np.where(T <= 0.0031308, T * 12.92, 1.055 * np.power(T, 1 / 2.4) - 0.055)
+        a = np.clip(1.0 - Ts.min(axis=1), 0.0, 1.0)
+        pre = np.clip(a[:, None] - (1.0 - Ts), 0.0, 1.0)        # C·a = a - (1 - Ts)
+        table = np.empty((self._GLAZE_STEPS, 4), np.uint8)
+        table[:, 0] = np.rint(pre[:, 2] * 255)
+        table[:, 1] = np.rint(pre[:, 1] * 255)
+        table[:, 2] = np.rint(pre[:, 0] * 255)
+        table[:, 3] = np.rint(a * 255)
+        self._glaze_lut = (self.rgb, table)
+        return table
+
+    @staticmethod
+    def _smooth(e0, e1, x):
+        t = np.clip((x - e0) / np.maximum(e1 - e0, 1e-6), 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+
+    def compose(self, rect):
+        """The wash inside device *rect*, premultiplied ARGB32."""
+        import cv2
+        out = QImage(rect.size(), QImage.Format_ARGB32_Premultiplied)
+        out.fill(Qt.transparent)
+        if self.rgb is None or rect.isEmpty():
+            return out
+        local = rect.translated(-self.rect.x(), -self.rect.y())
+        m = self.margin()
+        H, W = self.shape.shape
+        area = local.adjusted(-m, -m, m, m).intersected(QRect(0, 0, W, H))
+        if area.isEmpty():
+            return out
+        ys, xs = slice(area.y(), area.y() + area.height()), slice(area.x(), area.x() + area.width())
+        S = self.shape[ys, xs]
+        if not S.any():
+            return out
+        P = self.load[ys, xs]
+        p = self.params or {}
+        wet, edge, gran = p.get('wet', .55), p.get('edge', .6), p.get('grain', .45)
+        bleed, paper = p.get('bleed', .4), p.get('paper', .4)
+        scale = math.sqrt(abs(self.view.determinant())) or 1.0
+        # the paper (picture px per tile pixel: fine hot press .. rough)
+        tooth = (0.7 + 2.6 * paper) / 2.0
+        G = self._field('grain', area, tooth)
+        # the bleed's clouds: about the brush's size, smaller ones riding on them
+        cloud = max(0.25, (self.radius or 8.0) / scale * 0.8 / 64.0)
+        B = self._field('bleed', area, cloud, self._seed)
+        # ... and another place on it: how much pools where along the rim
+        B2 = self._field('bleed', area, cloud * 0.6, (self._seed[0] + 97.0, self._seed[1] + 41.0))
+
+        # the wet area's edge: wandering (bleed), feathered (wet)
+        t = 0.5 + 0.36 * bleed * B
+        soft = 0.04 + 0.24 * wet
+        Wa = self._smooth(t - soft, t + soft, S)
+        dry = 1.0 - wet
+        if dry > 0.05:
+            # dry brush: only where the wet area thins out (its edge) does the
+            # paint skip the paper's ridges - none in the body of the wash
+            hole = dry * 0.9 * np.clip(1.0 - S, 0.0, 1.0) ** 1.5 - 0.08
+            Wa = Wa * self._smooth(hole - 0.06, hole + 0.06, 1.0 - G)
+        # wet edges: pigment drifted to the rim (the area minus its blur),
+        # pooled more in some places than others
+        sigma = self._rim_sigma()
+        rim = np.clip(Wa - cv2.GaussianBlur(Wa, (0, 0), sigma), 0.0, 1.0) * 2.0
+        rim = rim * np.clip(0.75 + 0.9 * B2, 0.15, 1.6)
+        d = P * ((1.0 - 0.38 * edge) + 2.4 * edge * rim)
+        # granulation: more pigment in the tooth's valleys
+        d = d * (1.0 + gran * 1.5 * (0.5 - G))
+        # a wet wash dries blotchy
+        d = d * (1.0 + 0.22 * wet * B)
+        d = d.astype(np.float32, copy=False)
+        # back to the rect asked for, the glaze looked up by the pigment
+        cy, cx = local.y() - area.y(), local.x() - area.x()
+        bgra = np.zeros((rect.height(), rect.width(), 4), np.uint8)
+        dy0, dx0 = max(0, -cy), max(0, -cx)
+        sy0, sx0 = max(0, cy), max(0, cx)
+        hh = min(rect.height() - dy0, area.height() - sy0)
+        ww = min(rect.width() - dx0, area.width() - sx0)
+        if hh > 0 and ww > 0:
+            dd = d[sy0:sy0 + hh, sx0:sx0 + ww] * Wa[sy0:sy0 + hh, sx0:sx0 + ww]
+            idx = np.clip(dd * (self._GLAZE_STEPS / self._GLAZE_MAX), 0,
+                          self._GLAZE_STEPS - 1).astype(np.int32)
+            bgra[dy0:dy0 + hh, dx0:dx0 + ww] = self._glaze()[idx]
+        out = QImage(bgra.data, rect.width(), rect.height(), rect.width() * 4,
+                     QImage.Format_ARGB32_Premultiplied).copy()
+        return out
+
+
 def is_bristles(texture):
     """The Hair brush laid as bristles (BristleStroke)."""
     return bool(getattr(texture, 'bristle_engine', False))
@@ -3775,6 +4103,8 @@ def is_bristles(texture):
 def flat_stroke(texture, rect, source=None):
     """The flat stroke for *texture*: bristles for the Hair brush, else
     the tip dragged (FlatStroke)."""
+    if getattr(texture, 'watercolor', None):
+        return WaterStroke(rect, source)
     return BristleStroke(rect, source) if is_bristles(texture) else FlatStroke(rect, source)
 
 

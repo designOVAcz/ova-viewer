@@ -206,6 +206,22 @@ class ThumbGrid(QAbstractScrollArea):
         self._playing = None                 # {'path', 'movie' | 'media', 'frame', 'paused'}
         self._key_play = QTimer(self, singleShot=True, interval=150)   # see keyPressEvent
         self._key_play.timeout.connect(self._play_selected)
+        # ♪ Songs go on, never back to the start: where each one stopped here
+        # (picked up when it is clicked again), and the viewer's own song -
+        # the owner sets these two: () -> (path, ms, duration ms, paused) or
+        # None, and a pause / resume of it. Its row shows and drives it.
+        self._song_pos = {}                  # path -> ms it was left at in this list
+        self.external_song = lambda: None
+        self.external_song_toggle = lambda: None
+        self._ext_tick = QTimer(self, interval=250)     # the viewer's song row: its time moving on
+        self._ext_tick.timeout.connect(self._on_ext_tick)
+        self._ext_index = -1
+        # A click that would pause a playing song waits out a double-click:
+        # the double-click (enter the song, playing on) cancels it, so the
+        # song never stops for the first click of the pair.
+        self._pause_later = QTimer(self, singleShot=True)
+        self._pause_later.timeout.connect(self._do_pending_pause)
+        self._pending_pause = None           # path whose pause waits
 
         # Click-to-frame: the camera flies to fit the clicked picture.
         self._camera_anim = None
@@ -276,6 +292,7 @@ class ThumbGrid(QAbstractScrollArea):
         self._start_probe_if_needed()
         self._reset_layout()
         self._update_status()
+        self._ext_tick.start()          # ♪ the viewer's song row keeps its time up to date
 
     def set_panel_visible(self, visible):
         """The viewer's ▣ (and minimal mode) hide / show this GRID panel too."""
@@ -331,6 +348,9 @@ class ThumbGrid(QAbstractScrollArea):
     def suspend(self):
         """Grid hidden: stop decoding, playback and motion, save what was measured."""
         self._key_play.stop()
+        self._ext_tick.stop()
+        self._pause_later.stop()
+        self._pending_pause = None
         self.stop_slideshow()
         self.stop_playback()
         self._loader.request([])
@@ -354,8 +374,23 @@ class ThumbGrid(QAbstractScrollArea):
         so at most one item ever decodes frames."""
         path = self._items[i]
         pl = self._playing
+        song = item_kind(path) == 'audio'
+        ext = self._external(path) if song else None
+        if ext is not None and not (pl is not None and pl['path'] == path):
+            # ♪ the viewer's own song: its row pauses / resumes it there - one
+            # player, no second copy started from the beginning
+            if ext[3]:
+                self.stop_playback()            # (only one song at a time)
+                self.external_song_toggle()
+            else:
+                self._pause_soon(path)
+            self._update_cell(i)
+            return
         if pl is not None and pl['path'] == path:
-            self._set_clip_paused(pl, not pl['paused'])
+            if song and not pl['paused']:
+                self._pause_soon(path)          # (a double-click may follow: see there)
+            else:
+                self._set_clip_paused(pl, not pl['paused'])
             self._update_cell(i)
             return
         self.stop_playback()
@@ -367,6 +402,59 @@ class ThumbGrid(QAbstractScrollArea):
         elif os.path.splitext(path)[1].lower() in ANIMATED_EXTENSIONS:
             self._play_animation(i, path)
         if self._playing is not None:
+            self._update_cell(i)
+
+    def _autoplay(self, i):
+        """Play the item the selection / slideshow rests on, unless it plays
+        already - here, or (♪) as the viewer's own song, which is left as it
+        is: only a click pauses or resumes that."""
+        path = self._items[i]
+        if self._playing is not None and self._playing['path'] == path:
+            return
+        if item_kind(path) == 'audio' and self._external(path) is not None:
+            return
+        self.toggle_playback(i)
+
+    def _external(self, path=None):
+        """The viewer's song as (path, ms, duration ms, paused), or None; with
+        *path*: only if it is that one."""
+        try:
+            ext = self.external_song()
+        except Exception:
+            return None
+        if not ext or (path is not None and ext[0] != path):
+            return None
+        return ext
+
+    def _on_ext_tick(self):
+        """The viewer's song row repainted while it plays (its time, its line)."""
+        ext = self._external()
+        i = self._index.get(ext[0], -1) if ext else -1
+        if i != self._ext_index:
+            old, self._ext_index = self._ext_index, i
+            self._update_cell(old)          # (its glyph back to ♪)
+        if i >= 0 and not ext[3]:
+            self._update_cell(i)
+
+    def _pause_soon(self, path):
+        """Pause this song once a double-click can no longer follow."""
+        self._pending_pause = path
+        self._pause_later.start(QApplication.doubleClickInterval() + 30)
+
+    def _do_pending_pause(self):
+        path, self._pending_pause = self._pending_pause, None
+        if path is None:
+            return
+        pl = self._playing
+        if pl is not None and pl['path'] == path:
+            if not pl['paused']:
+                self._set_clip_paused(pl, True)
+        else:
+            ext = self._external(path)
+            if ext is not None and not ext[3]:
+                self.external_song_toggle()
+        i = self._index.get(path, -1)
+        if i >= 0:
             self._update_cell(i)
 
     def _play_animation(self, i, path):
@@ -426,8 +514,11 @@ class ThumbGrid(QAbstractScrollArea):
         media.durationChanged.connect(self._on_audio_duration)
         media.mediaStatusChanged.connect(self._on_audio_status)
         media.setSource(QUrl.fromLocalFile(path))
+        # ♪ where it was left in this list, not the beginning (sought once
+        # loaded - see _on_audio_status: a position set before that is lost)
+        start = int(self._song_pos.pop(path, 0) or 0)
         self._playing = {'path': path, 'media': media, 'sink': None, 'audio': out,
-                         'frame': None, 'paused': False}
+                         'frame': None, 'paused': False, 'start': start, 'last_pos': start}
         media.play()
         self.audio_started.emit(path)   # the viewer's own song makes way
 
@@ -439,7 +530,7 @@ class ThumbGrid(QAbstractScrollArea):
         pl = self._playing
         if pl is None or 'audio' not in pl or pl['paused']:
             return None
-        return pl['path'], int(pl['media'].position())
+        return pl['path'], int(pl.get('start') or pl['media'].position())
 
     def take_handoff(self):
         """The grid is closing: the song to go on in the viewer, and where -
@@ -455,8 +546,15 @@ class ThumbGrid(QAbstractScrollArea):
     def _on_audio_status(self, status):
         from PySide6.QtMultimedia import QMediaPlayer
         pl = self._playing
-        if pl is None or 'audio' not in pl or status != QMediaPlayer.MediaStatus.EndOfMedia:
+        if pl is None or 'audio' not in pl:
             return
+        if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia) \
+                and pl.get('start'):
+            pl['media'].setPosition(pl.pop('start'))    # ♪ on from where it was left
+            return
+        if status != QMediaPlayer.MediaStatus.EndOfMedia:
+            return
+        self._song_pos.pop(pl['path'], None)            # (played to the end: next time from the start)
         pl['last_pos'] = pl.get('duration', 0)
         self._update_cell(self._playing_index())
         self._on_media_cycle()          # the slideshow moves on (autoplay-next)
@@ -475,6 +573,8 @@ class ThumbGrid(QAbstractScrollArea):
         pl = self._playing
         if pl is None or 'media' not in pl:
             return
+        if pl.get('start'):
+            return      # ♪ still at 0 before the seek to where it was left (not a loop)
         # The position jumping back to the start = one full play of the clip.
         if ms + 250 < pl.get('last_pos', 0):
             self._on_media_cycle()
@@ -511,6 +611,15 @@ class ThumbGrid(QAbstractScrollArea):
             pl['movie'].setFileName("")     # close the file now, so it can be deleted
             pl['movie'].deleteLater()
         else:
+            if pl.get('audio') is not None:
+                # ♪ remembered: clicked again, it goes on from here (from the
+                # start only once it had played to its end)
+                pos = int(pl.get('start') or pl['media'].position() or 0)
+                dur = int(pl.get('duration') or 0)
+                if pos > 500 and not (dur and pos >= dur - 1000):
+                    self._song_pos[pl['path']] = pos
+                else:
+                    self._song_pos.pop(pl['path'], None)
             if pl['sink'] is not None:
                 pl['sink'].videoFrameChanged.disconnect(self._on_video_frame)
             pl['media'].positionChanged.disconnect(self._on_video_position)
@@ -728,8 +837,7 @@ class ThumbGrid(QAbstractScrollArea):
         else:
             i = (max(0, self._selected) + 1) % n
         self.focus_item(i)
-        if self._playing is None or self._playing['path'] != self._items[i]:
-            self.toggle_playback(i)
+        self._autoplay(i)
 
     def toggle_slideshow(self):
         """Tab / ▶: start or stop the slideshow."""
@@ -834,8 +942,7 @@ class ThumbGrid(QAbstractScrollArea):
             seconds = settings[0]
             autoplay_next = len(settings) > 2 and settings[2]
         self.focus_item(i)
-        if self._playing is None or self._playing['path'] != self._items[i]:
-            self.toggle_playback(i)         # GIFs / videos play while framed
+        self._autoplay(i)                   # GIFs / videos play while framed
         pl = self._playing
         if autoplay_next and pl is not None and pl['path'] == self._items[i]:
             # Like the viewer's ⏭: a clip plays to its end, then the show moves on.
@@ -1521,6 +1628,19 @@ class ThumbGrid(QAbstractScrollArea):
         inner = rect.adjusted(pad, pad, -pad, -pad)
         pl = self._playing
         playing_here = pl is not None and pl['path'] == path
+        # where the song is: playing (or paused) here, as the viewer's own
+        # song, or left part-way in this list - (ms, duration ms, paused, live)
+        where = None
+        if playing_here and 'audio' in pl:
+            where = (int(pl.get('last_pos', 0) or 0), int(pl.get('duration') or 0), pl['paused'], True)
+        else:
+            ext = self._external(path)
+            if ext is not None:
+                where = (int(ext[1] or 0), int(ext[2] or 0), bool(ext[3]), True)
+                playing_here = True
+                pl = {'paused': bool(ext[3])}       # (the glyph below)
+            elif path in self._song_pos:
+                where = (int(self._song_pos[path]), int((seconds or 0) * 1000), True, False)
         # the note (pause bars / ▶ while it plays here)
         glyph_box = QRect(inner.left(), inner.top(), min(inner.height(), inner.width() // 4),
                           inner.height())
@@ -1542,15 +1662,25 @@ class ThumbGrid(QAbstractScrollArea):
             p.setPen(QColor(self._glyph.red(), self._glyph.green(), self._glyph.blue(), 150))
             p.drawText(text, Qt.AlignRight | Qt.AlignVCenter, ext)
             text = text.adjusted(0, 0, -(efm.horizontalAdvance(ext) + pad), 0)
-        # ... and before it how long the song is, easy to read ("3:45")
-        if seconds:
-            length = format_seconds(seconds)
+        # ... and before it how long the song is, easy to read ("3:45"); while
+        # it plays (or was left part-way) where it is too ("1:23 / 3:45")
+        total = (where[1] / 1000.0 if where and where[1] else 0) or seconds
+        if total or where:
+            length = format_seconds(total) if total else ""
+            if where is not None:
+                length = f"{format_seconds(where[0] / 1000.0)} / {length}" if length \
+                    else format_seconds(where[0] / 1000.0)
             lfont = QFont(self.font())
             lfont.setPixelSize(max(8, min(18, int(h * 0.24))))
+            if where is not None and where[3]:
+                lfont.setBold(True)
             lfm = QFontMetrics(lfont)
-            if text.width() > lfm.horizontalAdvance(length) * 3:
+            if text.width() > lfm.horizontalAdvance(length) * 2.2:
                 p.setFont(lfont)
-                p.setPen(QColor(220, 220, 220) if self._bg.lightness() < 128 else QColor(50, 50, 50))
+                if where is not None and where[3]:
+                    p.setPen(self._accent.lighter(130))          # live: the song going on
+                else:
+                    p.setPen(QColor(220, 220, 220) if self._bg.lightness() < 128 else QColor(50, 50, 50))
                 p.drawText(text, Qt.AlignRight | Qt.AlignVCenter, length)
                 text = text.adjusted(0, 0, -(lfm.horizontalAdvance(length) + pad), 0)
         # title, and the line under it
@@ -1573,12 +1703,16 @@ class ThumbGrid(QAbstractScrollArea):
                        sfm.elidedText(sub, Qt.ElideRight, max(10, text.width())))
         else:
             p.drawText(text, Qt.AlignLeft | Qt.AlignVCenter, title)
-        # progress while it plays here
-        if playing_here and pl.get('duration'):
-            frac = max(0.0, min(1.0, pl.get('last_pos', 0) / pl['duration']))
+        # how far along: bright while it plays here / in the viewer, dim
+        # where it was left part-way
+        if where is not None and where[1]:
+            frac = max(0.0, min(1.0, where[0] / where[1]))
             bar = QRect(rect.left(), rect.bottom() - 2, int(w * frac), 3)
             p.fillRect(QRect(rect.left(), rect.bottom() - 2, w, 3), QColor(255, 255, 255, 30))
-            p.fillRect(bar, self._accent)
+            colour = QColor(self._accent)
+            if not where[3]:
+                colour.setAlpha(110)
+            p.fillRect(bar, colour)
         p.restore()
 
     def _paint_placeholder(self, p, rect, path, font):
@@ -1924,12 +2058,28 @@ class ThumbGrid(QAbstractScrollArea):
         self._press_item = -1
         if i >= 0:
             self._glide.stop()
-            # ♪ The song playing here goes on in the viewer from this point.
-            hand = self.audio_handoff()
-            self._handoff = hand if hand is not None and hand[0] == self._items[i] else None
+            path = self._items[i]
+            # ♪ Entering a song: it plays on, from where it is - never from the
+            # start. The first click of the pair paused nothing (that pause
+            # waits for a double-click: dropped now).
+            self._pause_later.stop()
+            self._pending_pause = None
+            self._handoff = None
+            pl = self._playing
+            ext = self._external(path) if item_kind(path) == 'audio' else None
+            if pl is not None and 'audio' in pl and pl['path'] == path:
+                # playing (or paused) here: on in the viewer from this point
+                self._handoff = (path, int(pl.get('start') or pl['media'].position()))
+            elif ext is not None:
+                # the viewer's own song: it stays there, playing
+                self.stop_playback()
+                if ext[3]:
+                    self.external_song_toggle()
             self.stop_playback()
+            if self._handoff is not None:
+                self._song_pos.pop(path, None)      # (it goes on in the viewer now)
             self._selected = i
-            self.activated.emit(self._items[i])
+            self.activated.emit(path)
 
     def mouseMoveEvent(self, event):
         pos = event.position().toPoint()
@@ -1968,7 +2118,9 @@ class ThumbGrid(QAbstractScrollArea):
                 return
             self.stop_slideshow()       # a click on the background ends it
         if i >= 0 and i == getattr(self, '_press_item', -1):
-            playing_here = self._playing is not None and self._playing['path'] == self._items[i]
+            playing_here = ((self._playing is not None and self._playing['path'] == self._items[i])
+                            or (item_kind(self._items[i]) == 'audio'
+                                and self._external(self._items[i]) is not None))
             if i == self._focused and playing_here:
                 self.toggle_playback(i)
             elif i == self._focused:
@@ -2053,5 +2205,4 @@ class ThumbGrid(QAbstractScrollArea):
         sel = self._selected
         if not self.isVisible() or not 0 <= sel < self._placed:
             return
-        if self._playing is None or self._playing['path'] != self._items[sel]:
-            self.toggle_playback(sel)
+        self._autoplay(sel)

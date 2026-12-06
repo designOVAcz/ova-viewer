@@ -15,9 +15,13 @@ class CircularCountdown(QWidget):
         self.is_paused = False       # Pause state indicator
         self.setFixedSize(QSize(24, 24))
         self.setCursor(Qt.PointingHandCursor)  # Show it's clickable
+        # ~60 FPS - but only while the ring is moving (see _on_tick). It
+        # ticked for ever, idle too: each repaint of this little ring, lying
+        # on the canvas, had the whole 🎮 GPU canvas drawn again - ~60 times a
+        # second, all the time, which made the pen / cursor feel heavy.
         self._timer = QTimer(self)
+        self._timer.setInterval(16)
         self._timer.timeout.connect(self._on_tick)
-        self._timer.start(16)  # ~60 FPS
 
         self._last_update = time.monotonic()
 
@@ -31,18 +35,32 @@ class CircularCountdown(QWidget):
     def set_total_time(self, seconds):
         self.total_time = float(max(1, seconds))
         self.update()
+        self._animate()
 
     def set_remaining_time(self, seconds):
-        self.remaining_time = float(max(0, min(self.total_time, seconds)))
+        remaining = float(max(0, min(self.total_time, seconds)))
+        if remaining == self.remaining_time and self.displayed_time == remaining:
+            return                      # (nothing to show anew)
+        self.remaining_time = remaining
         self.update()
+        self._animate()
+
+    def _animate(self):
+        """The smooth catch-up runs until the ring shows the time, then stops."""
+        if self.displayed_time != self.remaining_time and not self._timer.isActive():
+            self._timer.start()
 
     def _on_tick(self):
         # Interpolate displayed_time toward remaining_time
         alpha = 0.18  # Smoothing factor (smaller = smoother/slower)
+        before = self.displayed_time
         self.displayed_time += (self.remaining_time - self.displayed_time) * alpha
         if abs(self.displayed_time - self.remaining_time) < 0.01:
             self.displayed_time = self.remaining_time
-        self.update()
+        if self.displayed_time == self.remaining_time:
+            self._timer.stop()          # there: no more repaints until it changes
+        if self.displayed_time != before:
+            self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)

@@ -33,6 +33,7 @@ class EffectWindow(QWidget):
     toggle_changed = Signal(str, bool)
     value_changed = Signal(str, int)
     choice_changed = Signal(str)
+    button_clicked = Signal(str)        # one of the spec's extra *buttons* (its key)
     reset_requested = Signal()
     closed = Signal()
 
@@ -41,7 +42,7 @@ class EffectWindow(QWidget):
     VALUE_W = 34     # right value column width
 
     def __init__(self, title, controls, choices=None, toggles=None,
-                 reset_tip=None, parent=None):
+                 reset_tip=None, parent=None, buttons=None):
         """Build a panel for one effect.
 
         ``controls`` is a list of ``(key, label, lo, hi, default, tooltip)``
@@ -180,6 +181,18 @@ class EffectWindow(QWidget):
         footer = QHBoxLayout()
         footer.setContentsMargins(0, 0, 0, 0)
         footer.setSpacing(4)
+        # extra actions of this effect, left of Reset: (key, text, tooltip)
+        for key, text, tip in (buttons or []):
+            b = QToolButton()
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setStyleSheet(
+                "QToolButton { color: #d0d0d0; background: #34363a; border: 1px solid #4a4d50;"
+                " border-radius: 3px; padding: 2px 8px; font-size: 9pt; }"
+                "QToolButton:hover { background: #4a4d50; }")
+            b.clicked.connect(lambda _checked=False, k=key: self.button_clicked.emit(k))
+            footer.addWidget(b, 0)
         footer.addStretch(1)
         self._reset_btn = QToolButton()
         self._reset_btn.setText("↺ Reset")

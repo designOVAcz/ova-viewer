@@ -25,6 +25,19 @@ from PySide6.QtCore import Qt, Signal
 from random_image_viewer.widgets.title_drag import on_title_row
 
 
+class _GroupSwatch(QToolButton):
+    """A numbered group swatch that also tells a double-click (🍭 a rule's
+    colour picked by hand)."""
+    double_clicked = Signal()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.double_clicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
 def value_scale(steps):
     """*steps* greys from black (value 1) to white, evenly spaced in
     perceived lightness (CIE L*, as a Munsell-style value scale) - even
@@ -47,6 +60,7 @@ def value_scale(steps):
 class SnappedPaletteWindow(QWidget):
     swatch_clicked = Signal(str)
     swatch_removed = Signal(str)
+    group_swatch_double_clicked = Signal(str, int, str)    # (row title, number 1.., hex)
     closed = Signal()
     values_changed = Signal(int)
     dragging = Signal()
@@ -338,13 +352,18 @@ class SnappedPaletteWindow(QWidget):
                 lay.setSpacing(2)
                 chunk = colors[at:at + self.GROUP_PER_LINE]
                 for i, hex_color in enumerate(chunk, at + 1):
-                    sw = QToolButton(line)
+                    sw = _GroupSwatch(line)
+                    sw.double_clicked.connect(
+                        lambda t=title, n=i, c=hex_color: self.group_swatch_double_clicked.emit(t, n, c))
                     sw.setMinimumSize(14, self.SWATCH_H)        # (as tall as the ◐ Values swatches)
                     sw.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
                     sw.setText(str(i))
                     r, g, b = (int(hex_color[k:k + 2], 16) for k in (1, 3, 5))
                     ink = "#000" if (0.2126 * r + 0.7152 * g + 0.0722 * b) > 140 else "#ddd"
-                    sw.setToolTip(f"{title}  ·  {i}  ·  {hex_color.upper()}  —  click: paint with it")
+                    tip = f"{title}  ·  {i}  ·  {hex_color.upper()}  —  click: paint with it"
+                    if title.startswith("🍭 Rules: to"):
+                        tip += "  ·  double-click: pick this family's colour yourself"
+                    sw.setToolTip(tip)
                     sw.setStyleSheet(
                         f"QToolButton {{ background-color: {hex_color}; color: {ink}; font-size: 7pt;"
                         f" border: 1px solid #444; margin: 0px; padding: 0px; border-radius: 3px; }}"

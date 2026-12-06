@@ -51,6 +51,20 @@ class BrushWindow(QWidget):
          "Push: how unevenly the pixels move - 0 % a clean liquify push (the paint bends "
          "and is shoved along whole), higher cracks it into icy fragments (HeavyPaint's "
          "Blur Ice). A textured tip breaks it up more"),
+        ('water_wet', 'Wet', (0, 100), '%',
+         "Watercolor: how wet - wet feathers the edge out and the wash dries a little "
+         "blotchy; dry gives a crisp edge that breaks on the paper's tooth (dry brush)"),
+        ('water_edge', 'Edges', (0, 100), '%',
+         "Watercolor: pigment pooled at the rim as it dries - a dark edge, the middle "
+         "paler (wet edges). 0 %: an even wash"),
+        ('water_grain', 'Granulate', (0, 100), '%',
+         "Watercolor: pigment settled into the paper's valleys - a speckled, grainy wash"),
+        ('water_bleed', 'Bleed', (0, 100), '%',
+         "Watercolor: how much the edge wanders - an organic, bleeding outline instead "
+         "of a clean round brush"),
+        ('water_paper', 'Paper', (0, 100), '%',
+         "Watercolor: the paper's tooth, from fine (hot press) to coarse (rough). The "
+         "paper is the same under every stroke, fixed to the picture"),
         ('soft_softness', 'Softness', (0, 100), '%',
          "Soft tip: how much of its radius fades out - 0 % a hard disc, 100 % all feather "
          "(an airbrush)"),
@@ -668,6 +682,7 @@ class BrushWindow(QWidget):
             for prefix, shown in (('spray_', spray), ('rake_', rake),
                                   ('hair_', bool(path) and path.startswith(':hairs')),
                                   ('soft_', bool(path) and path.startswith(':soft')),
+                                  ('water_', bool(path) and path.startswith(':water')),
                                   ('smear_', self._mode_value == 'smear'),
                                   ('push_', self._mode_value == 'push')):
                 if key.startswith(prefix) and widgets[0].isVisibleTo(self) != shown:

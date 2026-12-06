@@ -1794,8 +1794,19 @@ class ImageLabel(QLabel):
         seen = getattr(self.parent_viewer, '_pen_touch_time', None)
         return seen is not None and time.monotonic() - seen < 0.5
 
+    @staticmethod
+    def _tablet_sig(event):
+        p = event.globalPosition()
+        return (int(event.type()), event.timestamp(), round(p.x(), 2), round(p.y(), 2))
+
+    def tablet_event_seen(self, event):
+        """True when *event* is the one this canvas handled last (let pass
+        on, it came up to the main window, which would hand it back)."""
+        return self.__dict__.get('_tablet_seen') == self._tablet_sig(event)
+
     def tabletEvent(self, event):
         """Handle tablet events ONLY for pen pressure during active drawing"""
+        self._tablet_seen = self._tablet_sig(event)
         viewer = self.parent_viewer
         if viewer is not None and (
                 viewer.__dict__.get('_grid_drag')
