@@ -30,7 +30,7 @@ _SLIDER_SECTION = {'smoothing': 'stroke', 'pressure_curve': 'stroke',
                    'scatter': 'stamps', 'size_jitter': 'stamps',
                    'hue_jitter': 'jitter', 'sat_jitter': 'jitter', 'val_jitter': 'jitter'}
 _TIP_PREFIXES = ('water_', 'soft_', 'spray_', 'hair_', 'rake_')
-_MODE_PREFIXES = ('smear_', 'push_', 'noise_')
+_MODE_PREFIXES = ('smear_', 'push_', 'noise_', 'distort_')
 
 
 class _Section(QWidget):
@@ -132,6 +132,16 @@ class BrushWindow(QWidget):
         ('noise_color', 'Colour', (0, 100), '%',
          "Noise: 0 % grey grain (only lighter and darker), 100 % every colour channel its "
          "own (coloured grain, as a digital camera's in the dark)"),
+        ('distort_size', 'Bands', (1, 200), 'px',
+         "Distort: how big the bands and blocks are, in screen pixels as drawn - small "
+         "for a fine, jittery glitch, big for chunky slabs. Particles: specks a seventh "
+         "of this (1 px up to 7)"),
+        ('distort_shift', 'Shift', (0, 400), 'px',
+         "Distort: how far at most a band or block is moved (screen px). 0: nothing moves "
+         "(only Split, if any)"),
+        ('distort_split', 'Split', (0, 40), 'px',
+         "Distort: red and blue pulled apart sideways - the colour fringes of a broken "
+         "signal. 0: none"),
         ('water_wet', 'Wet', (0, 100), '%',
          "Watercolor: how wet - wet feathers the edge out and the wash dries a little "
          "blotchy; dry gives a crisp edge that breaks on the paper's tooth (dry brush)"),
@@ -291,13 +301,15 @@ class BrushWindow(QWidget):
         self._mode.addItem("🌊 Smear", 'smear')
         self._mode.addItem("🧊 Push (liquify)", 'push')
         self._mode.addItem("🌫 Noise", 'noise')
+        self._mode.addItem("⚡ Distort (glitch)", 'distort')
         self._mode.setToolTip("Paint: the brush colour. Blend: mixed with what is under it. "
                               "Smudge: drags the colours under the pen along. Pick blend: Blend "
                               "with the colour under the pen where the stroke starts. Erase: the "
                               "brush rubs out what is drawn on this layer. Smear: drags the paint "
                               "under it into sharp streaks. Push: liquify - moves the paint "
                               "under it along as a mass, Ice cracks it. Noise: grain over the paint "
-                              "under it (keys 1-9).\n"
+                              "under it. Distort: the pixels under it displaced in hard steps, a glitch "
+                              "(keys 1-9, 0).\n"
                               "Lines and shapes take the mode too: a line runs the brush along it, "
                               "a shape is worked over inside its outline. For colour, gradient or "
                               "star lines and shapes: Paint")
@@ -376,6 +388,21 @@ class BrushWindow(QWidget):
         self._noise_kind.currentIndexChanged.connect(
             lambda i: self._emit('noise_kind', self._noise_kind.itemData(i)))
         inner.addWidget(self._noise_kind)
+        self._distort_kind = QComboBox()
+        self._distort_kind.addItem("Distort: slices", 'slices')
+        self._distort_kind.addItem("Distort: blocks", 'blocks')
+        self._distort_kind.addItem("Distort: stretch", 'stretch')
+        self._distort_kind.addItem("Distort: mixed", 'mixed')
+        self._distort_kind.addItem("Distort: particles", 'particles')
+        self._distort_kind.setToolTip(
+            "Distort: how the pixels are displaced - Slices: whole bands slid sideways. "
+            "Blocks: a grid of blocks knocked aside. Stretch: rows smeared from a point on "
+            "into streaks. Mixed: all of them. Particles: small specks (Bands / 7 px) "
+            "each jumped a short way, a fine pixel disturbance. Every move is whole pixels with a hard edge: "
+            "a glitch, not a smooth warp")
+        self._distort_kind.currentIndexChanged.connect(
+            lambda i: self._emit('distort_kind', self._distort_kind.itemData(i)))
+        inner.addWidget(self._distort_kind)
         # (the mixing choices: shown only in the modes they serve - see _show_mix)
         self._mixing_at = inner.count()
         self._mode_slider_at = self._mixing_at
@@ -761,14 +788,18 @@ class BrushWindow(QWidget):
         # What a mode does not use is not shown (it was greyed out, a row each)
         self._set_shown('mix', self._mix_row, mode not in ('paint', 'erase'))
         self._set_shown('noise_kind', (self._noise_kind,), mode == 'noise')
+        self._set_shown('distort_kind', (self._distort_kind,), mode == 'distort')
         if hasattr(self, '_sample'):
             self._set_shown('sample', (self._sample,),
-                            mode in ('blend', 'smudge', 'pick', 'smear', 'push', 'noise'))
+                            mode in ('blend', 'smudge', 'pick', 'smear', 'push', 'noise', 'distort'))
             self._set_shown('pigment', (self._pigment,), mode in ('blend', 'smudge', 'pick'))
             self._set_shown('brush_blend', (self._brush_blend,), mode in ('paint', 'history'))
         self._mix_name.setText({'smudge': "Carry", 'history': "Tint", 'smear': "Drag",
-                                'push': "Strength", 'noise': "Amount"}.get(mode, "Mix"))
+                                'push': "Strength", 'noise': "Amount",
+                                'distort': "Amount"}.get(mode, "Mix"))
         self._mix.setToolTip({
+            'distort': "How much is displaced: a few bands or blocks here and there at a "
+                       "few %, nearly everything under the brush at 100 %",
             'noise': "How strong the noise is: a faint grain at a few %, a heavy, gritty one "
                      "at 100 % (Specks: how many)",
             'push': "How far the paint follows the brush: 100 % the tip's middle carries it "
@@ -827,6 +858,8 @@ class BrushWindow(QWidget):
         self._size_pressure.setChecked(settings['size_pressure'])
         self._opacity_pressure.setChecked(settings['opacity_pressure'])
         self._noise_kind.setCurrentIndex(max(0, self._noise_kind.findData(settings.get('noise_kind', 'film'))))
+        self._distort_kind.setCurrentIndex(
+            max(0, self._distort_kind.findData(settings.get('distort_kind', 'slices'))))
         self._water_shape.setCurrentIndex(max(0, self._water_shape.findData(settings.get('water_tip') or '')))
         opened = settings.get('panel_open')
         if isinstance(opened, str):
@@ -868,7 +901,8 @@ class BrushWindow(QWidget):
                                   ('water_', bool(path) and path.startswith(':water')),
                                   ('smear_', self._mode_value == 'smear'),
                                   ('push_', self._mode_value == 'push'),
-                                  ('noise_', self._mode_value == 'noise')):
+                                  ('noise_', self._mode_value == 'noise'),
+                                  ('distort_', self._mode_value == 'distort')):
                 if key.startswith(prefix):
                     self._set_shown(key, widgets, shown)
         self._set_shown('water_shape', (self._water_shape,), bool(path) and path.startswith(':water'))

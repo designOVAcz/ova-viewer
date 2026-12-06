@@ -3188,7 +3188,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         kept inside the shape - a lasso in Blend softens just that area,
         in Erase cuts it out."""
         pts = [(float(p[0]), float(p[1])) for p in outline]
-        if self.brush_settings.get('mode') == 'noise':
+        if self.brush_settings.get('mode') in ('noise', 'distort'):
             return self._noise_over_shape(pts)
         a = math.radians(self._shape_angle(pts))
         ca, sa = math.cos(a), math.sin(a)
@@ -3264,8 +3264,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         finally:
             self._pending_clip = None
         made = len(self.drawn_images) > images
-        self.status.showMessage("🌫 Shape noised — Ctrl+Z to undo" if made
-                                else "Nothing to noise inside the shape", 3000)
+        if self.brush_settings.get('mode') == 'distort':
+            self.status.showMessage("⚡ Shape distorted — Ctrl+Z to undo" if made
+                                    else "Nothing to distort inside the shape", 3000)
+        else:
+            self.status.showMessage("🌫 Shape noised — Ctrl+Z to undo" if made
+                                    else "Nothing to noise inside the shape", 3000)
         return made
 
     def _line_kind(self, mark):
@@ -4603,10 +4607,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self._size_shortcuts.append(sc)
 
         # Brush mode: 1 Paint, 2 Blend, 3 Smudge, 4 History, 5 Pick blend, 6 Erase, 7 Smear, 8 Push,
-        # 9 Noise
+        # 9 Noise, 0 Distort
         self._mode_shortcuts = []
         for i, mode in enumerate(brushes.MODES, 1):
-            sc = QShortcut(str(i), self)
+            sc = QShortcut(str(i % 10), self)
             sc.activated.connect(lambda m=mode: self.set_brush_mode(m))
             self._mode_shortcuts.append(sc)
 
@@ -12623,7 +12627,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                   'push': ("🧊", "Push (liquify): moves the paint under the pen along as a mass, "
                                  "crisp - Ice cracks it into fragments (Strength, Ice in 🖌)"),
                   'noise': ("🌫", "Noise: grain over the paint under the pen - film grain, even, "
-                                  "specks or clouds; lines and shapes too (Amount, Grain, Colour in 🖌)")}
+                                  "specks or clouds; lines and shapes too (Amount, Grain, Colour in 🖌)"),
+                  'distort': ("⚡", "Distort: the pixels under the pen displaced in hard steps, a "
+                                    "glitch - bands slid, blocks knocked aside, rows stretched, "
+                                    "colours split; lines and shapes too (Amount, Size, Shift, "
+                                    "Split in 🖌)")}
 
     def _show_mode_menu(self):
         """🖍 held down (or right-clicked): every brush mode in a list under
@@ -13258,7 +13266,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             to_screen = to_screen * QTransform.fromScale(scale, scale)    # the buffer's own pixels
         self._stamp_to_screen = to_screen
         under = (self._sample_view()
-                 if self.brush_settings['mode'] in ('blend', 'smudge', 'pick', 'smear', 'push', 'noise')
+                 if self.brush_settings['mode'] in ('blend', 'smudge', 'pick', 'smear', 'push', 'noise',
+                                                    'distort')
                  else None)
         sampler = None      # (👆 Smudge moves the pixels themselves now: see SmudgeStroke)
         self._blend_under = (under.toImage().convertToFormat(QImage.Format_ARGB32_Premultiplied)
@@ -13325,6 +13334,17 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 kind=s.get('noise_kind', 'film'),
                 size=max(1, round(int(s.get('noise_size', 1)) * scale)),
                 colour=int(s.get('noise_color', 0)))
+        elif mode == 'distort' and self._blend_under is not None and image is not None:
+            # ⚡ Distort: the pixels under it displaced, a glitch (see
+            # DistortStroke); its sizes in screen px as drawn, the buffer's here
+            s = self.brush_settings
+            scale = self.__dict__.get('_live_scale', 1.0)
+            self._flat_live = brushes.DistortStroke(
+                image.rect(), self._blend_under, s['mix'] / 100.0,
+                kind=s.get('distort_kind', 'slices'),
+                size=max(1, round(int(s.get('distort_size', 14)) * scale)),
+                shift=max(0, round(int(s.get('distort_shift', 40)) * scale)),
+                split=max(0, round(int(s.get('distort_split', 0)) * scale)))
         elif mode == 'smear' and self._blend_under is not None and image is not None:
             # 🌊 Smear: drags the pixels under it into streaks (see DragStroke).
             s = self.brush_settings

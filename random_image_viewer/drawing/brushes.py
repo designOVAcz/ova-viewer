@@ -109,16 +109,21 @@ DEFAULT_SETTINGS = {
     'noise_kind': 'film',       # 🌫 Noise: 'film' grain, 'even', 'specks', 'clouds' (see noise.py)
     'noise_size': 1,            # 🌫 ... the grain, screen px as drawn
     'noise_color': 0,           # 🌫 ... % 0 grey (light only) .. 100 every channel its own
+    'distort_kind': 'slices',   # ⚡ Distort: 'slices', 'blocks', 'stretch', 'mixed' (see distort.py)
+    'distort_size': 14,         # ⚡ ... the bands' / blocks' size, screen px as drawn
+    'distort_shift': 40,        # ⚡ ... how far at most they move, screen px
+    'distort_split': 0,         # ⚡ ... red and blue pulled apart, screen px
     'smoothing': 25,            # %: the pen's way steadied (1€ filter; see StampTrail._smoothed)
     'pressure_curve': 0,        # -50..50: < 0 a light touch counts more, > 0 a firmer press needed
 }
 
-MODES = ('paint', 'blend', 'smudge', 'history', 'pick', 'erase', 'smear', 'push', 'noise')
+MODES = ('paint', 'blend', 'smudge', 'history', 'pick', 'erase', 'smear', 'push', 'noise', 'distort')
 # 'noise': grain laid over the paint under it (see NoiseStroke, noise.py)
+# 'distort': the pixels under it displaced in hard steps, a glitch (DistortStroke, distort.py)
 # 'smear': drags the very pixels under it into streaks (see DragStroke)
 # 'push': liquify - moves the pixels under it along, crisp, cracking like ice (PushStroke)
 # Modes that work on the pixels under the pen and are kept as those pixels
-PIXEL_MODES = ('blend', 'pick', 'smear', 'push', 'smudge', 'noise')
+PIXEL_MODES = ('blend', 'pick', 'smear', 'push', 'smudge', 'noise', 'distort')
 # 'erase': the stroke - tip, size, pressure, opacity - rubs paint out of the
 # layer it is drawn on instead of laying any (see main_window: Stroke.erase)
 # Modes that blend like Blend ('pick': Blend with the colour picked under the
@@ -127,7 +132,7 @@ BLENDING = ('blend', 'pick')
 # Each mode keeps its own slider (Mix / Carry / Tint): what suits one makes
 # no sense in another - Carry 100 % made Blend invisible.
 MODE_MIX = {'paint': 50, 'blend': 50, 'smudge': 70, 'history': 0, 'pick': 50, 'erase': 0,
-            'smear': 60, 'push': 85, 'noise': 35}
+            'smear': 60, 'push': 85, 'noise': 35, 'distort': 45}
 BLEND_SHOW_MAX = 0.65   # Blend at Mix 100 %: at most this much of what is under shows through
 OPACITY_STEPS = 32      # flat strokes: stamp opacities are rounded to these
 # ... but the swept body (a one-pixel profile, cheap to keep per opacity) at
@@ -2727,6 +2732,34 @@ class NoiseStroke:
         under = _image_array(self.before.copy(local))
         out = noise.apply_premultiplied(under, self.amount, self.kind, self.size, self.colour,
                                         self.seed, origin=(local.x(), local.y())).astype(np.float32)
+        grey = self.mask.copy(local).convertToFormat(QImage.Format_Grayscale8)
+        a = np.frombuffer(grey.constBits(), np.uint8, count=grey.bytesPerLine() * grey.height())
+        a = a.reshape(grey.height(), grey.bytesPerLine())[:, :grey.width()].astype(np.float32)
+        out *= (a / 255.0)[..., None]
+        return _array_image(np.clip(out + 0.5, 0, 255).astype(np.uint8))
+
+
+class DistortStroke(NoiseStroke):
+    """⚡ Distort: the pixels under the brush displaced in hard steps - bands
+    slid, blocks knocked out of place, rows stretched, channels split (see
+    distort.py). As a Noise stroke otherwise: the tip's reach is a mask, a
+    shape is filled at once (*fill*), each stroke its own pattern."""
+
+    def __init__(self, rect, work, amount, kind='slices', size=14, shift=40, split=0, seed=None):
+        super().__init__(rect, work, amount, seed=seed)
+        self.kind = kind
+        self.size, self.shift, self.split = max(1, int(size)), max(0, int(shift)), max(0, int(split))
+        self._src = _image_array(self.before)       # (read from anywhere: blocks move in)
+
+    def compose(self, rect):
+        """The displaced pixels inside device *rect*, where the brush went."""
+        local = rect.translated(-self.rect.x(), -self.rect.y()).intersected(self.before.rect())
+        if local.isEmpty():
+            return _clear_image(rect.size())
+        from random_image_viewer.drawing import distort
+        out = distort.apply_premultiplied(
+            self._src, (local.x() + self.rect.x(), local.y() + self.rect.y(), local.width(), local.height()),
+            self.amount, self.kind, self.size, self.shift, self.split, self.seed).astype(np.float32)
         grey = self.mask.copy(local).convertToFormat(QImage.Format_Grayscale8)
         a = np.frombuffer(grey.constBits(), np.uint8, count=grey.bytesPerLine() * grey.height())
         a = a.reshape(grey.height(), grey.bytesPerLine())[:, :grey.width()].astype(np.float32)
