@@ -1217,7 +1217,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         size = label.size()
         key = (sheet.cacheKey(), size.width(), size.height(), label.zoom_factor,
                label.pan_offset_x, label.pan_offset_y, self.rotation_angle, self.flipped_h,
-               self.flipped_v, self.canvas_color.rgba(), self._picture_look())
+               self.flipped_v, self._canvas_key(), self._picture_look())
         kept = self.__dict__.get('_clean_ref_kept')
         if kept is None or kept[0] != key:
             turned = self._apply_cached_transforms(sheet)
@@ -1487,7 +1487,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 layer_painter.setOpacity(getattr(self, '_live_ink_alpha', 1.0))   # the pen's transparency
                 layer_painter.drawImage(0, 0, rubbing)
                 layer_painter.end()
-            if layer.impasto and not erasing and rubbing is None:
+            if layer.impasto and not erasing and rubbing is None and self._exporting:
+                # ⛰ 💾 lit from the paint's thickness laid again at the file's
+                # size, as on screen - lit from its colours instead (the old
+                # way), every stepped edge of the paint became a lit ridge
+                image = self._impasto_export(layer, image, view, painter.worldTransform())
+            elif layer.impasto and not erasing and rubbing is None:
                 # ⛰ Lit as relief (cached; erasing shows it flat until done).
                 image = self._impasto_layer(layer, image, view, painter.worldTransform())
             painter.save()
@@ -1534,6 +1539,36 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         lit = impasto.light(image, layer.impasto, scale)
         layer.impasto_lit = (key, lit, image)
         return lit
+
+    _EXPORT_HEIGHT_FULL = 24_000_000    # px: a file's thickness map at its full size up to this, half past it
+
+    def _impasto_export(self, layer, image, view, world=None):
+        """⛰ For a file: *layer*'s image (laid at the file's size) lit from
+        its thickness, laid again at that size too - the screen's look
+        (impasto.light_height), as fine as the file. Not kept: the screen's
+        caches stay the screen's."""
+        from random_image_viewer.drawing import impasto
+        scale = self._impasto_scale(view, world)
+        w, h = image.width(), image.height()
+        share = 1.0 if w * h <= self._EXPORT_HEIGHT_FULL else 0.5
+        height = QImage(max(1, math.ceil(w * share)), max(1, math.ceil(h * share)),
+                        QImage.Format_RGBA64_Premultiplied)
+        height.fill(Qt.transparent)
+        p = QPainter(height)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        tf = QTransform()
+        tf.scale(share, share)
+        p.setWorldTransform((world if world is not None else QTransform()) * tf)
+        try:
+            marks = [(kind, m) for kind, m in self._ordered_marks(layer) if not self._is_guide(kind, m)]
+            self._paint_height_marks(p, marks, view)
+        except Exception as e:
+            print(f"⛰ export thickness failed, lit from the colour: {e!r}")
+            p.end()
+            return impasto.light(image, layer.impasto, scale)
+        p.end()
+        return impasto.light_height(image, height, layer.impasto, scale)
 
     def set_layer_impasto(self, settings):
         """⛰ Impasto on the selected layer: its settings, or None (flat)."""
@@ -3153,6 +3188,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         kept inside the shape - a lasso in Blend softens just that area,
         in Erase cuts it out."""
         pts = [(float(p[0]), float(p[1])) for p in outline]
+        if self.brush_settings.get('mode') == 'noise':
+            return self._noise_over_shape(pts)
         a = math.radians(self._shape_angle(pts))
         ca, sa = math.cos(a), math.sin(a)
         uv = [(x * ca + y * sa, -x * sa + y * ca) for x, y in pts]
@@ -3199,6 +3236,37 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         return made
 
     _SHAPE_ROWS = 24        # a shape is run in at most this many rows (see _brush_over_shape)
+
+    def _noise_over_shape(self, pts):
+        """🌫 A shape in Noise: the grain laid evenly over all of its inside
+        at once (NoiseStroke.fill) - run over in rows like the other modes,
+        the tip's soft edges left stripes of stronger and weaker grain. Kept
+        as the pixels it made, like a Noise stroke. True when it left a mark."""
+        if len(pts) < 3 or not self.current_image:
+            return False
+        images = len(self.drawn_images)
+        self._pending_clip = [tuple(p[:2]) for p in pts]
+        try:
+            x0 = sum(p[0] for p in pts) / len(pts)
+            y0 = sum(p[1] for p in pts) / len(pts)
+            self.start_free_draw_stroke(x0, y0, 1.0)
+            if not self.is_drawing_free_stroke:
+                return False
+            live = self.__dict__.get('_flat_live')
+            to_device = self.__dict__.get('_stamp_to_screen')
+            if isinstance(live, brushes.NoiseStroke) and to_device is not None:
+                box = live.fill(QPolygonF([to_device.map(QPointF(x, y)) for x, y in pts]))
+                if box is not None:
+                    old = self.__dict__.get('_flat_live_box')
+                    self._flat_live_box = box if old is None else old.united(box)
+                    self._flat_live_count = len(self._stamp_trail.stamps) if self._stamp_trail else 0
+            self.end_free_draw_stroke()
+        finally:
+            self._pending_clip = None
+        made = len(self.drawn_images) > images
+        self.status.showMessage("🌫 Shape noised — Ctrl+Z to undo" if made
+                                else "Nothing to noise inside the shape", 3000)
+        return made
 
     def _line_kind(self, mark):
         """A new free line / polyline (dict): paint, with its width in
@@ -3435,7 +3503,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 view = self._scale_pixmap(self.original_pixmap, self.current_image)
             else:
                 view = QPixmap(self.image_label.size())
-                view.fill(self.canvas_color)
+                self._fill_canvas(view)
             if view.size() != size:
                 return None
             painter = QPainter(view)
@@ -3743,6 +3811,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.canvas_color = QColor(self._settings.value("canvas_color", "#000000"))
         if not self.canvas_color.isValid():
             self.canvas_color = QColor(Qt.black)
+        # ▦ the background see-through: a checkerboard on screen, nothing in a file
+        self.canvas_clear = self._settings.value("canvas_clear", False, type=bool)
         self._canvas_popup = None
         self._canvas_popup_pos = None
         self._layer_redraw_timer = QTimer(self)
@@ -3937,6 +4007,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.iris_flow = 25           # 0-100: the hue changes as the surface turns
         self.iris_vivid = 15          # 0-100: greys and dull colours take on colour too
         self.iris_opacity = 100       # Blend over the original (0-100)
+        # 🎞 Noise: grain over the whole view (drawing/noise.py; the brush's
+        # 🌫 Noise mode lays the same over chosen areas)
+        self.grain_enabled = False
+        self._reset_grain()
         # 🍭 Color Rules - each colour family gets one replacement colour,
         # consistent in every value (dull → saturated, greys → hues, families
         # pushed apart for contrast), values kept; optional toon flattening
@@ -4446,6 +4520,13 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.ctrl_y_shortcut.activated.connect(self.redo_last_line)
         self.ctrl_shift_z_shortcut = QShortcut("Ctrl+Shift+Z", self)
         self.ctrl_shift_z_shortcut.activated.connect(self.redo_last_line)
+        # ... wherever the keyboard is in the app: as window shortcuts they
+        # fired only while the main window was the active one - after a touch
+        # on a floating panel (🖌 Brush, 📚 Layers, the 🎨 picker, an effect's
+        # panel) Ctrl+Z did nothing until ↶ was clicked. A text field keeps its
+        # own Ctrl+Z while typing in it; a modal dialog still shuts them out.
+        for sc in (self.ctrl_z_shortcut, self.ctrl_y_shortcut, self.ctrl_shift_z_shortcut):
+            sc.setContext(Qt.ApplicationShortcut)
         
         # Toggle antialiasing shortcut
         self.ctrl_shift_a_shortcut = QShortcut("Ctrl+Shift+A", self)
@@ -4521,7 +4602,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             sc.activated.connect(lambda s=sign: self.step_brush_size(s))
             self._size_shortcuts.append(sc)
 
-        # Brush mode: 1 Paint, 2 Blend, 3 Smudge, 4 History, 5 Pick blend, 6 Erase, 7 Smear, 8 Push
+        # Brush mode: 1 Paint, 2 Blend, 3 Smudge, 4 History, 5 Pick blend, 6 Erase, 7 Smear, 8 Push,
+        # 9 Noise
         self._mode_shortcuts = []
         for i, mode in enumerate(brushes.MODES, 1):
             sc = QShortcut(str(i), self)
@@ -4786,7 +4868,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         # ⟷ Scrub knobs, as HeavyPaint's: drag sideways on them. Size shows
         # the brush's outline at its real size under the panel meanwhile,
         # Jitter a sample stroke with that much colour jitter.
-        from random_image_viewer.widgets.scrub_knob import ScrubKnob, JitterKnob, ScrubPreview
+        from random_image_viewer.widgets.scrub_knob import ScrubKnob, JitterKnob, OpacityKnob, ScrubPreview
         self._size_knob = ScrubKnob("Size", 0, self._BRUSH_STEPS, rate=3.0, step=25)
         self._size_knob.value_source = lambda: self.line_thickness_slider.value()
         self._size_knob.setToolTip(
@@ -4794,6 +4876,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             "at its real size under the panel while you drag. [ and ] step it too")
         self._size_knob.scrubbed.connect(self._on_size_knob)
         _bs.addWidget(self._size_knob)
+        # ◑ opacity of the next marks: the DRAW panel's slider's twin
+        self._opacity_knob = OpacityKnob()
+        self._opacity_knob.value_source = lambda: self.line_transparency * 100.0 / 255.0
+        self._opacity_knob.colour_source = lambda: self.line_color
+        self._opacity_knob.scrubbed.connect(self._on_opacity_knob)
+        _bs.addWidget(self._opacity_knob)
         # every place that showed the size in the old label sets the knob's face
         self.line_thickness_label = self._size_knob
         self._size_knob.setText(f"{self.line_thickness}px")
@@ -4945,6 +5033,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.iris_btn = QToolButton(); self.iris_btn.setText("\U0001f99a"); self.iris_btn.setToolTip("Iridescence: the colours shift round the hue wheel - by tone and by the form's turn, like oil on water - values kept — click to turn it on and open its settings panel"); self.iris_btn.setCheckable(True); self.iris_btn.setFixedSize(24,24); self.iris_btn.toggled.connect(lambda c: self._toggle_effect_window('iris', c)); toolbar.addWidget(self.iris_btn)
         add_spacer(2)
         self.toon_btn = QToolButton(); self.toon_btn.setText("\U0001f36d"); self.toon_btn.setToolTip("Color Rules: every colour family gets its own replacement colour, the same in every value - dull to saturated, greys to hues, families pushed apart for contrast - values kept, optional toon look — click to turn it on and open its settings panel"); self.toon_btn.setCheckable(True); self.toon_btn.setFixedSize(24,24); self.toon_btn.toggled.connect(lambda c: self._toggle_effect_window('toon', c)); toolbar.addWidget(self.toon_btn)
+        self.grain_btn = QToolButton(); self.grain_btn.setText("\U0001f39e"); self.grain_btn.setToolTip("Noise: grain over the whole picture - film grain, even noise, specks or soft clouds, grey or coloured (moving on videos and GIFs). For noise in chosen areas only: the brush's \U0001f32b Noise mode, with a shape tool or the brush — click to turn it on and open its settings panel"); self.grain_btn.setCheckable(True); self.grain_btn.setFixedSize(24,24); self.grain_btn.toggled.connect(lambda c: self._toggle_effect_window('grain', c)); toolbar.addWidget(self.grain_btn)
         add_spacer(2)
         # Curves (classical RGB levels): opens a dedicated floating panel
         self.curves_btn = QToolButton(); self.curves_btn.setText("📈"); self.curves_btn.setToolTip("Curves (RGB levels): open panel with Black/White/Midtone per channel"); self.curves_btn.setCheckable(True); self.curves_btn.setFixedSize(24,24); self.curves_btn.toggled.connect(self._toggle_curves_window); toolbar.addWidget(self.curves_btn)
@@ -5194,7 +5283,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 'grayscale_toggle_btn', 'contrast_toggle_btn', 'gamma_toggle_btn',
                 'lut_toggle_btn', 'value_filter_btn',
                 'color_groups_btn', 'object_groups_btn',
-                'edge_detection_btn', 'form_lines_btn', 'iris_btn', 'toon_btn',
+                'edge_detection_btn', 'form_lines_btn', 'iris_btn', 'toon_btn', 'grain_btn',
                 'curves_btn', 'studio_fx_btn', 'studio_fx_left_btn', 'studio_ref_clean_btn',
                 'studio_fx_bake_btn',
                 'grayscale_slider', 'contrast_slider', 'gamma_slider',
@@ -6304,6 +6393,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         # --- Apply edge detection (plane changes) ---
         if self.edge_detection_enabled:
             frame_pixmap = self.apply_edge_detection(frame_pixmap)
+        # --- 🎞 Noise, last: a moving grain on a playing film ---
+        if self.grain_enabled:
+            frame_pixmap = self.apply_grain(frame_pixmap, frame=True)
 
         # --- Apply rotation / flips ---
         if self.rotation_angle != 0 or self.flipped_h or self.flipped_v:
@@ -6319,7 +6411,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if self.image_visible:
             return self._scale_pixmap(self.original_pixmap, self.current_image)
         blank_pixmap = QPixmap(self.image_label.size())
-        blank_pixmap.fill(self.canvas_color)
+        self._fill_canvas(blank_pixmap)
         return blank_pixmap
 
     def _paint_frame_marks(self, final):
@@ -6957,6 +7049,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         # --- Apply edge detection (plane changes) ---
         if self.edge_detection_enabled:
             frame_pixmap = self.apply_edge_detection(frame_pixmap)
+        # --- 🎞 Noise, last: a moving grain on a playing film ---
+        if self.grain_enabled:
+            frame_pixmap = self.apply_grain(frame_pixmap, frame=True)
 
         # --- Apply rotation / flips ---
         if self.rotation_angle != 0 or self.flipped_h or self.flipped_v:
@@ -7149,7 +7244,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 bool(getattr(self, 'color_groups_enabled', False)),
                 bool(getattr(self, 'edge_detection_enabled', False)),
                 bool(getattr(self, 'iris_enabled', False)),
-                bool(getattr(self, 'toon_enabled', False)))
+                bool(getattr(self, 'toon_enabled', False)),
+                bool(getattr(self, 'grain_enabled', False)))
 
     def _gpu_make_way(self):
         """🎮 A video / GIF is to play on the plain canvas: the GPU canvas (up
@@ -7211,7 +7307,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         
         # Cache key: enhancement settings, rotation and flips. This cache holds the
         # picture before marks go on, so a new mark leaves it good.
-        cache_key = f"{img_path}_{self.grayscale_value}_{self.contrast_value}_{self.gamma_value}_{self.rotation_angle}_{self.flipped_h}_{self.flipped_v}_{self.current_lut_name}_{self.lut_strength}_v{int(self.value_filter_enabled)}-{self.value_levels}-{self.value_filter_opacity}{self._value_filter_sig()}{self._numbers_sig()}_c{int(self.color_groups_enabled)}-{self.color_groups_count}-{self.color_groups_field}-{self.color_groups_opacity}_o{int(self.object_groups_enabled)}-{self.object_groups_mode}-{self.object_groups_detail}-{self.object_groups_min_size}-{self.object_groups_opacity}-k{self.object_groups_colors}_e{int(self.edge_detection_enabled)}-{self.edge_mode}-{self.edge_sensitivity}-{self.edge_opacity}-{self.edge_color.name() if self.edge_color else 'def'}_f{int(self.form_lines_enabled)}-{self.form_lines_mode}-{self.form_lines_density}-{self.form_lines_smooth}-{self.form_lines_opacity}-{int(self.form_lines_over_image)}{self._iris_sig()}{self._toon_sig()}_cv{self._curves_signature()}-{self.line_color.name()}_s{int(self.studio_mode)}{int(self.studio_fx_canvas)}{int(self.studio_fx_left)}"
+        cache_key = f"{img_path}_{self.grayscale_value}_{self.contrast_value}_{self.gamma_value}_{self.rotation_angle}_{self.flipped_h}_{self.flipped_v}_{self.current_lut_name}_{self.lut_strength}_v{int(self.value_filter_enabled)}-{self.value_levels}-{self.value_filter_opacity}{self._value_filter_sig()}{self._numbers_sig()}_c{int(self.color_groups_enabled)}-{self.color_groups_count}-{self.color_groups_field}-{self.color_groups_opacity}_o{int(self.object_groups_enabled)}-{self.object_groups_mode}-{self.object_groups_detail}-{self.object_groups_min_size}-{self.object_groups_opacity}-k{self.object_groups_colors}_e{int(self.edge_detection_enabled)}-{self.edge_mode}-{self.edge_sensitivity}-{self.edge_opacity}-{self.edge_color.name() if self.edge_color else 'def'}_f{int(self.form_lines_enabled)}-{self.form_lines_mode}-{self.form_lines_density}-{self.form_lines_smooth}-{self.form_lines_opacity}-{int(self.form_lines_over_image)}{self._iris_sig()}{self._toon_sig()}{self._grain_sig()}_cv{self._curves_signature()}-{self.line_color.name()}_s{int(self.studio_mode)}{int(self.studio_fx_canvas)}{int(self.studio_fx_left)}"
 
         # Check enhanced cache first
         if cache_key in self.enhancement_cache:
@@ -7327,7 +7423,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if not self.image_visible:
             # Create a blank pixmap with the same size but keep lines visible
             blank_pixmap = QPixmap(scaled_pixmap.size())
-            blank_pixmap.fill(self.canvas_color)  # The background layer
+            self._fill_canvas(blank_pixmap)  # The background layer
             
             # If there are lines, draw them on the blank pixmap
             if self.lines_visible and (self.has_marks()):
@@ -7458,6 +7554,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         # Apply edge detection (plane changes) AFTER all tonal processing
         if self.edge_detection_enabled:
             pixmap = self.apply_edge_detection(pixmap)
+        # 🎞 Noise last: over the reductions (posterized, it would be gone)
+        if self.grain_enabled:
+            pixmap = self.apply_grain(pixmap)
         return pixmap
 
     def _any_effect_on(self):
@@ -7467,7 +7566,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     or self.curves_enabled or self.value_filter_enabled
                     or self.color_groups_enabled or self.object_groups_enabled
                     or self.form_lines_enabled or self.edge_detection_enabled
-                    or self.iris_enabled or self.toon_enabled)
+                    or self.iris_enabled or self.toon_enabled or self.grain_enabled)
 
     def _fx_layers_on(self):
         """True when a shown layer with effects on has marks to put under
@@ -7708,7 +7807,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                               tuple(id(m) for m in marks)))
         s = min(1.0, self._FX_PATCH_MAX_SIDE / max(base.width(), base.height()))
         key = (self.current_image, base.cacheKey(), self._fx_settings_sig(), tuple(reach),
-               mark_transform.EDITS, s, picture.x(), self.canvas_color.rgba(),
+               mark_transform.EDITS, s, picture.x(), self._canvas_key(),
                tuple(id(layer) for layer in self.layers))
         kept = self.__dict__.get('_fx_patch_kept')
         if kept is not None and kept[0] == key:
@@ -7732,7 +7831,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
     _FX_SETTING_PREFIXES = ('grayscale_', 'contrast_', 'gamma_', 'lut_', 'current_lut',
                             'curves_', 'value_', 'color_groups_', 'object_groups_',
-                            'form_lines_', 'edge_', 'studio_', 'iris_', 'toon_')
+                            'form_lines_', 'edge_', 'studio_', 'iris_', 'toon_', 'grain_')
 
     # ◧ Studio: the view's effects are for looking at the picture, so by
     # default they leave the grey canvas (and what is painted on it) alone;
@@ -7967,7 +8066,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             if k.startswith(self._FX_SETTING_PREFIXES) and isinstance(v, plain)))
         colour = self.edge_color.rgba() if getattr(self, 'edge_color', None) is not None else None
         return (img_path, size.width(), size.height(), self._fx_view_params()[1:],
-                self.rotation_angle, self.flipped_h, self.flipped_v, self.canvas_color.rgba(),
+                self.rotation_angle, self.flipped_h, self.flipped_v, self._canvas_key(),
                 self._fx_paint_signature(), self._curves_signature(), colour, settings)
 
     def _picture_look(self):
@@ -8009,7 +8108,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         # and every stroke ends in a redraw; marks are painted on a copy.
         sheet = self._picture_underlay()
         fit_key = (pixmap.cacheKey(), size.width(), size.height(), zoom_factor,
-                   pan_x, pan_y, self.canvas_color.rgba(), self._picture_look(),
+                   pan_x, pan_y, self._canvas_key(), self._picture_look(),
                    sheet.rgba() if sheet is not None else None)
         fits = getattr(self, '_fit_cache', None)
         if fits is None:
@@ -8044,7 +8143,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         
         # Create a pixmap the size of the label
         final_pixmap = QPixmap(size)
-        final_pixmap.fill(self.canvas_color)  # The background layer
+        self._fill_canvas(final_pixmap)  # The background layer
         
         # Calculate the position to draw the zoomed image
         # Center the zoomed image in the label, then apply pan offset
@@ -9972,6 +10071,64 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     #: The form field is read on a picture at most this big (it is smooth).
     _IRIS_FIELD_MAX_DIM = 768
 
+    def _grain_sig(self):
+        """🎞 The noise settings, for the effect cache key."""
+        if not getattr(self, 'grain_enabled', False):
+            return "_g0"
+        return (f"_g1-{self.grain_amount}-{self.grain_size}-{self.grain_colour}"
+                f"-{self.grain_kind}-{self.grain_seed}")
+
+    def apply_grain(self, pixmap, frame=False):
+        """🎞 Noise over the whole *pixmap* (see drawing/noise.py): Amount,
+        Grain (size, px of the picture), Colour, and the kind. A piece of
+        the view run through the effects alone (the live stroke) gets the
+        same grain as the whole would, from where it sits (_fx_piece_at).
+        *frame*: a video / GIF frame - with Moving, each its own grain."""
+        try:
+            if not pixmap or pixmap.isNull() or not self.grain_enabled or int(self.grain_amount) <= 0:
+                return pixmap
+            import numpy as np
+            from random_image_viewer.drawing import noise
+            image = pixmap.toImage()
+            if image.isNull():
+                return pixmap
+            if image.format() != QImage.Format.Format_RGBA8888:
+                image = image.convertToFormat(QImage.Format.Format_RGBA8888)
+            w, h = image.width(), image.height()
+            bpl = image.bytesPerLine()
+            arr = np.frombuffer(image.constBits(), np.uint8, count=bpl * h).reshape(h, bpl)[:, :w * 4]
+            arr = arr.reshape(h, w, 4)
+            seed = int(self.grain_seed)
+            if frame and self.grain_moving:
+                self._grain_frame = (self.__dict__.get('_grain_frame', 0) + 1) % 4096
+                seed += 7919 * self._grain_frame
+            origin = self.__dict__.get('_fx_piece_at') or (0, 0)
+            out = np.empty((h, w, 4), np.uint8)
+            out[..., :3] = noise.apply(arr[..., :3], int(self.grain_amount) / 100.0, self.grain_kind,
+                                       int(self.grain_size), int(self.grain_colour), seed, origin)
+            out[..., 3] = arr[..., 3]
+            qout = QImage(out.data, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+            return QPixmap.fromImage(qout)
+        except Exception as e:
+            print(f"apply_grain error: {e}")
+            return pixmap
+
+    def _refresh_grain(self):
+        if self.grain_enabled:
+            self.enhancement_cache.clear()
+            self.scaled_cache.clear()
+            if self.current_image:
+                self.display_image(self.current_image)
+
+    def toggle_grain(self, checked):
+        """🎞 The noise effect on / off."""
+        self.grain_enabled = bool(checked)
+        self._sync_effect_window('grain')
+        self.enhancement_cache.clear()
+        self.scaled_cache.clear()
+        if self.current_image:
+            self.display_image(self.current_image)
+
     def apply_iridescence(self, pixmap):
         """🦚 Turn the colours round the hue wheel, keeping their values.
 
@@ -11450,7 +11607,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 and pixmap.size().scaled(size, Qt.KeepAspectRatio) == pixmap.size()
                 and self._picture_look() == (100, 'Normal') and self._picture_underlay() is None):
             final = QPixmap(size)
-            final.fill(self.canvas_color)
+            self._fill_canvas(final)
             painter = QPainter(final)
             painter.drawPixmap((size.width() - pixmap.width()) // 2 + int(self.image_label.pan_offset_x),
                                (size.height() - pixmap.height()) // 2 + int(self.image_label.pan_offset_y),
@@ -11634,7 +11791,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         return all(layer.is_plain() for layer in self.layers) and not self._fx_layers_on()
 
     def _layers_signature(self):
-        return "|".join([self.canvas_color.name()] + [layer.signature() for layer in self.layers])
+        return "|".join([str(self._canvas_key())] + [layer.signature() for layer in self.layers])
 
     def _redraw_layers(self):
         self._update_layer_chip()
@@ -11764,7 +11921,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self._push_group_swatches()     # 📸 a layer's kept colours come and go with it
         if self._layer_window is not None:
             self._layer_window.set_layers(self.layers, self.active_layer)
-            self._layer_window.set_background(self.canvas_color)
+            self._layer_window.set_background(self.canvas_color, self.canvas_clear)
             self._layer_window.set_picture(
                 self.image_visible,
                 None if self.under_canvas is None else self.under_canvas_visible,
@@ -11773,13 +11930,125 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     def set_canvas_color(self, color):
         """The background layer: what shows around the picture, and instead of
         it when hidden. Marks can be drawn on it like on the picture."""
-        if not color.isValid() or color == self.canvas_color:
+        if not color.isValid() or (color == self.canvas_color and not self.canvas_clear):
             return
         self.canvas_color = QColor(color)
         self._settings.setValue("canvas_color", self.canvas_color.name())
+        if self.canvas_clear:           # (a colour picked: a colour wanted, not ▦)
+            self.canvas_clear = False
+            self._settings.setValue("canvas_clear", False)
         if self._layer_window is not None:
-            self._layer_window.set_background(self.canvas_color)
+            self._layer_window.set_background(self.canvas_color, self.canvas_clear)
         self._layer_redraw_timer.start()    # a picker drag sends many of these
+
+    # -- ▦ the background see-through ------------------------------------
+    #
+    # A checkerboard where the background shows, as paint programs show
+    # transparency; 💾 View as shown saves it transparent there. (The parts
+    # of the sheet - 🎨 Painting only ... - never had the background in them.)
+
+    _canvas_override = None     # a colour laid instead, for a moment (see _view_see_through)
+    _CHECKER = None
+
+    @classmethod
+    def _checker_tile(cls):
+        if cls._CHECKER is None:
+            n = 8
+            tile = QPixmap(2 * n, 2 * n)
+            tile.fill(QColor('#8c8c8c'))
+            p = QPainter(tile)
+            light = QColor('#a9a9a9')
+            p.fillRect(0, 0, n, n, light)
+            p.fillRect(n, n, n, n, light)
+            p.end()
+            cls._CHECKER = tile
+        return cls._CHECKER
+
+    def _canvas_brush(self):
+        """What the background layer is laid with: its colour, or ▦ the checkerboard."""
+        if self._canvas_override is not None:
+            return QBrush(self._canvas_override)
+        if self.__dict__.get('canvas_clear'):
+            return QBrush(self._checker_tile())
+        return QBrush(self.canvas_color)
+
+    def _canvas_key(self):
+        """The background, for the caches' keys."""
+        if self._canvas_override is not None:
+            return ('over', self._canvas_override.rgba())
+        return 'clear' if self.__dict__.get('canvas_clear') else self.canvas_color.rgba()
+
+    def _fill_canvas(self, target):
+        """*target* (QPixmap / QImage) filled with the background layer."""
+        brush = self._canvas_brush()
+        if brush.style() == Qt.SolidPattern:
+            target.fill(brush.color())
+            return
+        p = QPainter(target)
+        p.fillRect(QRect(0, 0, target.width(), target.height()), brush)
+        p.end()
+
+    def set_canvas_clear(self, on):
+        """▦ in 📚: the background see-through (a checkerboard), or its colour."""
+        on = bool(on)
+        if on == self.canvas_clear:
+            return
+        self.canvas_clear = on
+        self._settings.setValue("canvas_clear", on)
+        if self._layer_window is not None:
+            self._layer_window.set_background(self.canvas_color, on)
+        self._layer_redraw_timer.start()
+        self.status.showMessage("▦ Background see-through - 💾 View as shown saves it transparent"
+                                if on else "Background colour", 3000)
+
+    def _view_see_through(self):
+        """The view as shown with the background transparent: drawn once on
+        black and once on white - where the two differ, the background
+        showed through (that much), so effects and soft edges come out right
+        whatever the effects do. None when it cannot."""
+        try:
+            import numpy as np
+            shots = []
+            for colour in (QColor(0, 0, 0), QColor(255, 255, 255)):
+                self._canvas_override = colour
+                self._force_cpu_frame = True
+                try:
+                    self._display_image_now(self.current_image)
+                finally:
+                    self._force_cpu_frame = False
+                    self._canvas_override = None
+                pm = self.image_label.pixmap()
+                if pm is None or pm.isNull():
+                    return None
+                shots.append(pm.toImage().convertToFormat(QImage.Format_RGB32))
+            # (and the view as it was)
+            self._force_cpu_frame = True
+            try:
+                self._display_image_now(self.current_image)
+            finally:
+                self._force_cpu_frame = False
+            self._cpu_frame_stale = False
+            black, white = shots
+            if black.size() != white.size():
+                return None
+            w, h = black.width(), black.height()
+
+            def arr(img):
+                a = np.frombuffer(img.constBits(), np.uint8).reshape(h, img.bytesPerLine())
+                return a[:, :w * 4].reshape(h, w, 4)[:, :, :3].astype(np.float32)
+
+            b, wh = arr(black), arr(white)
+            alpha = np.clip(1.0 - (wh - b).mean(axis=2) / 255.0, 0.0, 1.0)
+            rgb = np.where(alpha[..., None] > 1e-3, b / np.maximum(alpha[..., None], 1e-3), 0)
+            out = np.empty((h, w, 4), np.uint8)
+            out[:, :, :3] = np.clip(rgb + 0.5, 0, 255).astype(np.uint8)
+            out[:, :, 3] = (alpha * 255 + 0.5).astype(np.uint8)
+            image = QImage(out.data, w, h, w * 4, QImage.Format_ARGB32).copy()
+            image.setDevicePixelRatio(black.devicePixelRatio())
+            return image
+        except Exception as e:
+            print(f"▦ see-through view failed: {e!r}")
+            return None
 
     def choose_canvas_color(self):
         """Drop the line colour's picker under the background swatch, in its own
@@ -11923,6 +12192,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             win.remove_requested.connect(self.remove_layer)
             win.move_requested.connect(self.move_layer)
             win.background_requested.connect(self.choose_canvas_color)
+            win.background_clear_toggled.connect(self.set_canvas_clear)
             win.picture_toggled.connect(self.toggle_image_visibility)
             win.under_canvas_toggled.connect(self.set_under_canvas)
             win.picture_opacity_changed.connect(self.set_picture_opacity)
@@ -12351,7 +12621,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                   'smear': ("🌊", "Smear: drags the paint under the pen into streaks, specks and "
                                   "lines pulled out sharp (Drag in 🖌)"),
                   'push': ("🧊", "Push (liquify): moves the paint under the pen along as a mass, "
-                                 "crisp - Ice cracks it into fragments (Strength, Ice in 🖌)")}
+                                 "crisp - Ice cracks it into fragments (Strength, Ice in 🖌)"),
+                  'noise': ("🌫", "Noise: grain over the paint under the pen - film grain, even, "
+                                  "specks or clouds; lines and shapes too (Amount, Grain, Colour in 🖌)")}
 
     def _show_mode_menu(self):
         """🖍 held down (or right-clicked): every brush mode in a list under
@@ -12552,7 +12824,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     view = self._scale_pixmap(self.original_pixmap, self.current_image)
                 else:
                     view = QPixmap(size)
-                    view.fill(self.canvas_color)
+                    self._fill_canvas(view)
             painter = QPainter(view)
             self._paint_marks(painter, view.width(), view.height(), *params,
                               which=lambda layer: id(layer) in allowed)
@@ -12774,7 +13046,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         """↺ in the Brush panel: every brush setting back to its default -
         the tip and the mode stay (size and colour are not brush settings)."""
         keep = {k: v for k, v in self.brush_settings.items()
-                if k in ('texture', 'mode') or (k.startswith(('texture_', 'size_'))
+                if k in ('texture', 'mode', 'panel_open') or (k.startswith(('texture_', 'size_'))
                                                 and k not in brushes.DEFAULT_SETTINGS)}   # (each mode's tip and size too, not size_pressure)
         self.brush_settings = dict(brushes.DEFAULT_SETTINGS)
         self.brush_settings.update(keep)
@@ -12831,7 +13103,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if key in ('angle', 'angle_mode', 'mode', 'spray_spread', 'rake_tines', 'rake_tine',
                    'rake_wobble', 'soft_softness', 'hair_count', 'hair_vary', 'hair_ragged',
                    'hair_soft', 'hair_seed', 'hair_width', 'hair_flat', 'hair_shape',
-                   'hair_wet') and self.free_draw_mode:
+                   'hair_wet', 'water_tip') and self.free_draw_mode:
             self.apply_tool_cursor()
 
     def _add_brush_textures(self, paths):
@@ -12986,7 +13258,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             to_screen = to_screen * QTransform.fromScale(scale, scale)    # the buffer's own pixels
         self._stamp_to_screen = to_screen
         under = (self._sample_view()
-                 if self.brush_settings['mode'] in ('blend', 'smudge', 'pick', 'smear', 'push')
+                 if self.brush_settings['mode'] in ('blend', 'smudge', 'pick', 'smear', 'push', 'noise')
                  else None)
         sampler = None      # (👆 Smudge moves the pixels themselves now: see SmudgeStroke)
         self._blend_under = (under.toImage().convertToFormat(QImage.Format_ARGB32_Premultiplied)
@@ -13043,6 +13315,16 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self._flat_live = brushes.PushStroke(image.rect(), self._blend_under, s['mix'] / 100.0,
                                                  ice=s.get('push_ice', 40) / 100.0, backdrop=backdrop,
                                                  paint=paint)
+        elif mode == 'noise' and self._blend_under is not None and image is not None:
+            # 🌫 Noise: grain over the paint under it (see NoiseStroke); its
+            # size in screen px as drawn, the buffer's own px here
+            s = self.brush_settings
+            scale = self.__dict__.get('_live_scale', 1.0)
+            self._flat_live = brushes.NoiseStroke(
+                image.rect(), self._blend_under, s['mix'] / 100.0,
+                kind=s.get('noise_kind', 'film'),
+                size=max(1, round(int(s.get('noise_size', 1)) * scale)),
+                colour=int(s.get('noise_color', 0)))
         elif mode == 'smear' and self._blend_under is not None and image is not None:
             # 🌊 Smear: drags the pixels under it into streaks (see DragStroke).
             s = self.brush_settings
@@ -16737,6 +17019,15 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         s = self.brush_settings
         return max(int(s.get(k, 0) or 0) for k in self._JITTER_KEYS)
 
+    def _on_opacity_knob(self, pct, done):
+        """◑ Opacity knob scrubbed: as the DRAW panel's slider (which sets it)."""
+        slider = self.__dict__.get('line_transparency_slider')
+        value = max(0, min(255, int(round(pct * 255 / 100))))
+        if slider is not None:
+            slider.setValue(value)
+        else:
+            self.update_line_transparency(value)
+
     def _on_jitter_knob_start(self):
         """A drag on 🎲 starts: the three jitters keep the proportions they have."""
         s = self.brush_settings
@@ -16943,6 +17234,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         win = getattr(self, '_brush_window', None)
         if win is not None:
             win.show_opacity(round(value * 100 / 255))     # the 🖌 panel's twin
+        knob = self.__dict__.get('_opacity_knob')
+        if knob is not None and not knob.is_scrubbing():
+            knob.update()                                   # ◑ in PAINT too
 
     def choose_line_color(self, anchor=None):
         """Drop the inline colour picker under the colour button.
@@ -17525,7 +17819,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         new palette entries all change colour behind its back, and a picker
         left open on the canvas has to keep showing the truth.
         """
-        for knob in (self.__dict__.get('_jitter_knob'), self.__dict__.get('paint_color_btn')):
+        for knob in (self.__dict__.get('_jitter_knob'), self.__dict__.get('paint_color_btn'),
+                     self.__dict__.get('_opacity_knob')):
             if knob is not None:
                 knob.update()       # 🎲 / 🎨 their disc is the brush colour
         if self._canvas_popup is not None and self._canvas_popup.isVisible():
@@ -17547,7 +17842,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self.edge_color = QColor(color.red(), color.green(), color.blue())
             # Update button background to show selected color
             self.line_color_btn.setStyleSheet(f"QToolButton {{ background-color: {self.line_color.name()}; border: 1px solid #666; }}")
-            for knob in (self.__dict__.get('_jitter_knob'), self.__dict__.get('paint_color_btn')):
+            for knob in (self.__dict__.get('_jitter_knob'), self.__dict__.get('paint_color_btn'),
+                     self.__dict__.get('_opacity_knob')):
                 if knob is not None:
                     knob.update()       # 🎲 / 🎨 their disc is the brush colour
             # Clear LUT cache since line appearance changed
@@ -18422,7 +18718,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 return False
         else:
             under = QImage(w, h, fmt)
-            under.fill(self.canvas_color)
+            self._fill_canvas(under)
         sheet = self._under_sheet_layer()
         below = {id(l) for l in self.layers[:index]}
         p = QPainter(under)
@@ -19094,11 +19390,13 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             area = box.adjusted(-margin, -margin, margin, margin).intersected(under.rect())
             self._fx_palette_pin = live[4]
             self._fx_piece = True       # (no numbers on a piece: they'd be the piece's)
+            self._fx_piece_at = (area.x(), area.y())    # (🎞 its grain: the whole's, from there)
             try:
                 piece = self._effect_chain_over_paint(with_stroke(area), "live-piece")
             finally:
                 self._fx_palette_pin = None
                 self._fx_piece = False
+                self._fx_piece_at = None
             painter = QPainter(live[2])
             painter.setCompositionMode(QPainter.CompositionMode_Source)
             painter.drawPixmap(box.topLeft(), piece, box.translated(-area.topLeft()))
@@ -20122,7 +20420,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self._hidden_types.discard(os.path.splitext(path)[1].lower())
         items = list(getattr(self, '_all_items', []) or [])
         if path not in items:
-            anchor = self.current_image
+            # (💼 opened from the list: after the project's own entry)
+            anchor = self.__dict__.get('_project_anchor') or self.current_image
             idx = items.index(anchor) + 1 if anchor in items else len(items)
             items.insert(idx, path)
         self._set_playlist_items(items)
@@ -21094,6 +21393,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     return
                 final_pixmap = self.image_label.pixmap().copy()
 
+            if self.__dict__.get('canvas_clear') and self.current_image:
+                clear = self._view_see_through()    # ▦ transparent where the background shows
+                if clear is not None:
+                    final_pixmap = QPixmap.fromImage(clear)
             final_pixmap = self._view_with_crosses(final_pixmap)    # ✛ while they show
             # Auto-save to the Downloads folder with a unique name (no dialog)
             if self.current_image:
@@ -21549,6 +21852,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         'form_lines': 'form_lines_enabled',
         'iris': 'iris_enabled',
         'toon': 'toon_enabled',
+        'grain': 'grain_enabled',
     }
 
     #: 🍭 Color Rules sliders: (key, label, lo, hi, default, tooltip)
@@ -21698,6 +22002,34 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 choices=None,
                 reset_tip="Reset iridescence to its defaults",
             )
+        if key == 'grain':
+            return dict(
+                title="\U0001f39e Noise",
+                controls=[
+                    ("amount", "Amount", 0, 100, self.grain_amount,
+                     "How strong the noise is - a faint grain at a few %, heavy grit at 100 "
+                     "(Specks: how many)"),
+                    ("size", "Grain", 1, 40, self.grain_size,
+                     "The grain's size in pixels of the picture - 1 fine, bigger coarse and "
+                     "blotchy (Clouds: its smallest mottles)"),
+                    ("colour", "Colour", 0, 100, self.grain_colour,
+                     "0: grey grain (lighter / darker only); 100: every colour channel its own, "
+                     "a coloured grain like a digital camera's in the dark"),
+                ],
+                choices=(self.grain_kind, [
+                    ("film", "Film", "Film grain: strongest in the midtones, fading in deep "
+                                     "shadows and highlights"),
+                    ("even", "Even", "The same noise everywhere (Gaussian)"),
+                    ("specks", "Specks", "Salt and pepper: scattered light and dark specks"),
+                    ("clouds", "Clouds", "Soft mottling from big to small - an uneven, "
+                                         "painterly surface"),
+                ]),
+                toggles=[("moving", "Moving", self.grain_moving,
+                          "Videos and GIFs: new grain every frame, as on film (off: the grain "
+                          "stays put, like dust on the screen)")],
+                buttons=[("reseed", "\U0001f3b2 New grain", "Another random grain, the same settings")],
+                reset_tip="Reset noise to its defaults",
+            )
         if key == 'edge_detection':
             return dict(
                 title="\U0001f4d0 Edge Detection",
@@ -21753,6 +22085,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self.toggle_iridescence(checked)
         elif key == 'toon':
             self.toggle_toon_colors(checked)
+        elif key == 'grain':
+            self.toggle_grain(checked)
         else:
             self.toggle_object_groups(checked)
 
@@ -21795,6 +22129,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                         self.toon_overrides = {}    # other families: the picked colours no longer fit
                     setattr(self, f"toon_{k}", max(lo, min(hi, int(value))))
             self._refresh_toon()
+        elif key == 'grain':
+            lo, hi = (1, 40) if control == 'size' else (0, 100)
+            if control in ('amount', 'size', 'colour'):
+                setattr(self, f"grain_{control}", max(lo, min(hi, int(value))))
+            self._refresh_grain()
         else:
             if control == 'detail':
                 self.update_object_groups_detail(value)
@@ -21813,6 +22152,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         elif key == 'toon' and name in ('numbers', 'lines'):
             setattr(self, f"toon_{name}", bool(state))
             self._refresh_toon()
+        elif key == 'grain' and name == 'moving':
+            self.grain_moving = bool(state)
         elif key in ('color_groups', 'object_groups') and name == 'numbers':
             attr = 'color_numbers' if key == 'color_groups' else 'object_numbers'
             setattr(self, attr, bool(state))
@@ -21874,6 +22215,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 self._refresh_toon()
         elif key == 'object_groups':
             self.set_object_groups_mode(mode)
+        elif key == 'grain':
+            from random_image_viewer.drawing import noise
+            if mode in noise.KINDS and mode != self.grain_kind:
+                self.grain_kind = mode
+                self._refresh_grain()
 
     def _on_effect_reset(self, key):
         """Reset button in a panel clicked."""
@@ -21909,6 +22255,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self.form_lines_enabled = False
         elif key == 'iris':
             self._reset_iris()
+        elif key == 'grain':
+            self._reset_grain()
+            win = self._effect_windows.get('grain')
+            if win is not None:
+                win.set_choice(self.grain_kind)
+                win.set_toggles({"moving": self.grain_moving})
         elif key == 'toon':
             self.toon_enabled = False
             self._reset_toon()
@@ -21980,6 +22332,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if key == 'iris':
             return {k: getattr(self, f"iris_{k}")
                     for k in ("shift", "spread", "flow", "vivid", "opacity")}
+        if key == 'grain':
+            return {k: getattr(self, f"grain_{k}") for k in ("amount", "size", "colour")}
         return {"detail": self.object_groups_detail,
                 "minsize": self.object_groups_min_size,
                 "colors": self.object_groups_colors,
@@ -22016,6 +22370,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         elif key == 'toon':
             win.set_choice(self.toon_harmony)
             win.set_toggles({"numbers": self.toon_numbers, "lines": self.toon_lines})
+        elif key == 'grain':
+            win.set_choice(self.grain_kind)
+            win.set_toggles({"moving": self.grain_moving})
 
     def _toggle_effect_window(self, key, checked):
         """Toggle an effect and its settings panel together from the toolbar.
@@ -22183,6 +22540,13 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self._toon_roll_dice()
         elif key == 'toon' and name == 'gallery':
             self._toon_gallery_show()
+        elif key == 'grain' and name == 'reseed':
+            import random
+            self.grain_seed = random.randrange(1, 1 << 30)
+            if not self.grain_enabled:
+                self._on_effect_enable('grain', True)
+            else:
+                self._refresh_grain()
 
     def _toon_set(self, harmony=None, variant=None):
         """🍭 Harmony / variant set from outside the panel (🎲, a preview): the
@@ -22359,6 +22723,13 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.iris_enabled = False
         self.iris_shift, self.iris_spread, self.iris_flow = 60, 35, 25
         self.iris_vivid, self.iris_opacity = 15, 100
+
+    def _reset_grain(self):
+        self.grain_enabled = False
+        self.grain_amount, self.grain_size, self.grain_colour = 30, 1, 0
+        self.grain_kind = 'film'
+        self.grain_moving = True        # videos / GIFs: new grain every frame, as film
+        self.grain_seed = 7
 
     def set_form_lines_mode(self, mode):
         """Set the form-line technique (contour/hatch/wrap)."""
@@ -22714,10 +23085,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.form_lines_opacity = 100
         self.form_lines_over_image = False
         self._reset_iris()
+        self._reset_grain()
         self.toon_enabled = False
         self._reset_toon()
         for key in ('value_filter', 'color_groups', 'object_groups',
-                    'edge_detection', 'form_lines', 'iris', 'toon'):
+                    'edge_detection', 'form_lines', 'iris', 'toon', 'grain'):
             self._sync_effect_window(key)
 
         # Reset Curves (classical RGB levels)
@@ -24018,6 +24390,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     or getattr(self, 'form_lines_enabled', False)
                     or getattr(self, 'iris_enabled', False)
                     or getattr(self, 'toon_enabled', False)
+                    or getattr(self, 'grain_enabled', False)
                     or getattr(self, 'curves_enabled', False))
 
     def _gpu_view_get(self):
@@ -24140,7 +24513,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         overlay = None
         if guides_all:
             overlay = lambda p, g=guides_all, v=view: self._paint_layer_marks(p, g, *v)
-        return self.canvas_color, items, overlay
+        return self._canvas_brush(), items, overlay
 
     def _gpu_warm_up(self):
         """Shown once see-through and put away: OpenGL starting up took more
@@ -24164,7 +24537,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             return
         try:
             gpu.ensure_shown()
-            gpu.set_scene(self.canvas_color, [])
+            gpu.set_scene(self._canvas_brush(), [])
             gpu.repaint()
             QTimer.singleShot(300, lambda: None if gpu.active else gpu.put_away())
         except Exception as e:
@@ -24630,7 +25003,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         dpr = label.devicePixelRatioF() or 1.0
         frame = QPixmap(max(1, round(w * dpr)), max(1, round(h * dpr)))
         frame.setDevicePixelRatio(dpr)
-        frame.fill(self.canvas_color)
+        self._fill_canvas(frame)
         p = QPainter(frame)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         p.setTransform(back * new_tf)
@@ -24686,6 +25059,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 or getattr(self, 'form_lines_enabled', False)
                 or getattr(self, 'iris_enabled', False)
                 or getattr(self, 'toon_enabled', False)
+                or getattr(self, 'grain_enabled', False)
                 or getattr(self, 'curves_enabled', False)
                 or getattr(self, 'erase_strokes', None) or getattr(self, 'current_erase_stroke', None)):
             self.display_image(self.current_image)
@@ -24749,7 +25123,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 if not self.image_visible:
                     # Create a blank pixmap with the same size but keep lines visible
                     blank_pixmap = QPixmap(final_pixmap.size())
-                    blank_pixmap.fill(self.canvas_color)  # The background layer
+                    self._fill_canvas(blank_pixmap)  # The background layer
                     
                     # If there are lines, copy them from final_pixmap to blank_pixmap
                     if self.lines_visible and (self.has_marks()):
@@ -24851,7 +25225,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     if not self.image_visible:
                         # Create a blank pixmap with the same size but keep lines visible
                         blank_pixmap = QPixmap(final_pixmap.size())
-                        blank_pixmap.fill(self.canvas_color)  # The background layer
+                        self._fill_canvas(blank_pixmap)  # The background layer
                         
                         # If there are lines, copy them from final_pixmap to blank_pixmap
                         if self.lines_visible and (self.has_marks()):
@@ -24962,7 +25336,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             if not self.image_visible:
                 # Create a blank pixmap with the same size but keep lines visible
                 blank_pixmap = QPixmap(final_pixmap.size())
-                blank_pixmap.fill(self.canvas_color)  # The background layer
+                self._fill_canvas(blank_pixmap)  # The background layer
                 
                 # If there are lines, copy them from final_pixmap to blank_pixmap
                 if self.lines_visible and (self.has_marks()):
@@ -25046,7 +25420,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 if not self.image_visible:
                     # Create a blank pixmap with the same size but keep lines visible
                     blank_pixmap = QPixmap(final_pixmap.size())
-                    blank_pixmap.fill(self.canvas_color)  # The background layer
+                    self._fill_canvas(blank_pixmap)  # The background layer
                     
                     # If there are lines, copy them from final_pixmap to blank_pixmap
                     if self.lines_visible and (self.has_marks()):
@@ -26995,6 +27369,20 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         onto the history stack (used by history-back/forward navigation).
         """
         if not path:
+            return
+
+        from random_image_viewer import project_file
+        if project_file.is_project(path):
+            # 💼 A project in the list: opened as its painting. Its picture is
+            # slotted in right after it (see _insert_canvas_into_playlist), so
+            # next / previous go on through the folder from here - and that
+            # load is what goes into the history.
+            if os.path.isfile(path):
+                self._project_anchor = path
+                try:
+                    self.open_project(path)
+                finally:
+                    self._project_anchor = None
             return
 
         if is_pdf_file(path):

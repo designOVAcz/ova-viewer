@@ -17,8 +17,8 @@ Signals:
 
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
                                QLabel, QLineEdit, QSizePolicy, QToolButton)
-from PySide6.QtGui import QColor, QPainter, QImage, QPen, QLinearGradient, QPainterPath
-from PySide6.QtCore import Qt, Signal, QRect, QRectF, QPoint, QPointF, QEvent
+from PySide6.QtGui import QColor, QPainter, QImage, QPen, QLinearGradient, QPainterPath, QFont
+from PySide6.QtCore import Qt, Signal, QRect, QRectF, QPoint, QPointF, QEvent, QSettings
 
 from random_image_viewer.drawing import okhsl
 
@@ -121,6 +121,239 @@ class _HueLightField(QWidget):
     def mouseMoveEvent(self, event):
         if event.buttons() & Qt.LeftButton:
             self._pick(event.position())
+
+
+class _StepGrid(QWidget):
+    """▦ The colour in steps: a 9 × 9 grid of swatches round it - the hue
+    turning across (cooler left, warmer right), lighter up, darker down - at
+    its saturation, in OKLab (as the field: a row is one lightness to the
+    eye). Click a swatch: it is the colour, and the grid moves to stand
+    round it, so you walk to the next shade or the neighbouring hue a step
+    at a time. Beside it a hue strip (jump to another hue) and the step size
+    1-9 (how far apart the swatches are; the wheel over the grid too).
+
+    ◐ (grey): the swatches as their values only."""
+
+    picked = Signal(float, float)       # hue, lightness: a swatch chosen (also while dragged over)
+    hue_changed = Signal(float)         # the hue strip
+    step_changed = Signal(int)          # 1..9
+
+    N = 9
+    CELL = 17
+    STRIP_X, STRIP_W = 159, 13
+    NUM_X = 177
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(204, self.N * self.CELL)
+        self.setCursor(Qt.PointingHandCursor)
+        self._hue, self._sat, self._light = 0.08, 0.6, 0.6
+        self._step = 3
+        self._grey = False
+        self._held = None           # (hue, light) the grid stands round while a drag is on
+        self._at = None             # the swatch under the drag (col, row)
+        self._rgb = None            # the swatches' colours, worked out for the state shown
+
+    # -- state -----------------------------------------------------------
+
+    def set_state(self, hue, sat, light):
+        self._hue, self._sat, self._light = hue, sat, light
+        if self._held is None:
+            self._rgb = None
+        self.update()
+
+    def set_step(self, step):
+        self._step = max(1, min(9, int(step)))
+        self._rgb = None
+        self.update()
+
+    def step(self):
+        return self._step
+
+    def set_grey(self, on):
+        self._grey = bool(on)
+        self._rgb = None
+        self.update()
+
+    def _steps(self):
+        """(hue step in turns, lightness step) for the step size: 1 a few
+        degrees and a hair of value apart, 9 the whole wheel across."""
+        k = self._step
+        return 5.0 * k / 360.0, 0.02 + 0.02 * k
+
+    _LO, _HI = 0.02, 0.985      # the darkest / lightest a row goes
+
+    def _rows(self):
+        """(lightness step, the colour's row): the rows slide so that none
+        runs past white or black - near either end the colour's frame moves
+        off the middle instead of the top rows all coming out white. Big
+        steps that cannot fit at all are squeezed to fit."""
+        _dh, dl = self._steps()
+        light0 = self._held[1] if self._held is not None else self._light
+        n = self.N
+        dl = min(dl, (self._HI - self._LO) / (n - 1))
+        row = n // 2
+        while row > 0 and light0 + row * dl > self._HI + 1e-6:
+            row -= 1
+        while row < n - 1 and light0 - (n - 1 - row) * dl < self._LO - 1e-6:
+            row += 1
+        return dl, row
+
+    def _cell_hl(self, col, row):
+        """The hue and lightness of the swatch at *col*, *row*."""
+        hue0, light0 = self._held if self._held is not None else (self._hue, self._light)
+        dh, _dl = self._steps()
+        dl, mid = self._rows()
+        c = self.N // 2
+        # (OKLab's hue runs red, yellow, green, cyan, blue: backwards across,
+        # so warmer is to the right - from a green, yellow right, cyan left)
+        hue = (hue0 - (col - c) * dh) % 1.0
+        light = min(self._HI, max(self._LO, light0 + (mid - row) * dl))
+        return hue, light
+
+    def _colours(self):
+        if self._rgb is None:
+            import numpy as np
+            cols, rows = np.meshgrid(np.arange(self.N), np.arange(self.N))
+            hl = [self._cell_hl(c, r) for r, c in zip(rows.ravel(), cols.ravel())]
+            hue = np.array([h for h, _ in hl]).reshape(self.N, self.N)
+            light = np.array([l for _, l in hl]).reshape(self.N, self.N)
+            rgb = okhsl.to_rgb(hue, 0.0 if self._grey else self._sat, light)
+            self._rgb = np.clip(rgb, 0.0, 1.0)
+        return self._rgb
+
+    # -- drawing ---------------------------------------------------------
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        n, cell = self.N, self.CELL
+        side = n * cell
+        rgb = self._colours()
+        p.save()
+        p.setClipPath(_rounded(QRect(0, 0, side, side), 5))
+        # (no smoothing, each a pixel over its neighbours: at 150 % a cell
+        # edge falls mid-pixel and showed as a pale seam)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        for r in range(n):
+            for c in range(n):
+                p.fillRect(QRectF(c * cell, r * cell, cell + 1, cell + 1),
+                           QColor.fromRgbF(*[float(v) for v in rgb[r, c]]))
+        p.restore()
+        # the colour itself, and the swatch under a drag
+        mid = (n // 2, self._rows()[1])
+        frames = [mid]
+        if self._at is not None and self._at != mid:
+            frames.append(self._at)
+        for i, (c, r) in enumerate(frames):
+            box = QRectF(c * cell + 1.5, r * cell + 1.5, cell - 3, cell - 3)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(0, 0, 0, 200), 2.5))
+            p.drawRect(box)
+            p.setPen(QPen(QColor(240, 240, 240) if i == 0 else QColor(255, 204, 0), 1))
+            p.drawRect(box)
+        # the hue strip, the hue marked
+        strip = QRectF(self.STRIP_X, 0, self.STRIP_W, side)
+        grad = QLinearGradient(0, 0, 0, side)
+        import numpy as np
+        hues = (_HUE0 + np.linspace(0.0, 1.0, 25)) % 1.0
+        cols = np.clip(okhsl.to_rgb(hues, np.full(25, 0.9), np.full(25, 0.72)), 0, 1)
+        for t, c in zip(np.linspace(0.0, 1.0, 25), cols):
+            grad.setColorAt(float(t), QColor.fromRgbF(*[float(v) for v in c]))
+        p.fillPath(_rounded(strip, 4), grad)
+        hue = self._held[0] if self._held is not None else self._hue
+        y = ((hue - _HUE0) % 1.0) * (side - 1)
+        p.setPen(QPen(QColor(0, 0, 0, 170), 3))
+        p.drawLine(QPointF(self.STRIP_X - 1, y), QPointF(self.STRIP_X + self.STRIP_W + 1, y))
+        p.setPen(QPen(QColor(245, 245, 245), 1.2))
+        p.drawLine(QPointF(self.STRIP_X - 1, y), QPointF(self.STRIP_X + self.STRIP_W + 1, y))
+        # the step sizes
+        font = QFont(self.font())
+        font.setBold(True)
+        font.setPointSizeF(9.5)
+        p.setFont(font)
+        for k in range(1, 10):
+            box = QRectF(self.NUM_X, (k - 1) * cell, self.width() - self.NUM_X, cell)
+            if k == self._step:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor('#5a7be0'))
+                p.drawRoundedRect(box.adjusted(1, 0.5, -1, -0.5), 3, 3)
+                p.setPen(QColor(255, 255, 255))
+            else:
+                p.setPen(QColor('#9aa0a6'))
+            p.drawText(box, Qt.AlignCenter, str(k))
+        p.end()
+
+    # -- input -----------------------------------------------------------
+
+    def _cell_at(self, pos):
+        side = self.N * self.CELL
+        x = min(max(pos.x(), 0.0), side - 1.0)
+        y = min(max(pos.y(), 0.0), side - 1.0)
+        return int(x // self.CELL), int(y // self.CELL)
+
+    def _part(self, pos):
+        if pos.x() < self.N * self.CELL + 2:
+            return 'grid'
+        if pos.x() < self.NUM_X - 1:
+            return 'strip'
+        return 'steps'
+
+    def _strip_hue(self, pos):
+        side = self.N * self.CELL
+        y = min(max(pos.y(), 0.0), side - 1.0)
+        return (_HUE0 + y / max(1, side - 1)) % 1.0
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        pos = event.position()
+        self._part_held = part = self._part(pos)
+        if part == 'grid':
+            # the grid stays put while the press lasts; it moves to stand
+            # round the colour when let go
+            self._held = (self._hue, self._light)
+            self._drag_to(pos)
+        elif part == 'strip':
+            self.hue_changed.emit(self._strip_hue(pos))
+        else:
+            k = int(pos.y() // self.CELL) + 1
+            if 1 <= k <= 9 and k != self._step:
+                self.set_step(k)
+                self.step_changed.emit(k)
+
+    def _drag_to(self, pos):
+        at = self._cell_at(pos)
+        if at != self._at:
+            self._at = at
+            self.update()
+            self.picked.emit(*self._cell_hl(*at))
+
+    def mouseMoveEvent(self, event):
+        if not event.buttons() & Qt.LeftButton:
+            return
+        part = getattr(self, '_part_held', None)
+        if part == 'grid' and self._held is not None:
+            self._drag_to(event.position())
+        elif part == 'strip':
+            self.hue_changed.emit(self._strip_hue(event.position()))
+
+    def mouseReleaseEvent(self, event):
+        self._part_held = None
+        if self._held is not None:
+            self._held, self._at = None, None
+            self._rgb = None            # round the colour picked now
+            self.update()
+
+    def wheelEvent(self, event):
+        # the wheel: the step size (up: bigger steps)
+        dy = event.angleDelta().y()
+        if dy:
+            k = max(1, min(9, self._step + (1 if dy > 0 else -1)))
+            if k != self._step:
+                self.set_step(k)
+                self.step_changed.emit(k)
+        event.accept()
 
 
 class _SatBar(QWidget):
@@ -315,6 +548,31 @@ class ColorPickerPopup(QWidget):
         self._title.dragged.connect(lambda: self.set_pinned(True))
         header.addWidget(self._title, 1)
 
+        # ▦ the field or the grid of steps; ◐ the grid in values only
+        tool_style = ("QToolButton { background: transparent; border: none; font-size: 10pt;"
+                      " padding: 0px; color: #aab; }"
+                      "QToolButton:hover { background: #3c3f44; border-radius: 3px; }"
+                      "QToolButton:checked { background: #4a5a7a; border-radius: 3px; color: #fff; }")
+        self._grey_btn = QToolButton()
+        self._grey_btn.setText("\u25d0")
+        self._grey_btn.setCheckable(True)
+        self._grey_btn.setFixedSize(20, 18)
+        self._grey_btn.setCursor(Qt.PointingHandCursor)
+        self._grey_btn.setToolTip("Values only: the grid's swatches in grey, to judge how light "
+                                  "each step is (the colour picked is still the colour)")
+        self._grey_btn.setStyleSheet(tool_style)
+        header.addWidget(self._grey_btn, 0)
+        self._grid_btn = QToolButton()
+        self._grid_btn.setText("\u25a6")
+        self._grid_btn.setCheckable(True)
+        self._grid_btn.setFixedSize(20, 18)
+        self._grid_btn.setCursor(Qt.PointingHandCursor)
+        self._grid_btn.setToolTip("Grid of steps: the colour with its neighbours round it - hue "
+                                  "across, lighter / darker down - click one to step there. "
+                                  "Off: the smooth field")
+        self._grid_btn.setStyleSheet(tool_style)
+        header.addWidget(self._grid_btn, 0)
+
         self._pin_btn = QToolButton()
         self._pin_btn.setText("\U0001f4cc")
         self._pin_btn.setCheckable(True)
@@ -350,6 +608,10 @@ class ColorPickerPopup(QWidget):
         self._bar = _SatBar()
         self._bar.setToolTip("Saturation: from grey to the most intense colour the screen shows")
         inner.addWidget(self._field)
+        self._grid = _StepGrid()
+        self._grid.setToolTip("Click a swatch: that colour, and the grid steps round it. Hue strip: "
+                              "jump to a hue. 1-9 (or the wheel here): how far apart the steps are")
+        inner.addWidget(self._grid)
         inner.addSpacing(-2)
         inner.addWidget(self._bar)
 
@@ -396,6 +658,49 @@ class ColorPickerPopup(QWidget):
 
         self._field.changed.connect(self._on_field)
         self._bar.changed.connect(self._on_bar)
+        self._grid.picked.connect(self._on_field)          # (hue, lightness, as the field)
+        self._grid.hue_changed.connect(lambda h: self._set_hsl(h, self._hsl[1], self._hsl[2]))
+        self._grid.step_changed.connect(lambda k: self._store('picker_step', int(k)))
+        # (shared by every picker: the last view chosen, the step, grey)
+        self._grid.set_step(self._stored('picker_step', 3, int))
+        self._grid.set_grey(self._stored('picker_grey', False, bool))
+        self._grey_btn.setChecked(self._grid._grey)
+        self._show_grid(self._stored('picker_grid', False, bool))
+        self._grid_btn.toggled.connect(self._on_grid_toggled)
+        self._grey_btn.toggled.connect(self._on_grey_toggled)
+
+    # ▦ the grid of steps
+    @staticmethod
+    def _stored(key, default, kind):
+        try:
+            value = QSettings("OvaViewer", "RandomImageViewer").value(key, default)
+            if kind is bool:
+                return value in (True, 'true', '1', 1)
+            return kind(value)
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _store(key, value):
+        QSettings("OvaViewer", "RandomImageViewer").setValue(key, value)
+
+    def _show_grid(self, on):
+        on = bool(on)
+        self._grid_btn.blockSignals(True)
+        self._grid_btn.setChecked(on)
+        self._grid_btn.blockSignals(False)
+        self._grid.setVisible(on)
+        self._field.setVisible(not on)
+        self._grey_btn.setVisible(on)
+        self.adjustSize()
+
+    def _on_grid_toggled(self, on):
+        self._show_grid(on)
+        self._store('picker_grid', bool(on))
+
+    def _on_grey_toggled(self, on):
+        self._grid.set_grey(on)
+        self._store('picker_grey', bool(on))
 
     # ── public API ──
     def enable_second(self, on=True):
@@ -511,6 +816,7 @@ class ColorPickerPopup(QWidget):
     def _show_hsl(self, h, s, l, colour):
         self._hsl = (h, s, l)
         self._field.set_state(h, s, l, colour)
+        self._grid.set_state(h, s, l)
         self._bar.set_state(h, s, l)
 
     def _set_hsl(self, h, s, l):

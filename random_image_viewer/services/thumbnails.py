@@ -36,6 +36,7 @@ from PySide6.QtGui import QImage, QImageReader, QImageIOHandler
 
 from random_image_viewer.constants import (
     IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, DOCUMENT_EXTENSIONS, AUDIO_EXTENSIONS,
+    PROJECT_EXTENSIONS,
 )
 
 THUMB_EDGE = 384                    # long edge of a standard cached thumbnail, px
@@ -366,6 +367,9 @@ def make_thumbnail(path, edge=THUMB_EDGE):
             return _decode_video(path, edge)
         if ext in DOCUMENT_EXTENSIONS:
             return _decode_page(path, 0, edge)
+        if ext in PROJECT_EXTENSIONS:
+            from random_image_viewer.project_file import read_thumbnail
+            return read_thumbnail(path, edge)       # 💼 the view saved with it
         return _decode_image(path, edge)
     except Exception as e:
         print(f"Thumbnail failed for {os.path.basename(path)}: {e}")
@@ -403,6 +407,13 @@ def probe_aspect(path):
     kind = item_kind(path)
     if kind == 'audio':
         return AUDIO_ASPECT             # a title row, never a picture
+    if os.path.splitext(path)[1].lower() in PROJECT_EXTENSIONS:
+        # 💼 its saved thumbnail's shape (small: read whole, from the zip)
+        from random_image_viewer.project_file import read_thumbnail
+        image = read_thumbnail(path, 64)
+        if not image.isNull() and image.height() > 0:
+            return image.width() / image.height()
+        return 4 / 3
     if kind == 'image':
         reader = QImageReader(path)
         reader.setAutoTransform(True)

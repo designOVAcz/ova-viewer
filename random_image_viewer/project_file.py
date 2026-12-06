@@ -46,6 +46,66 @@ def is_project(path):
     return bool(path) and str(path).lower().endswith(SUFFIX)
 
 
+def read_thumbnail(path, edge=None):
+    """💼 The project's picture for a list / grid: its saved thumbnail.png
+    (the view as it was saved), else the picture it was painted on, scaled
+    so its long side is at most *edge*. A null QImage when neither reads."""
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize
+    from PySide6.QtGui import QImageReader
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = set(zf.namelist())
+            entry = "thumbnail.png" if "thumbnail.png" in names else None
+            if entry is None:
+                try:
+                    entry = json.loads(zf.read("manifest.json"))['picture']['entry']
+                except Exception:
+                    entry = None
+            if entry is None or entry not in names:
+                return QImage()
+            data = zf.read(entry)
+    except Exception:
+        return QImage()
+    buf = QBuffer()
+    buf.setData(QByteArray(data))
+    buf.open(QIODevice.ReadOnly)
+    reader = QImageReader(buf)
+    reader.setAutoTransform(True)
+    size = reader.size()
+    if edge and size.isValid() and max(size.width(), size.height()) > edge:
+        k = edge / max(size.width(), size.height())
+        reader.setScaledSize(QSize(max(1, round(size.width() * k)), max(1, round(size.height() * k))))
+    image = reader.read()
+    if image.isNull():
+        return QImage()
+    if entry == "thumbnail.png":
+        image = _trim_margin(image)     # (the saved view: the window round the painting)
+    return image
+
+
+def _trim_margin(image, tolerance=10):
+    """*image* without the even margin round it (the window's background
+    beside the picture, the colour of its corners) - the painting alone."""
+    import numpy as np
+    img = image.convertToFormat(QImage.Format_RGB32)
+    w, h = img.width(), img.height()
+    if w < 8 or h < 8:
+        return image
+    a = np.frombuffer(img.constBits(), np.uint8, count=img.bytesPerLine() * h)
+    a = a.reshape(h, img.bytesPerLine())[:, :w * 4].reshape(h, w, 4)[:, :, :3].astype(np.int16)
+    corners = np.array([a[0, 0], a[0, -1], a[-1, 0], a[-1, -1]])
+    if np.abs(corners - corners[0]).max() > tolerance:
+        return image                    # no even margin: the view filled the window
+    differs = np.abs(a - corners[0]).max(axis=2) > tolerance
+    rows, cols = np.flatnonzero(differs.any(axis=1)), np.flatnonzero(differs.any(axis=0))
+    if not len(rows) or not len(cols):
+        return image
+    box = QRect(int(cols[0]), int(rows[0]), int(cols[-1] - cols[0] + 1), int(rows[-1] - rows[0] + 1))
+    if box.width() < w * 0.05 or box.height() < h * 0.05:
+        return image                    # (a speck: keep the whole view)
+    return image.copy(box)
+
+
 # -- marks to JSON and back ---------------------------------------------------
 
 _PLAIN = (int, float, str, bool)

@@ -243,6 +243,56 @@ class JitterKnob(ScrubKnob):
             p.drawText(rect, Qt.AlignCenter, self.display())
 
 
+class OpacityKnob(ScrubKnob):
+    """◑ Brush opacity: the face a disc of the brush colour at that opacity
+    over a checkerboard (see-through as much as it is), the % on it."""
+
+    def __init__(self, parent=None):
+        super().__init__("Opacity", 0, 100, rate=0.4, step=5, parent=parent)
+        self.colour_source = None       # f() -> the brush colour now
+        self.setToolTip("◑ Brush opacity: drag sideways (Shift: finer), or the wheel (5 % a "
+                        "notch) - how see-through the next marks are. The same as the Brush "
+                        "panel's Opacity")
+
+    def display(self):
+        return f"{int(round(self._value))}"
+
+    def paint_face(self, p, rect):
+        from PySide6.QtGui import QPainterPath
+        colour = QColor(200, 80, 110)
+        if self.colour_source is not None:
+            try:
+                colour = QColor(self.colour_source())
+            except Exception:
+                pass
+        disc = QPainterPath()
+        disc.addEllipse(rect.adjusted(0.5, 0.5, -0.5, -0.5))
+        p.save()
+        p.setClipPath(disc)
+        p.fillRect(rect, QColor(150, 150, 150))
+        cell = rect.width() / 6.0
+        for row in range(6):
+            for col in range(6):
+                if (row + col) % 2:
+                    p.fillRect(QRectF(rect.left() + col * cell, rect.top() + row * cell, cell, cell),
+                               QColor(205, 205, 205))
+        colour.setAlphaF(max(0.0, min(1.0, self._value / 100.0)))
+        p.fillRect(rect, colour)
+        p.restore()
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(FACE_HOT if (self._hover or self._dragging) else RIM, 1.2))
+        p.drawEllipse(rect)
+        # the % on it, readable on any colour (a dark shadow under light text)
+        f = QFont(self.font())
+        _scale_font(f, 0.95)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor(0, 0, 0, 170))
+        p.drawText(rect.translated(0.8, 0.8), Qt.AlignCenter, self.display())
+        p.setPen(VALUE)
+        p.drawText(rect, Qt.AlignCenter, self.display())
+
+
 class RoundToolButton(QToolButton):
     """A main tool as a round button the knobs' size: an image (the brush
     tip) or a symbol on a grey disc, a blue ring while it is the tool in

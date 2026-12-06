@@ -150,6 +150,21 @@ class EyeCheck(QCheckBox):
         p.end()
 
 
+def _checker_icon(w, h, cell):
+    """▦ a little checkerboard: the background see-through."""
+    from PySide6.QtGui import QPixmap, QIcon
+    pm = QPixmap(w * 2, h * 2)          # (drawn at twice the size: sharp at 150 %)
+    pm.fill(QColor('#8c8c8c'))
+    p = QPainter(pm)
+    c = int(cell * 2)
+    for y in range(0, h * 2, c):
+        for x in range(0, w * 2, c):
+            if (x // c + y // c) % 2:
+                p.fillRect(x, y, c, c, QColor('#c4c4c4'))
+    p.end()
+    return QIcon(pm)
+
+
 class LayerWindow(QWidget):
     layer_selected = Signal(object)
     visibility_changed = Signal(object, bool)
@@ -165,6 +180,7 @@ class LayerWindow(QWidget):
     remove_requested = Signal()
     move_requested = Signal(int)    # +1 up the stack, -1 down
     background_requested = Signal()
+    background_clear_toggled = Signal(bool)     # ▦ the background see-through (checkerboard)
     picture_toggled = Signal(bool)          # 🖼 Picture shown / hidden
     under_canvas_toggled = Signal(bool)     # 📄 canvas under the picture on / off
     picture_opacity_changed = Signal(int)
@@ -356,6 +372,18 @@ class LayerWindow(QWidget):
         self._background.clicked.connect(self.background_requested)
         background_row.addWidget(self._background)
         background_row.addWidget(QLabel("Background"), 1)
+        self._background_clear = QToolButton()
+        self._background_clear.setIcon(_checker_icon(14, 14, 3.5))
+        self._background_clear.setIconSize(QSize(14, 14))
+        self._background_clear.setCheckable(True)
+        self._background_clear.setAutoRaise(True)
+        self._background_clear.setFixedSize(24, 20)
+        self._background_clear.setToolTip(
+            "See-through background: a checkerboard instead of the colour, as paint programs "
+            "show transparency. 💾 View as shown then saves it transparent. Picking a "
+            "colour on the swatch turns it back to that colour")
+        self._background_clear.toggled.connect(self.background_clear_toggled)
+        background_row.addWidget(self._background_clear)
         inner.addLayout(background_row)
 
         buttons = QHBoxLayout()
@@ -451,9 +479,21 @@ class LayerWindow(QWidget):
     def background_button(self):
         return self._background
 
-    def set_background(self, color):
-        self._background.setStyleSheet(
-            f"QToolButton {{ background-color: {color.name()}; border: 1px solid #666; }}")
+    def set_background(self, color, clear=False):
+        self._background_clear.blockSignals(True)
+        self._background_clear.setChecked(bool(clear))
+        self._background_clear.blockSignals(False)
+        if clear:       # (the swatch a little checkerboard)
+            self._background.setStyleSheet(
+                "QToolButton { border: 1px solid #666; background-color: #8c8c8c; "
+                "background-image: none; }")
+            self._background.setIcon(_checker_icon(22, 14, 4))
+            self._background.setIconSize(QSize(22, 14))
+        else:
+            from PySide6.QtGui import QIcon
+            self._background.setIcon(QIcon())
+            self._background.setStyleSheet(
+                f"QToolButton {{ background-color: {color.name()}; border: 1px solid #666; }}")
 
     def set_picture(self, visible, under_canvas, opacity=100, blend='Normal'):
         """Show the picture layer - its tick, opacity and blend - and the

@@ -100,19 +100,25 @@ DEFAULT_SETTINGS = {
     'water_grain': 45,          # 💧 ... % pigment settled into the paper's tooth (granulation)
     'water_bleed': 40,          # 💧 ... % the edge wanders - an organic, bleeding outline
     'water_paper': 40,          # 💧 ... the paper's tooth: % from fine (hot press) to coarse (rough)
+    'water_tip': '',            # 💧 ... the wash's shape: '' round, else a tip's path (a PNG,
+                                #   bristles, dust...) - its wet area takes that tip's shape
     'smear_grab': 70,           # Smear: % how firmly hairs grab paint that stands out
     'smear_edge': 25,           # Smear: % how much it must stand out to be grabbed
     'smear_blur': 20,           # Smear: % how much the hairs also blend what they pass
     'push_ice': 40,             # Push: % how unevenly the pixels move (cracks the paint like ice)
+    'noise_kind': 'film',       # 🌫 Noise: 'film' grain, 'even', 'specks', 'clouds' (see noise.py)
+    'noise_size': 1,            # 🌫 ... the grain, screen px as drawn
+    'noise_color': 0,           # 🌫 ... % 0 grey (light only) .. 100 every channel its own
     'smoothing': 25,            # %: the pen's way steadied (1€ filter; see StampTrail._smoothed)
     'pressure_curve': 0,        # -50..50: < 0 a light touch counts more, > 0 a firmer press needed
 }
 
-MODES = ('paint', 'blend', 'smudge', 'history', 'pick', 'erase', 'smear', 'push')
+MODES = ('paint', 'blend', 'smudge', 'history', 'pick', 'erase', 'smear', 'push', 'noise')
+# 'noise': grain laid over the paint under it (see NoiseStroke, noise.py)
 # 'smear': drags the very pixels under it into streaks (see DragStroke)
 # 'push': liquify - moves the pixels under it along, crisp, cracking like ice (PushStroke)
 # Modes that work on the pixels under the pen and are kept as those pixels
-PIXEL_MODES = ('blend', 'pick', 'smear', 'push', 'smudge')
+PIXEL_MODES = ('blend', 'pick', 'smear', 'push', 'smudge', 'noise')
 # 'erase': the stroke - tip, size, pressure, opacity - rubs paint out of the
 # layer it is drawn on instead of laying any (see main_window: Stroke.erase)
 # Modes that blend like Blend ('pick': Blend with the colour picked under the
@@ -121,7 +127,7 @@ BLENDING = ('blend', 'pick')
 # Each mode keeps its own slider (Mix / Carry / Tint): what suits one makes
 # no sense in another - Carry 100 % made Blend invisible.
 MODE_MIX = {'paint': 50, 'blend': 50, 'smudge': 70, 'history': 0, 'pick': 50, 'erase': 0,
-            'smear': 60, 'push': 85}
+            'smear': 60, 'push': 85, 'noise': 35}
 BLEND_SHOW_MAX = 0.65   # Blend at Mix 100 %: at most this much of what is under shows through
 OPACITY_STEPS = 32      # flat strokes: stamp opacities are rounded to these
 # ... but the swept body (a one-pixel profile, cheap to keep per opacity) at
@@ -1248,10 +1254,20 @@ _WATER_KEYS = (('w', 'water_wet'), ('e', 'water_edge'), ('g', 'water_grain'),
 def water_path(settings):
     """💧 The Watercolour tip with its settings, as a path a stroke keeps (it
     lays the same wash again at any zoom): ':water?w=<wet>&e=<edge>&g=<grain>
-    &b=<bleed>&p=<paper>', all %."""
+    &b=<bleed>&p=<paper>', all %, and '&t=<tip>' (quoted) with a tip's shape."""
     parts = "&".join(f"{k}={max(0, min(100, int(settings.get(name, DEFAULT_SETTINGS[name]))))}"
                      for k, name in _WATER_KEYS)
+    shape = settings.get('water_tip') or ''
+    if shape and water_shape_ok(shape):
+        from urllib.parse import quote
+        parts += "&t=" + quote(shape, safe='')
     return f"{WATER}?{parts}"
+
+
+def water_shape_ok(path):
+    """💧 Whether the tip at *path* can shape a wash: a picture tip (a PNG,
+    bristles, dust, soft) - not another procedural brush."""
+    return bool(path) and not path.startswith((WATER, SPRAY, RAKE, HAIRS))
 
 
 def _water_image(edge=128):
@@ -1272,16 +1288,28 @@ def _water_image(edge=128):
 
 
 def _water_tip(path):
-    """💧 A Watercolour tip for *path* (see water_path, or WATER for the defaults)."""
+    """💧 A Watercolour tip for *path* (see water_path, or WATER for the defaults).
+    With a tip's shape (t=): that tip's picture is the wash's shape (see
+    WaterStroke.add), its masks kept as arrays for laying it."""
     values = {k: DEFAULT_SETTINGS[name] for k, name in _WATER_KEYS}
+    shape = None
     if '?' in path:
         for part in path.split('?', 1)[1].split('&'):
             try:
                 key, value = part.split('=', 1)
+                if key == 't':
+                    from urllib.parse import unquote
+                    shape = unquote(value)
+                    continue
                 values[key] = max(0, min(100, int(value)))
             except ValueError:
                 pass
-    tip = BrushTexture(path, _water_image(), "Watercolor (procedural)")
+    base = load_texture(shape) if shape and water_shape_ok(shape) else None
+    if base is not None:
+        tip = BrushTexture(path, base._levels[0], f"Watercolor · {base.name}")
+        tip.water_masks = {}            # level -> (h, w) float32 0..1 (see WaterStroke.add)
+    else:
+        tip = BrushTexture(path, _water_image(), "Watercolor (procedural)")
     tip.watercolor = {name[6:]: values[k] / 100.0 for k, name in _WATER_KEYS}   # wet, edge, ...
     tip.stamp_max = True        # (a stamp laid as it is: never speckled - see StampTrail)
     return tip
@@ -1399,6 +1427,10 @@ class StampTrail:
             # Wash mode), its stamps close enough to sweep a smooth wet area
             self.settings['flat'] = True
             self.settings['spacing'] = min(self.settings['spacing'], 12)
+            if getattr(texture, 'water_masks', None) is not None:
+                # a tip's shape (bristles, a chalk) is no disc: 12 % apart its
+                # thin parts never met and the wash came out as a row of beads
+                self.settings['spacing'] = min(self.settings['spacing'], 3)
         self._sampler = sampler if self.settings['mode'] == 'smudge' else None
         self._carried = None    # smudge: the colour picked up so far
         self._load = 1.0        # smudge: how much of it is left (empty spots use it up)
@@ -2625,6 +2657,81 @@ class SmudgeStroke(SmearStroke):
         out = np.zeros(a.shape + (4,), np.uint8)
         out[..., 3] = a
         return _array_image(out)
+
+
+class NoiseStroke:
+    """🌫 Noise: grain laid over the paint under the brush (see noise.py).
+    Where the tip goes - its shape, its opacity, pressure - the view under
+    it shows through the noise, as strong as Amount; going over a place
+    again does not pile it up (the tip's reach is kept as a mask, the
+    strongest stamp counting, as a flat stroke). Each stroke its own grain.
+
+    Same face as SmearStroke (add / compose), and *fill* for a whole shape
+    at once. *work*: the view under the stroke (as Sample reads it),
+    device-sized; *rect*: the device area it covers."""
+
+    def __init__(self, rect, work, amount, kind='film', size=1, colour=0, seed=None):
+        self.rect = rect
+        self.before = work.convertToFormat(QImage.Format_ARGB32_Premultiplied).copy()
+        self.mask = QImage(rect.size(), QImage.Format_RGB32)
+        self.mask.fill(Qt.black)
+        self.amount = max(0.0, min(1.0, float(amount)))
+        self.kind, self.size, self.colour = kind, max(1, int(size)), int(colour)
+        self.seed = int(np.random.default_rng().integers(1 << 30)) if seed is None else int(seed)
+
+    def add(self, texture, stamps, view):
+        offset = QTransform.fromTranslate(-self.rect.x(), -self.rect.y())
+        scale = math.sqrt(abs(view.determinant()))
+        dirty = None
+        p = QPainter(self.mask)
+        p.setCompositionMode(QPainter.CompositionMode_Lighten)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        for stamp in stamps:
+            on_screen = stamp[2] * scale
+            step = min(OPACITY_STEPS, round(stamp[4] * OPACITY_STEPS))
+            if on_screen < 0.4 or step <= 0:
+                continue
+            level = texture.level(on_screen)
+            tip = texture._levels[level]
+            m = _stamp_matrix(stamp, tip, view) * offset
+            p.setTransform(m)
+            p.drawImage(0, 0, texture.grey(level, step))
+            box = m.mapRect(QRectF(0, 0, tip.width(), tip.height())).toAlignedRect().translated(
+                self.rect.x(), self.rect.y())
+            dirty = box if dirty is None else dirty.united(box)
+        p.end()
+        if dirty is None:
+            return None
+        return dirty.adjusted(-1, -1, 1, 1).intersected(self.rect)
+
+    def fill(self, polygon):
+        """A whole shape at once: *polygon* (QPolygonF, device px) noised
+        evenly all over - run over in rows, the tip's soft edges left
+        stripes. The device rect it covers, or None."""
+        p = QPainter(self.mask)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.translate(-self.rect.x(), -self.rect.y())
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255))
+        p.drawPolygon(polygon)
+        p.end()
+        box = polygon.boundingRect().toAlignedRect().adjusted(-1, -1, 1, 1).intersected(self.rect)
+        return None if box.isEmpty() else box
+
+    def compose(self, rect):
+        """The noised pixels inside device *rect*, where the brush went."""
+        local = rect.translated(-self.rect.x(), -self.rect.y()).intersected(self.before.rect())
+        if local.isEmpty():
+            return _clear_image(rect.size())
+        from random_image_viewer.drawing import noise
+        under = _image_array(self.before.copy(local))
+        out = noise.apply_premultiplied(under, self.amount, self.kind, self.size, self.colour,
+                                        self.seed, origin=(local.x(), local.y())).astype(np.float32)
+        grey = self.mask.copy(local).convertToFormat(QImage.Format_Grayscale8)
+        a = np.frombuffer(grey.constBits(), np.uint8, count=grey.bytesPerLine() * grey.height())
+        a = a.reshape(grey.height(), grey.bytesPerLine())[:, :grey.width()].astype(np.float32)
+        out *= (a / 255.0)[..., None]
+        return _array_image(np.clip(out + 0.5, 0, 255).astype(np.uint8))
 
 
 class DragStroke:
@@ -3949,17 +4056,26 @@ class WaterStroke:
                 # the bleed's place on its tile, from where the stroke starts
                 h = (int(x * 73856093) ^ int(y * 19349663)) & 0xFFFF
                 self._seed = (h % 251 * 1.7, (h // 251) % 251 * 2.3)
-            cx = view.m11() * x + view.m21() * y + view.dx() - ox
-            cy = view.m12() * x + view.m22() * y + view.dy() - oy
-            bx0, by0 = max(0, int(cx - R) - 1), max(0, int(cy - R) - 1)
-            bx1, by1 = min(W, int(cx + R) + 2), min(H, int(cy + R) + 2)
-            if bx0 >= bx1 or by0 >= by1:
-                continue
-            yy = (np.arange(by0, by1, dtype=np.float32) + 0.5 - cy)[:, None]
-            xx = (np.arange(bx0, bx1, dtype=np.float32) + 0.5 - cx)[None, :]
-            d = np.sqrt(xx * xx + yy * yy)
-            # a soft disc: full in the inner part, falling to 0 at its radius
-            disc = np.clip((R - d) / max(1.0, R * 0.45), 0.0, 1.0)
+            masks = getattr(texture, 'water_masks', None)
+            if masks is not None:
+                # 💧 a tip's shape: its mask (the copy nearest the size) turned
+                # and scaled onto the stamp, as it would be painted
+                shaped = self._shaped(texture, masks, stamp, view, ox, oy, W, H)
+                if shaped is None:
+                    continue
+                bx0, by0, bx1, by1, disc = shaped
+            else:
+                cx = view.m11() * x + view.m21() * y + view.dx() - ox
+                cy = view.m12() * x + view.m22() * y + view.dy() - oy
+                bx0, by0 = max(0, int(cx - R) - 1), max(0, int(cy - R) - 1)
+                bx1, by1 = min(W, int(cx + R) + 2), min(H, int(cy + R) + 2)
+                if bx0 >= bx1 or by0 >= by1:
+                    continue
+                yy = (np.arange(by0, by1, dtype=np.float32) + 0.5 - cy)[:, None]
+                xx = (np.arange(bx0, bx1, dtype=np.float32) + 0.5 - cx)[None, :]
+                d = np.sqrt(xx * xx + yy * yy)
+                # a soft disc: full in the inner part, falling to 0 at its radius
+                disc = np.clip((R - d) / max(1.0, R * 0.45), 0.0, 1.0)
             s = self.shape[by0:by1, bx0:bx1]
             np.maximum(s, disc, out=s)
             ld = self.load[by0:by1, bx0:bx1]
@@ -3972,6 +4088,29 @@ class WaterStroke:
             return None
         m = self.margin()
         return QRect(ox + x0d - m, oy + y0d - m, x1d - x0d + 2 * m, y1d - y0d + 2 * m).intersected(self.rect)
+
+    @staticmethod
+    def _shaped(texture, masks, stamp, view, ox, oy, W, H):
+        """💧 A tip-shaped stamp: (x0, y0, x1, y1, mask) in the buffer, or None."""
+        import cv2
+        scale = math.sqrt(abs(view.determinant())) or 1.0
+        level = texture.level(stamp[2] * scale)
+        image = texture._levels[level]
+        mask = masks.get(level)
+        if mask is None:
+            mask = _image_array(image.convertToFormat(QImage.Format_ARGB32_Premultiplied))[..., 3]
+            mask = masks[level] = mask.astype(np.float32) / 255.0
+        m = _stamp_matrix(stamp, image, view) * QTransform.fromTranslate(-ox, -oy)
+        box = m.mapRect(QRectF(0, 0, image.width(), image.height())).toAlignedRect()
+        bx0, by0 = max(0, box.x() - 1), max(0, box.y() - 1)
+        bx1, by1 = min(W, box.right() + 2), min(H, box.bottom() + 2)
+        if bx0 >= bx1 or by0 >= by1:
+            return None
+        m = m * QTransform.fromTranslate(-bx0, -by0)
+        M = np.float32([[m.m11(), m.m21(), m.dx()], [m.m12(), m.m22(), m.dy()]])
+        warped = cv2.warpAffine(mask, M, (bx1 - bx0, by1 - by0), flags=cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        return bx0, by0, bx1, by1, warped
 
     # -- the look -----------------------------------------------------------
 

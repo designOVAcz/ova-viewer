@@ -18,8 +18,12 @@ MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 # own dedicated viewer mode: PDF, EPUB, or CBR/CBZ comic archive).
 DOCUMENT_EXTENSIONS = {'.pdf', '.epub', '.cbr', '.cbz'}
 
+# 💼 Ova projects: listed with the pictures (their saved thumbnail in the
+# grid), opened as the painting they hold.
+PROJECT_EXTENSIONS = {'.ova'}
+
 # Anything that can appear in a mixed folder/multi-drop playlist.
-PLAYLIST_EXTENSIONS = MEDIA_EXTENSIONS | DOCUMENT_EXTENSIONS
+PLAYLIST_EXTENSIONS = MEDIA_EXTENSIONS | DOCUMENT_EXTENSIONS | PROJECT_EXTENSIONS
 
 # GPU state - lazy initialized
 cl = None

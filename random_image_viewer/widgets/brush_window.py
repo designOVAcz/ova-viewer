@@ -10,14 +10,89 @@ through ``set_textures`` / ``set_settings`` and listens to its signals.
 
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QToolButton,
                                QListWidget, QListWidgetItem, QComboBox, QCheckBox,
-                               QAbstractItemView, QListView)
-from PySide6.QtCore import Qt, Signal, QSize
+                               QAbstractItemView, QListView, QScrollArea, QFrame, QSizePolicy,
+                               QApplication, QSlider, QPushButton)
+from PySide6.QtCore import Qt, Signal, QSize, QEvent, QTimer
 from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor
 
 from random_image_viewer.widgets.clickable_slider import ClickableSlider
 from random_image_viewer.widgets.title_drag import on_title_row
 
 SWATCH = 40
+
+# The panel's folding sections: key, title, open at first. What is used all
+# the time (mode, size, opacity, the mode's own sliders) stays above them.
+SECTIONS = (('tip', "Tip", True), ('stamps', "Stamps", False), ('stroke', "Stroke", True),
+            ('jitter', "Colour jitter", False), ('marks', "Lines && shapes", False))
+# ... and where each slider row goes (the mode's own: above them, None)
+_SLIDER_SECTION = {'smoothing': 'stroke', 'pressure_curve': 'stroke',
+                   'spacing': 'stamps', 'angle': 'stamps', 'angle_jitter': 'stamps',
+                   'scatter': 'stamps', 'size_jitter': 'stamps',
+                   'hue_jitter': 'jitter', 'sat_jitter': 'jitter', 'val_jitter': 'jitter'}
+_TIP_PREFIXES = ('water_', 'soft_', 'spray_', 'hair_', 'rake_')
+_MODE_PREFIXES = ('smear_', 'push_', 'noise_')
+
+
+class _Section(QWidget):
+    """A folding part of the panel: a header line (▾ open / ▸ shut, with a
+    short note of what is set inside while shut) over its rows."""
+
+    toggled = Signal(str, bool)
+
+    def __init__(self, key, title, parent=None):
+        super().__init__(parent)
+        self.key, self.title, self._note = key, title, ""
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.head = QPushButton()
+        self.head.setCheckable(True)
+        self.head.setChecked(True)
+        self.head.setFlat(True)
+        self.head.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.head.setFocusPolicy(Qt.NoFocus)
+        self.head.setCursor(Qt.PointingHandCursor)
+        self.head.setStyleSheet(
+            "QPushButton, QPushButton:checked, QPushButton:pressed { text-align: left;"
+            " background: transparent; border: none; border-top: 1px solid #3a3d40;"
+            " color: #8fb0d0; padding: 5px 0 3px 0; font-weight: 600; }"
+            "QPushButton:hover { color: #c4dcf2; }")
+        self.head.toggled.connect(self._on_head)
+        outer.addWidget(self.head)
+        self.body = QWidget()
+        self.rows = QVBoxLayout(self.body)
+        self.rows.setContentsMargins(0, 2, 0, 3)
+        self.rows.setSpacing(5)
+        outer.addWidget(self.body)
+        self._show_title()
+
+    def is_open(self):
+        return self.head.isChecked()
+
+    def set_open(self, on):
+        self.head.blockSignals(True)
+        self.head.setChecked(bool(on))
+        self.head.blockSignals(False)
+        self.body.setVisible(bool(on))
+        self._show_title()
+
+    def set_note(self, note):
+        if note != self._note:
+            self._note = note
+            self._show_title()
+
+    def _on_head(self, on):
+        self.body.setVisible(on)
+        self._show_title()
+        self.toggled.emit(self.key, on)
+
+    def _show_title(self):
+        open_ = self.head.isChecked()
+        text = f"{'▾' if open_ else '▸'}  {self.title}"
+        if self._note and not open_:
+            text += f"   · {self._note}"
+        self.head.setText(text)
+        self.head.setToolTip(("Click to fold " if open_ else "Click to open ") + self.title.replace("&&", "&"))
 
 
 class BrushWindow(QWidget):
@@ -51,6 +126,12 @@ class BrushWindow(QWidget):
          "Push: how unevenly the pixels move - 0 % a clean liquify push (the paint bends "
          "and is shoved along whole), higher cracks it into icy fragments (HeavyPaint's "
          "Blur Ice). A textured tip breaks it up more"),
+        ('noise_size', 'Grain', (1, 40), 'px',
+         "Noise: the grain's size, in screen pixels as drawn - 1 a fine film grain, "
+         "bigger a coarse, blotchy one (with Clouds: how big its smallest mottles are)"),
+        ('noise_color', 'Colour', (0, 100), '%',
+         "Noise: 0 % grey grain (only lighter and darker), 100 % every colour channel its "
+         "own (coloured grain, as a digital camera's in the dark)"),
         ('water_wet', 'Wet', (0, 100), '%',
          "Watercolor: how wet - wet feathers the edge out and the wash dries a little "
          "blotchy; dry gives a crisp edge that breaks on the paper's tooth (dry brush)"),
@@ -148,9 +229,10 @@ class BrushWindow(QWidget):
             "QLabel, QCheckBox { color: #b7bcc1; }"
         )
         outer.addWidget(bg)
-        inner = QVBoxLayout(bg)
-        inner.setContentsMargins(10, 6, 10, 10)
-        inner.setSpacing(5)
+        frame = QVBoxLayout(bg)
+        frame.setContentsMargins(10, 6, 10, 10)
+        frame.setSpacing(5)
+        inner = frame
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
@@ -173,6 +255,30 @@ class BrushWindow(QWidget):
         header.addWidget(close_btn)
         inner.addLayout(header)
 
+        # Below the header the rest scrolls - only when the screen is too
+        # short for it (see _fit); the sections fold away what is not in use.
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setStyleSheet("QScrollArea, #brushBody { background: transparent; }")
+        body = QWidget()
+        body.setObjectName("brushBody")
+        self._body = body
+        inner = QVBoxLayout(body)
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.setSpacing(5)
+        self._scroll.setWidget(body)
+        frame.addWidget(self._scroll)
+        top = inner
+        self._sections = {}
+        for key, title, open_ in SECTIONS:
+            section = _Section(key, title)
+            section.set_open(open_)
+            section.toggled.connect(self._on_section)
+            self._sections[key] = section
+        self._row_shown = {}
+
         mode_row = QHBoxLayout()
         mode_row.setContentsMargins(0, 0, 0, 0)
         self._mode = QComboBox()
@@ -184,12 +290,14 @@ class BrushWindow(QWidget):
         self._mode.addItem("🧽 Erase", 'erase')
         self._mode.addItem("🌊 Smear", 'smear')
         self._mode.addItem("🧊 Push (liquify)", 'push')
+        self._mode.addItem("🌫 Noise", 'noise')
         self._mode.setToolTip("Paint: the brush colour. Blend: mixed with what is under it. "
                               "Smudge: drags the colours under the pen along. Pick blend: Blend "
                               "with the colour under the pen where the stroke starts. Erase: the "
                               "brush rubs out what is drawn on this layer. Smear: drags the paint "
                               "under it into sharp streaks. Push: liquify - moves the paint "
-                              "under it along as a mass, Ice cracks it (keys 1-8).\n"
+                              "under it along as a mass, Ice cracks it. Noise: grain over the paint "
+                              "under it (keys 1-9).\n"
                               "Lines and shapes take the mode too: a line runs the brush along it, "
                               "a shape is worked over inside its outline. For colour, gradient or "
                               "star lines and shapes: Paint")
@@ -249,8 +357,30 @@ class BrushWindow(QWidget):
             lambda v: self._on_slider('mix', v, '%', self._mix_value))
         mix_row.addWidget(self._mix, 1)
         mix_row.addWidget(self._mix_value)
+        self._mix_row = (self._mix_name, self._mix, self._mix_value)
         inner.addLayout(mix_row)
         self._mode_value = 'paint'
+
+        # 🌫 Noise: which noise (its Grain and Colour sliders come below)
+        self._noise_kind = QComboBox()
+        self._noise_kind.addItem("Noise: film grain", 'film')
+        self._noise_kind.addItem("Noise: even (Gaussian)", 'even')
+        self._noise_kind.addItem("Noise: specks (salt & pepper)", 'specks')
+        self._noise_kind.addItem("Noise: clouds (soft mottling)", 'clouds')
+        self._noise_kind.setToolTip(
+            "Film grain: strongest in the midtones, fading in deep shadows and highlights, "
+            "like a photograph's. Even: the same everywhere. Specks: scattered light and dark "
+            "specks - Amount is how many. Clouds: soft mottling from big to small, an uneven, "
+            "painterly surface.\nA line runs the noise along it; a shape gets it evenly all over "
+            "its inside. Each stroke its own grain; going over a place again does not pile it up")
+        self._noise_kind.currentIndexChanged.connect(
+            lambda i: self._emit('noise_kind', self._noise_kind.itemData(i)))
+        inner.addWidget(self._noise_kind)
+        # (the mixing choices: shown only in the modes they serve - see _show_mix)
+        self._mixing_at = inner.count()
+        self._mode_slider_at = self._mixing_at
+
+        inner = self._sections['tip'].rows
 
         self._list = QListWidget()
         self._list.setViewMode(QListView.IconMode)
@@ -277,6 +407,7 @@ class BrushWindow(QWidget):
         self._name.setStyleSheet("color: #8a8f95; font-size: 10px;")
         files.addWidget(self._name, 1)
         inner.addLayout(files)
+        tip_section = inner
 
         from random_image_viewer.drawing.layers import BLEND_MODES
         self._brush_blend = QComboBox()
@@ -290,7 +421,7 @@ class BrushWindow(QWidget):
             "Blend stroke. Normal: an ordinary stroke")
         self._brush_blend.currentIndexChanged.connect(
             lambda i: self._emit('brush_blend', self._brush_blend.itemData(i)))
-        inner.addWidget(self._brush_blend)
+        top.insertWidget(self._mixing_at, self._brush_blend)
 
         self._sample = QComboBox()
         self._sample.addItem("Sample: this layer and below", 'below')
@@ -303,7 +434,7 @@ class BrushWindow(QWidget):
             "Everything on screen: all layers, above included")
         self._sample.currentIndexChanged.connect(
             lambda i: self._emit('sample', self._sample.itemData(i)))
-        inner.addWidget(self._sample)
+        top.insertWidget(self._mixing_at + 1, self._sample)
 
         self._pigment = QComboBox()
         self._pigment.addItem("Mix: like paint (pigment)", True)
@@ -314,7 +445,8 @@ class BrushWindow(QWidget):
             "a plain average - blue and yellow make grey")
         self._pigment.currentIndexChanged.connect(
             lambda i: self._emit('pigment', self._pigment.itemData(i)))
-        inner.addWidget(self._pigment)
+        top.insertWidget(self._mixing_at + 2, self._pigment)
+        inner = self._sections['stamps'].rows
 
         self._paint_mode = QComboBox()
         self._paint_mode.addItem("Paint: flat strokes (no build-up)", True)
@@ -324,7 +456,7 @@ class BrushWindow(QWidget):
             "along it as streaks (HeavyPaint). Build up: every stamp adds ink")
         self._paint_mode.currentIndexChanged.connect(
             lambda i: self._emit('flat', self._paint_mode.itemData(i)))
-        inner.addWidget(self._paint_mode)
+        inner.addWidget(self._paint_mode)       # (Stamps)
 
         self._angle_mode = QComboBox()
         self._angle_mode.addItem("Rotate: pen tilt, else stroke direction", 'auto')
@@ -356,9 +488,27 @@ class BrushWindow(QWidget):
                 lambda v, k=key, u=unit, lab=value: self._on_slider(k, v, u, lab))
             row.addWidget(slider, 1)
             row.addWidget(value)
-            inner.addLayout(row)
+            if key.startswith(_MODE_PREFIXES):
+                # the mode's own: always in sight, under its Mix (over the mixing choices)
+                top.insertLayout(self._mode_slider_at, row)
+                self._mode_slider_at += 1
+            elif key.startswith(_TIP_PREFIXES):
+                tip_section.addLayout(row)
+            else:
+                self._sections[_SLIDER_SECTION.get(key, 'stamps')].rows.addLayout(row)
             self._sliders[key] = (slider, value, unit)
             self._slider_rows[key] = (name, slider, value)
+
+        # 💧 the wash's shape: round, or one of the tips
+        self._water_shape = QComboBox()
+        self._water_shape.setIconSize(QSize(18, 18))
+        self._water_shape.setToolTip(
+            "Watercolor: the tip the wash takes its shape from - Round, or any tip in the list "
+            "(a PNG, Bristles, Dust...). Wet edges, granulation, bleed and the glaze then follow "
+            "that shape: a bristle tip leaves a streaky wash, a chalk one a broken, dry one")
+        self._water_shape.currentIndexChanged.connect(
+            lambda i: self._emit('water_tip', self._water_shape.itemData(i) or ''))
+        tip_section.addWidget(self._water_shape)
 
         self._jitter_mode = QComboBox()
         self._jitter_mode.addItem("Colour jitter: once per stroke", False)
@@ -372,6 +522,7 @@ class BrushWindow(QWidget):
             "speck of the tip its own colour (the Dust tip, a grainy texture)")
         self._jitter_mode.currentIndexChanged.connect(
             lambda i: self._emit('jitter_per_stamp', self._jitter_mode.itemData(i)))
+        inner = self._sections['jitter'].rows
         inner.addWidget(self._jitter_mode)
 
         self._jitter_marks = QCheckBox("Jitter lines && shapes too")
@@ -390,6 +541,7 @@ class BrushWindow(QWidget):
             "hidden with \U0001F441 and copied across in ◧ Studio for measuring.\n"
             "Lines already drawn keep what they are; ruler lines are always guides")
         self._lines_paint.toggled.connect(lambda on: self._emit('lines_paint', on))
+        inner = self._sections['marks'].rows
         inner.addWidget(self._lines_paint)
 
         # 🌈 the gradient tool (and shapes filled with a gradient)
@@ -506,6 +658,7 @@ class BrushWindow(QWidget):
 
         checks = QHBoxLayout()
         checks.setContentsMargins(0, 0, 0, 0)
+        inner = self._sections['stroke'].rows
         checks.addWidget(QLabel("Pressure:"))
         self._size_pressure = QCheckBox("size")
         self._size_pressure.setToolTip("Lighter pressure, smaller stamps (needs 🎨 pen pressure on)")
@@ -520,6 +673,14 @@ class BrushWindow(QWidget):
 
         self._texture_widgets = [self._paint_mode, self._angle_mode, self._jitter_mode,
                                  self._size_pressure, self._opacity_pressure]
+
+        for key, _title, _open in SECTIONS:
+            top.addWidget(self._sections[key])
+        top.addStretch(1)
+        for slider in body.findChildren(QSlider):
+            slider.installEventFilter(self)     # (the wheel scrolls the panel when it scrolls)
+        for combo in body.findChildren(QComboBox):
+            combo.installEventFilter(self)
 
     @staticmethod
     def _tool_button(text, tip, slot):
@@ -577,6 +738,15 @@ class BrushWindow(QWidget):
             if path == current:
                 chosen = item
         self._list.setCurrentItem(chosen)
+        # 💧 the wash's shapes: the picture tips (not the procedural brushes)
+        from random_image_viewer.drawing import brushes
+        keep = self._water_shape.currentData() or ''
+        self._water_shape.clear()
+        self._water_shape.addItem(self._round_icon(), "Wash tip: Round", '')
+        for path, name, thumb in textures:
+            if brushes.water_shape_ok(path):
+                self._water_shape.addItem(QIcon(QPixmap.fromImage(thumb)), f"Wash tip: {name}", path)
+        self._water_shape.setCurrentIndex(max(0, self._water_shape.findData(keep)))
         self._quiet = False
         self._show_current(chosen)
 
@@ -588,14 +758,19 @@ class BrushWindow(QWidget):
 
     def _show_mix(self):
         mode = self._mode_value
-        self._mix.setEnabled(mode not in ('paint', 'erase'))
+        # What a mode does not use is not shown (it was greyed out, a row each)
+        self._set_shown('mix', self._mix_row, mode not in ('paint', 'erase'))
+        self._set_shown('noise_kind', (self._noise_kind,), mode == 'noise')
         if hasattr(self, '_sample'):
-            self._sample.setEnabled(mode in ('blend', 'smudge', 'pick', 'smear', 'push'))
-            self._pigment.setEnabled(mode in ('blend', 'smudge', 'pick'))
-            self._brush_blend.setEnabled(mode in ('paint', 'history'))
+            self._set_shown('sample', (self._sample,),
+                            mode in ('blend', 'smudge', 'pick', 'smear', 'push', 'noise'))
+            self._set_shown('pigment', (self._pigment,), mode in ('blend', 'smudge', 'pick'))
+            self._set_shown('brush_blend', (self._brush_blend,), mode in ('paint', 'history'))
         self._mix_name.setText({'smudge': "Carry", 'history': "Tint", 'smear': "Drag",
-                                'push': "Strength"}.get(mode, "Mix"))
+                                'push': "Strength", 'noise': "Amount"}.get(mode, "Mix"))
         self._mix.setToolTip({
+            'noise': "How strong the noise is: a faint grain at a few %, a heavy, gritty one "
+                     "at 100 % (Specks: how many)",
             'push': "How far the paint follows the brush: 100 % the tip's middle carries it "
                     "all the way, less lets it slip and stretch",
             'smear': "How far grabbed paint is carried before it runs out (a few px at 0 %, "
@@ -651,8 +826,17 @@ class BrushWindow(QWidget):
         self._gradient_mid_value.setText(f"{mid}%")
         self._size_pressure.setChecked(settings['size_pressure'])
         self._opacity_pressure.setChecked(settings['opacity_pressure'])
+        self._noise_kind.setCurrentIndex(max(0, self._noise_kind.findData(settings.get('noise_kind', 'film'))))
+        self._water_shape.setCurrentIndex(max(0, self._water_shape.findData(settings.get('water_tip') or '')))
+        opened = settings.get('panel_open')
+        if isinstance(opened, str):
+            opened = set(filter(None, opened.split(',')))
+            for key, section in self._sections.items():
+                section.set_open(key in opened)
+        self._settings = dict(settings)
         self._quiet = False
         self._show_current(self._list.currentItem())
+        self._show_notes()
 
     def _no_key_toggles(self):
         """The tick boxes never take the keys: after a click on one, Space
@@ -677,20 +861,92 @@ class BrushWindow(QWidget):
         # The Spray tip's own sliders show only with it.
         spray = bool(path) and path.startswith(':spray')
         rake = bool(path) and path.startswith(':rake')       # ... and the Rake's with it
-        changed = False
         for key, widgets in self._slider_rows.items():
             for prefix, shown in (('spray_', spray), ('rake_', rake),
                                   ('hair_', bool(path) and path.startswith(':hairs')),
                                   ('soft_', bool(path) and path.startswith(':soft')),
                                   ('water_', bool(path) and path.startswith(':water')),
                                   ('smear_', self._mode_value == 'smear'),
-                                  ('push_', self._mode_value == 'push')):
-                if key.startswith(prefix) and widgets[0].isVisibleTo(self) != shown:
-                    for widget in widgets:
-                        widget.setVisible(shown)
-                    changed = True
-        if changed:
-            self.adjustSize()
+                                  ('push_', self._mode_value == 'push'),
+                                  ('noise_', self._mode_value == 'noise')):
+                if key.startswith(prefix):
+                    self._set_shown(key, widgets, shown)
+        self._set_shown('water_shape', (self._water_shape,), bool(path) and path.startswith(':water'))
+        self._show_notes()
+        self._fit_soon()
+
+    def _set_shown(self, key, widgets, shown):
+        """Show / hide a row - by our own record of it: asked of the widget,
+        a row in a folded section always read as hidden."""
+        if self._row_shown.get(key) != shown:
+            self._row_shown[key] = shown
+            for widget in widgets:
+                widget.setVisible(shown)
+            self._fit_soon()
+
+    # ── folding sections, and the panel's height ─────────────────────
+
+    def _on_section(self, _key, _on):
+        self._fit_soon()
+        self._emit('panel_open', ','.join(k for k, sec in self._sections.items() if sec.is_open()))
+
+    def _show_notes(self):
+        """What is set inside each section, on its header while it is folded."""
+        s = getattr(self, '_settings', None)
+        if not s:
+            return
+        item = self._list.currentItem()
+        self._sections['tip'].set_note(item.toolTip().split('\n')[0] if item is not None else "")
+        stamps = [f"spacing {int(s.get('spacing', 20))}%"]
+        if int(s.get('scatter', 0)) or int(s.get('size_jitter', 0)) or int(s.get('angle_jitter', 0)):
+            stamps.append("jitter")
+        self._sections['stamps'].set_note(" · ".join(stamps))
+        self._sections['stroke'].set_note(f"smooth {int(s.get('smoothing', 25))}%")
+        hsv = [(n, int(s.get(k, 0))) for n, k in (('H', 'hue_jitter'), ('S', 'sat_jitter'),
+                                                  ('V', 'val_jitter'))]
+        self._sections['jitter'].set_note(" ".join(f"{n}{v}" for n, v in hsv if v) or "off")
+        marks = [name for name, key in (("gradient", 'shape_gradient'), ("texture", 'shape_texture'),
+                                        ("line gradient", 'line_gradient'), ("stars", 'shape_stars'),
+                                        ("line stars", 'line_stars')) if s.get(key)]
+        if not s.get('lines_paint', True):
+            marks.insert(0, "guides")
+        self._sections['marks'].set_note(", ".join(marks) or "plain")
+
+    def _fit_soon(self):
+        if not getattr(self, '_fit_pending', False):
+            self._fit_pending = True
+            QTimer.singleShot(0, self._fit)
+
+    def _fit(self):
+        """As tall as what is in it - but never past the screen: then the
+        part under the header scrolls."""
+        self._fit_pending = False
+        self._body.adjustSize()
+        want = self._body.sizeHint().height()
+        screen = self.screen() or QApplication.primaryScreen()
+        room = (screen.availableGeometry().height() - 70) if screen is not None else want
+        self._scroll.setFixedHeight(max(120, min(want, room)))
+        # The window follows once the layout has taken that in (adjustSize
+        # only ever grew it, and straight away the layout still held it at
+        # the old height: folded, the spare height stayed round the header)
+        self.adjustSize()
+        QTimer.singleShot(0, self._fit_window)
+
+    def _fit_window(self):
+        layout = self.layout()
+        if layout is not None:
+            layout.activate()
+        self.resize(self.width(), self.sizeHint().height())
+
+    def eventFilter(self, watched, event):
+        # Over a slider or a list in a panel that scrolls, the wheel scrolls
+        # the panel: rolling down it, the slider under the pointer moved.
+        if event.type() == QEvent.Wheel:
+            bar = self._scroll.verticalScrollBar()
+            if bar.isVisible() and not getattr(watched, 'isSliderDown', lambda: False)():
+                QApplication.sendEvent(bar, event)
+                return True
+        return super().eventFilter(watched, event)
 
     def _on_item(self, item, _previous):
         if item is None:
@@ -706,6 +962,8 @@ class BrushWindow(QWidget):
 
     def _on_slider(self, key, value, unit, label):
         label.setText(f"{value}{unit}")
+        if getattr(self, '_settings', None) is not None:
+            self._settings[key] = value
         self._emit(key, value)
 
     def _emit(self, key, value):
@@ -758,6 +1016,7 @@ class BrushWindow(QWidget):
     def showEvent(self, event):
         self._no_key_toggles()
         super().showEvent(event)
+        self._fit_soon()
 
     # ── drag by the header ────────────────────────────────────────
 

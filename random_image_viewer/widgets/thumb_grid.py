@@ -1718,6 +1718,8 @@ class ThumbGrid(QAbstractScrollArea):
     def _paint_placeholder(self, p, rect, path, font):
         p.fillRect(rect, self._placeholder)
         glyph = "⚠" if path in self._failed else {'video': "🎬", 'doc': "📄"}.get(item_kind(path), "")
+        if not glyph and path.lower().endswith('.ova'):
+            glyph = "💼"                    # a project not drawn yet
         if glyph and rect.height() > 30:
             p.setFont(font)
             p.setPen(self._glyph)
@@ -1734,8 +1736,8 @@ class ThumbGrid(QAbstractScrollArea):
             text, pause_bars = ("▶", False) if pl['paused'] else ("", True)
         elif kind == 'video':
             text = "▶"
-        elif kind == 'doc' or ext == '.gif':
-            text = ext[1:].upper()
+        elif kind == 'doc' or ext in ('.gif', '.ova'):
+            text = ext[1:].upper()          # (💼 OVA: a project, opened as its painting)
         else:
             return
         s = 18

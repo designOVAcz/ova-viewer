@@ -18,7 +18,7 @@ on the canvas are drawn over it as they look (grabbed once per zoom).
 import math
 
 from PySide6.QtCore import QSize, QEvent, QPoint, QRect, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QRegion, QTransform
+from PySide6.QtGui import QBrush, QColor, QPainter, QRegion, QTransform
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QWidget
 
@@ -270,7 +270,7 @@ class GpuView(QOpenGLWidget):
         fill = (QRectF, QColor) through it; *overlay* draws on top,
         untransformed (canvas coordinates)."""
         self._keep()
-        self._background = QColor(background)
+        self._background = background if isinstance(background, QBrush) else QColor(background)
         self._items = list(items)
         self._overlay = overlay
         self.place()
