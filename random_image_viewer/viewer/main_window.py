@@ -31,7 +31,7 @@ from PySide6.QtCore import Qt, QTimer, QSize, QElapsedTimer, QRect, QRectF, QPoi
 from PySide6.QtWidgets import QLayout, QWidgetAction
 
 from random_image_viewer.constants import (IMAGE_EXTENSIONS, MEDIA_EXTENSIONS, DOCUMENT_EXTENSIONS,
-                                           PLAYLIST_EXTENSIONS)
+                                           PLAYLIST_EXTENSIONS, JPEG_EXTENSIONS)
 from random_image_viewer.version import get_version, get_build_time, short_version
 from random_image_viewer.platform_utils import (  # noqa: F401
     process_uptime_seconds,
@@ -40,7 +40,7 @@ from random_image_viewer.platform_utils import (  # noqa: F401
 )
 from random_image_viewer.styles import get_adaptive_stylesheet
 from random_image_viewer.image_utils import (
-    get_image_file_size, smart_load_pixmap, safe_load_pixmap, read_image_region,
+    get_image_file_size, smart_load_pixmap, safe_load_pixmap, read_image_region, read_qimage,
     natural_sort_key, get_images_in_folder, get_playlist_items_in_folder,
     emoji_icon, is_animated_image, is_video_file, is_audio_file, PlaylistScanner,
     find_subtitle_file, find_dub_audio_file, parse_srt, load_thumbnail_pixmap
@@ -176,6 +176,76 @@ class _BusyLine(QWidget):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor(255, 255, 255, 40))
         p.fillRect(0, 0, round(self.width() * self._fraction), self.height(), self.FILL)
+        p.end()
+
+
+class _SlideshowLine(QWidget):
+    """⏳ A 1 px yellow line along the top edge of the status bar: how much
+    of the slideshow's interval has gone (⚡ in the viewer, ▶ in the grid),
+    to time a gesture drawing by, with every panel and toolbar closed. With
+    the status bar hidden (immersive, full screen) it lies along the bottom
+    edge of the window instead. It asks *progress* (0..1, or None: no show
+    running) ~30 times a second and repaints only when its end moves a
+    pixel - over the status bar, never over the canvas, nothing is drawn
+    again for it there."""
+
+    FILL = QColor(255, 214, 0)              # yellow: seen at a glance, unlike the amber busy line
+    TRACK = QColor(255, 255, 255, 28)
+
+    def __init__(self, window, status, progress):
+        super().__init__(window)
+        self._window = window
+        self._status = status
+        self._progress = progress
+        self._px = -1
+        self._on = True
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.hide()
+        self._poll = QTimer(self)
+        self._poll.setInterval(33)
+        self._poll.timeout.connect(self._refresh)
+
+    def set_enabled(self, on):
+        self._on = bool(on)
+        self.wake()
+
+    def wake(self):
+        """A show started (or the line was turned on): follow it."""
+        if self._on and not self._poll.isActive():
+            self._poll.start()
+        self._refresh()
+
+    def _refresh(self):
+        f = self._progress() if self._on else None
+        if f is None or self._window.isMinimized():
+            if self.isVisible():
+                self.hide()
+            self._px = -1
+            if f is None:
+                self._poll.stop()           # nothing running: no polling either
+            return
+        st = self._status
+        if st.isVisible():
+            top = st.mapTo(self._window, QPoint(0, 0))
+            geo = QRect(top.x(), top.y(), st.width(), 1)
+        else:
+            geo = QRect(0, self._window.height() - 1, self._window.width(), 1)
+        if self.geometry() != geo:
+            self.setGeometry(geo)
+            self._px = -1
+        px = round(geo.width() * max(0.0, min(1.0, f)))
+        if not self.isVisible():
+            self.show()
+            self.raise_()
+        if px != self._px:
+            self._px = px
+            self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), self.TRACK)
+        if self._px > 0:
+            p.fillRect(0, 0, self._px, self.height(), self.FILL)
         p.end()
 
 
@@ -709,7 +779,7 @@ class VideoControlsOverlay(QWidget):
     def update_subtitle_state(self, available, enabled, name=None):
         """Mirror subtitle availability and on/off state.
 
-        A video with no sibling .srt greys the button out rather than hiding
+        A video with no sibling .srt / .vtt greys the button out rather than hiding
         it, so the control does not jump around between clips.
         """
         self._subs_btn.setEnabled(bool(available))
@@ -717,7 +787,7 @@ class VideoControlsOverlay(QWidget):
         self._subs_btn.setChecked(bool(available) and bool(enabled))
         self._subs_btn.blockSignals(False)
         if not available:
-            self._subs_btn.setToolTip("Subtitles: no matching .srt beside this video")
+            self._subs_btn.setToolTip("Subtitles: no matching .srt or .vtt beside this video")
         elif enabled:
             self._subs_btn.setToolTip(
                 f"Subtitles: showing {name} (click to hide)" if name
@@ -4074,11 +4144,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self._video_muted = True   # Videos start silent; unmuting sticks for the session
         self._video_volume = 50  # 0-100
 
-        # Subtitle (.srt) state for video playback
+        # Subtitle (.srt / .vtt) state for video playback
         self._subtitles_enabled = True       # show subtitles when available
         self._subtitle_cues = []             # list of (start_ms, end_ms, text)
         self._subtitle_starts = []           # cached start times for bisect lookup
-        self._subtitle_path = None           # loaded .srt path (or None)
+        self._subtitle_path = None           # loaded .srt / .vtt path (or None)
         self._current_subtitle_text = ""     # cue text at the current position
         self._video_last_scaled = None       # last scaled frame (pre-subtitle) for redraw
 
@@ -4345,6 +4415,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self._status_text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.status.addWidget(self._status_text, 1)
         self._busy_line = _BusyLine(self.status)
+        self._slideshow_line = _SlideshowLine(self, self.status, self._slideshow_progress)
+        self._slideshow_line.set_enabled(self._settings.value("slideshow_line", True, type=bool))
         self._status_timer = QTimer(self)
         self._status_timer.setSingleShot(True)
         self._status_timer.timeout.connect(self._status_text.clear)
@@ -4518,6 +4590,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.ctrl_r_shortcut.activated.connect(self.reset_enhancements)
         
         # Undo line shortcut
+        # ⤓ Ctrl+E merges the selected layer down (as in paint programs)
+        self.merge_down_shortcut = QShortcut("Ctrl+E", self)
+        self.merge_down_shortcut.setContext(Qt.ApplicationShortcut)
+        self.merge_down_shortcut.activated.connect(self.merge_layer_down)
         self.ctrl_z_shortcut = QShortcut("Ctrl+Z", self)
         self.ctrl_z_shortcut.activated.connect(self.undo_last_line)
         self.ctrl_y_shortcut = QShortcut("Ctrl+Y", self)
@@ -4607,9 +4683,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self._size_shortcuts.append(sc)
 
         # Brush mode: 1 Paint, 2 Blend, 3 Smudge, 4 History, 5 Pick blend, 6 Erase, 7 Smear, 8 Push,
-        # 9 Noise, 0 Distort
+        # 9 Noise, 0 Distort (🪭 Fan, the 11th, has no key: 1 is Paint's)
         self._mode_shortcuts = []
-        for i, mode in enumerate(brushes.MODES, 1):
+        for i, mode in enumerate(brushes.MODES[:10], 1):
             sc = QShortcut(str(i % 10), self)
             sc.activated.connect(lambda m=mode: self.set_brush_mode(m))
             self._mode_shortcuts.append(sc)
@@ -5069,6 +5145,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.timer_unit_btn = QToolButton(); self.timer_unit_btn.setCheckable(True); self.timer_unit_btn.setText("s"); self.timer_unit_btn.setToolTip("Slideshow unit: seconds per picture. Click for fps — plays the folder's pictures in alphabetical order as a film"); self.timer_unit_btn.setFixedSize(28,24); self.timer_unit_btn.toggled.connect(self.toggle_fps_mode); toolbar.addWidget(self.timer_unit_btn)
         add_spacer(2)
         self.circle_timer = CircularCountdown(self.timer_spin.value()); self.circle_timer.set_parent_viewer(self); toolbar.addWidget(self.circle_timer)
+        # ⏳ the slideshow's time as a 1 px yellow line along the status bar
+        self.slideshow_line_btn = QToolButton(); self.slideshow_line_btn.setText("⏳"); self.slideshow_line_btn.setCheckable(True); self.slideshow_line_btn.setChecked(self._settings.value("slideshow_line", True, type=bool)); self.slideshow_line_btn.setFixedSize(24,24)
+        self.slideshow_line_btn.setToolTip("Time line: while the slideshow runs, a 1 px yellow line along the status bar fills up "
+                                           "over each interval - time a gesture drawing by it with every panel closed")
+        self.slideshow_line_btn.toggled.connect(self.toggle_slideshow_line); toolbar.addWidget(self.slideshow_line_btn)
         add_spacer(2)
         # Autoplay next: when a video / animated GIF ends, move to the next item
         self.autoplay_next_btn = QToolButton(); self.autoplay_next_btn.setText("⏭"); self.autoplay_next_btn.setToolTip("Autoplay next: when a video or animated GIF finishes, advance to the next item"); self.autoplay_next_btn.setCheckable(True); self.autoplay_next_btn.setChecked(self.autoplay_next_enabled); self.autoplay_next_btn.setFixedSize(24,24); self.autoplay_next_btn.toggled.connect(self.toggle_autoplay_next); toolbar.addWidget(self.autoplay_next_btn)
@@ -6263,7 +6344,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self._video_playing = True
         self._media_path = img_path     # (what the player plays: current_image moves on first)
 
-        # Load a sibling .srt subtitle file if one exists (same base name)
+        # Load a sibling .srt / .vtt subtitle file if one exists (same base name)
         self._load_subtitles_for(img_path)
 
         if self.image_label.start_video(img_path):
@@ -6508,10 +6589,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 if not self.image_label.is_video_playing():
                     self._redraw_video_subtitle()
 
-    # ── Subtitles (.srt) ──────────────────────────────────────────
+    # ── Subtitles (.srt / .vtt) ──────────────────────────────────────────
 
     def _load_subtitles_for(self, video_path):
-        """Load a sibling ``.srt`` (same base name) for ``video_path`` if present."""
+        """Load a sibling ``.srt`` / ``.vtt`` (same base name, or it plus a language) for ``video_path`` if present."""
         self._subtitle_cues = []
         self._subtitle_starts = []
         self._subtitle_path = None
@@ -11323,6 +11404,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self.circle_timer.set_total_time(self.timer_spin.value())
             self._update_ring()
             self.timer.start()
+            self._slideshow_line.wake()     # (the ring's wake came before the start)
         else:
             self.timer.stop()
             self.circle_timer.set_remaining_time(0)
@@ -11374,6 +11456,35 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     def _update_ring(self):
         self.circle_timer.set_total_time(self.timer_spin.value())
         self.circle_timer.set_remaining_time(self.timer_remaining)
+        line = getattr(self, '_slideshow_line', None)
+        if line is not None:
+            line.wake()
+
+    def toggle_slideshow_line(self, on):
+        """⏳ The slideshow's time line on / off (kept for next time)."""
+        self._slideshow_line.set_enabled(on)
+        self._settings.setValue("slideshow_line", bool(on))
+        self.status.showMessage("⏳ Time line on: a yellow line along the status bar fills over each "
+                                "slideshow interval" if on else "⏳ Time line off", 3000)
+
+    def _slideshow_progress(self):
+        """How much of the slideshow's interval has gone, 0..1 - smooth, the
+        second under way counted in - or None with no show running (the ⚡
+        timer in seconds, or the grid's ▶)."""
+        grid = getattr(self, '_thumb_grid', None)
+        if grid is not None and grid.isVisible():
+            return grid.slideshow_progress()
+        spin = getattr(self, 'timer_spin', None)
+        if (spin is None or not self._auto_advance_active or self._fps_mode
+                or not self.timer.isActive()):
+            return None
+        total = max(1, spin.value())
+        gone = total - max(0, min(total, self.timer_remaining))
+        if not self._timer_paused and not self._media_holds_auto_advance():
+            left_ms = self.timer.remainingTime()
+            if left_ms >= 0:
+                gone += 1.0 - min(1000, left_ms) / 1000.0
+        return max(0.0, min(1.0, gone / total))
 
     def toggle_sort_order(self, checked):
         """Toggle between random and alphabetical image order."""
@@ -12194,6 +12305,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             win.import_requested.connect(self.import_image_to_layer)
             win.edges_requested.connect(self.edges_to_layer)
             win.remove_requested.connect(self.remove_layer)
+            win.merge_requested.connect(self.merge_layer_down)
             win.move_requested.connect(self.move_layer)
             win.background_requested.connect(self.choose_canvas_color)
             win.background_clear_toggled.connect(self.set_canvas_clear)
@@ -12467,11 +12579,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             start = self._settings.value("layer_import_dir", "") or ""
             path, _ = QFileDialog.getOpenFileName(
                 self, "Import a picture onto the layer", start,
-                "Pictures (*.png *.webp *.jpg *.jpeg *.bmp *.tif *.tiff *.gif *.jxl)")
+                "Pictures (" + " ".join("*" + e for e in sorted(IMAGE_EXTENSIONS)) + ")")
             if not path:
                 return False
             self._settings.setValue("layer_import_dir", os.path.dirname(path))
-        image = QImage(path)
+        image = read_qimage(path)          # (AVIF, JPEG XL ...: through Pillow)
         if image.isNull():
             self.status.showMessage(f"Could not read {os.path.basename(path)}", 4000)
             return False
@@ -12515,6 +12627,92 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self._bind_layer(self.layers[max(0, position - 1)])
         self._refresh_layer_window()
         self._redraw_layers()
+
+    # -- ⤓ merge down -----------------------------------------------------
+    #
+    # The selected layer into the one below, as they look: both laid again
+    # at the view's resolution (the export's way, _render_sheet_part) - the
+    # lower one plain, the upper one in its blend mode and opacity over it -
+    # into one picture, the new layer's only mark (an image mark, as 📥).
+    # It keeps the lower layer's name, colour dot, blend, opacity and ✨.
+    # As in paint programs, the upper layer's blend is worked out against
+    # the lower layer alone: where that is empty, its paint is laid as it is.
+    # Ctrl+Z on the merged layer puts the two back (kept whole meanwhile).
+
+    _MERGE_MAX_PIXELS = 40_000_000
+
+    def merge_layer_down(self):
+        layer = self.active_layer
+        position = self.layers.index(layer)
+        if position == 0:
+            self.status.showMessage("⤓ Nothing below this layer to merge into", 3000)
+            return False
+        below = self.layers[position - 1]
+        if not self.current_image or self.pixmap_cache.get(self.current_image) is None:
+            return False
+        if not (layer.visible and below.visible):
+            self.status.showMessage("⤓ Show both layers (👁) to merge them", 3000)
+            return False
+        self.commit_selection()
+        parts = self._export_parts()
+        sheet = parts.get('both' if self.studio_mode else 'picture')
+        if sheet is None:
+            return False
+        marks = list(self._ordered_marks(below)) + list(self._ordered_marks(layer))
+        area = QRectF(sheet)
+        b = mark_transform.bounds(marks)
+        if not b.isEmpty():
+            area = area.united(b.adjusted(-8, -8, 8, 8))    # (paint past the sheet's edge kept)
+        rect = area.toAlignedRect()
+        # as sharp as the view shows it now (at least the picture's own px), within reason
+        dpr = self.devicePixelRatioF() or 1.0
+        k = max(1.0, min(4.0, self._view_scale() * dpr))
+        while k > 1.0 and rect.width() * rect.height() * k * k > self._MERGE_MAX_PIXELS:
+            k = max(1.0, k * 0.8)
+        saved = [(l, l.visible, l.blend, l.opacity) for l in self.layers]
+        try:
+            for l in self.layers:
+                l.visible = l is layer or l is below
+            below.blend, below.opacity = 'Normal', 100
+            with self._working("⤓ Merging the layers"):
+                image = self._render_sheet_part(rect, k, paper=True, grey=False,
+                                                picture=False, sheet=False)
+        finally:
+            for l, visible, blend, opacity in saved:
+                l.visible, l.blend, l.opacity = visible, blend, opacity
+        image = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        merged = Layer(below.name)
+        merged.tag = below.tag
+        merged.blend, merged.opacity, merged.effects = below.blend, below.opacity, below.effects
+        merged.palette = list(getattr(below, 'palette', []) or [])
+        x0, y0, x1, y1 = rect.x(), rect.y(), rect.x() + rect.width(), rect.y() + rect.height()
+        merged.marks['drawn_images'].append({'image': image, 'corners': [(x0, y0), (x1, y0), (x0, y1)]})
+        merged.marks['_undo_stack'].append('merge')
+        merged._merged_from = (below, layer)
+        self.layers[position - 1:position + 1] = [merged]
+        self._bind_layer(merged)
+        self._refresh_layer_window()
+        self._redraw_layers()
+        self.status.showMessage(
+            f"⤓ {layer.name} merged into {below.name}"
+            + (f" ({layer.blend} baked in)" if layer.blend != 'Normal' else "")
+            + " — Ctrl+Z splits them again", 5000)
+        return True
+
+    def _unmerge(self, merged):
+        """Ctrl+Z on a merged layer: the two it was made of back in its place
+        (what was drawn on it since goes with it)."""
+        kept = merged.__dict__.get('_merged_from')
+        if not kept or merged not in self.layers:
+            return False
+        below, upper = kept
+        at = self.layers.index(merged)
+        self.layers[at:at + 1] = [below, upper]
+        self._bind_layer(upper)
+        self._refresh_layer_window()
+        self._redraw_layers()
+        self.status.showMessage(f"↶ {upper.name} and {below.name} apart again", 3000)
+        return True
 
     def move_layer(self, step):
         position = self.layers.index(self.active_layer)
@@ -12631,7 +12829,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                   'distort': ("⚡", "Distort: the pixels under the pen displaced in hard steps, a "
                                     "glitch - bands slid, blocks knocked aside, rows stretched, "
                                     "colours split; lines and shapes too (Amount, Size, Shift, "
-                                    "Split in 🖌)")}
+                                    "Split in 🖌)"),
+                  'fan': ("🪭", "Fan: the stroke pivots on where it started - rays, specks, "
+                                "arcs or a solid sweep between that point and the pen (Fan, "
+                                "Hairs, Hair width, Hole, Colour vary in 🖌)")}
 
     def _show_mode_menu(self):
         """🖍 held down (or right-clicked): every brush mode in a list under
@@ -13345,6 +13546,13 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 size=max(1, round(int(s.get('distort_size', 14)) * scale)),
                 shift=max(0, round(int(s.get('distort_shift', 40)) * scale)),
                 split=max(0, round(int(s.get('distort_split', 0)) * scale)))
+        elif mode == 'fan' and image is not None:
+            # 🪭 Fan: paint laid between where the stroke started and the pen
+            # (see FanStroke) - kept as its pixels, like Noise
+            s = self.brush_settings
+            self._flat_live = brushes.FanStroke(
+                image.rect(), kind=s.get('fan_kind', 'rays'), hairs=s.get('fan_hairs', 40),
+                width=s.get('fan_width', 8), inner=s.get('fan_inner', 0), vary=s.get('fan_vary', 30))
         elif mode == 'smear' and self._blend_under is not None and image is not None:
             # 🌊 Smear: drags the pixels under it into streaks (see DragStroke).
             s = self.brush_settings
@@ -13994,11 +14202,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if self.lines_visible and self.has_marks():
             pixmap = self._burn_marks(pixmap, sel)
 
-        # JPEG stays JPEG; PNG for the rest, so nothing else loses quality.
+        # JPEG stays JPEG (saved as .jpg, whatever it was called: .jfif,
+        # .jpe ...); PNG for the rest, so nothing else loses quality.
         source_ext = os.path.splitext(path)[1].lower()
-        is_jpeg = source_ext in ('.jpg', '.jpeg')
+        is_jpeg = source_ext in JPEG_EXTENSIONS
         base = os.path.splitext(os.path.basename(path))[0]
-        out_path = self._unique_download_path(f"{base}_crop", source_ext if is_jpeg else ".png")
+        out_path = self._unique_download_path(f"{base}_crop", ".jpg" if is_jpeg else ".png")
         if not pixmap.save(out_path, "JPG" if is_jpeg else "PNG", 95 if is_jpeg else -1):
             self.status.showMessage("Crop failed: could not write to Downloads")
             return
@@ -19477,6 +19686,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             else:
                 baked = (self._bake_blend_stroke(trail, stamps)
                          if stamps and trail.settings['mode'] in brushes.PIXEL_MODES else False)
+                if trail.settings['mode'] == 'fan':
+                    baked = True    # 🪭 (a tap swept nothing: no stamp of the tip instead)
             if stamps and not baked:
                 stroke = Stroke(
                     self.current_stroke,
@@ -19749,6 +19960,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
         layer = self.active_layer
         action = self._undo_stack.pop()
+        if action == 'merge':
+            if not self._unmerge(layer):
+                self.status.showMessage("Nothing to undo on this layer")
+            return
         taken = None                        # what ↷ Redo puts back
         if action == 'transform':
             # ⬚ The marks go back to where (and how big, how turned) they were.
@@ -22614,8 +22829,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         path = self.current_image
         if not path or is_video_file(path) or is_animated_image(path):
             return None
-        pic = QPixmap(path)
-        if pic.isNull():
+        pic, _err = smart_load_pixmap(path, self._TOON_GALLERY_DIM)    # (AVIF ... too)
+        if pic is None or pic.isNull():
             return None
         return pic.scaled(self._TOON_GALLERY_DIM, self._TOON_GALLERY_DIM,
                           Qt.KeepAspectRatio, Qt.SmoothTransformation)
@@ -26910,6 +27125,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 grid.progress.connect(self._on_grid_progress)
                 grid.pages_toggled.connect(self._on_grid_pages_toggled)
                 grid.audio_started.connect(self._on_grid_audio_started)
+                grid.slideshow_started.connect(self._slideshow_line.wake)
                 # ♪ the viewer's own song, shown and driven from its row (no
                 # second copy started from the beginning)
                 grid.external_song = self._grid_viewer_song

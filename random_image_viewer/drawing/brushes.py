@@ -113,17 +113,24 @@ DEFAULT_SETTINGS = {
     'distort_size': 14,         # ⚡ ... the bands' / blocks' size, screen px as drawn
     'distort_shift': 40,        # ⚡ ... how far at most they move, screen px
     'distort_split': 0,         # ⚡ ... red and blue pulled apart, screen px
+    'fan_kind': 'rays',         # 🪭 Fan: 'rays', 'specks', 'arcs', 'sweep' (see FanStroke)
+    'fan_hairs': 40,            # 🪭 ... hairs ('arcs') / specks a step ('specks')
+    'fan_width': 8,             # 🪭 ... a hair's thickness, % of the brush size
+    'fan_inner': 0,             # 🪭 ... % of the way out from the pivot where the hairs start
+    'fan_vary': 30,             # 🪭 ... % each hair's colour strays from the brush's
     'smoothing': 25,            # %: the pen's way steadied (1€ filter; see StampTrail._smoothed)
     'pressure_curve': 0,        # -50..50: < 0 a light touch counts more, > 0 a firmer press needed
 }
 
-MODES = ('paint', 'blend', 'smudge', 'history', 'pick', 'erase', 'smear', 'push', 'noise', 'distort')
+MODES = ('paint', 'blend', 'smudge', 'history', 'pick', 'erase', 'smear', 'push', 'noise', 'distort',
+         'fan')
+# 'fan': paint laid between where the stroke started and the pen - a fan (FanStroke)
 # 'noise': grain laid over the paint under it (see NoiseStroke, noise.py)
 # 'distort': the pixels under it displaced in hard steps, a glitch (DistortStroke, distort.py)
 # 'smear': drags the very pixels under it into streaks (see DragStroke)
 # 'push': liquify - moves the pixels under it along, crisp, cracking like ice (PushStroke)
 # Modes that work on the pixels under the pen and are kept as those pixels
-PIXEL_MODES = ('blend', 'pick', 'smear', 'push', 'smudge', 'noise', 'distort')
+PIXEL_MODES = ('blend', 'pick', 'smear', 'push', 'smudge', 'noise', 'distort', 'fan')
 # 'erase': the stroke - tip, size, pressure, opacity - rubs paint out of the
 # layer it is drawn on instead of laying any (see main_window: Stroke.erase)
 # Modes that blend like Blend ('pick': Blend with the colour picked under the
@@ -132,7 +139,7 @@ BLENDING = ('blend', 'pick')
 # Each mode keeps its own slider (Mix / Carry / Tint): what suits one makes
 # no sense in another - Carry 100 % made Blend invisible.
 MODE_MIX = {'paint': 50, 'blend': 50, 'smudge': 70, 'history': 0, 'pick': 50, 'erase': 0,
-            'smear': 60, 'push': 85, 'noise': 35, 'distort': 45}
+            'smear': 60, 'push': 85, 'noise': 35, 'distort': 45, 'fan': 0}
 BLEND_SHOW_MAX = 0.65   # Blend at Mix 100 %: at most this much of what is under shows through
 OPACITY_STEPS = 32      # flat strokes: stamp opacities are rounded to these
 # ... but the swept body (a one-pixel profile, cheap to keep per opacity) at
@@ -2765,6 +2772,269 @@ class DistortStroke(NoiseStroke):
         a = a.reshape(grey.height(), grey.bytesPerLine())[:, :grey.width()].astype(np.float32)
         out *= (a / 255.0)[..., None]
         return _array_image(np.clip(out + 0.5, 0, 255).astype(np.uint8))
+
+
+FAN_KINDS = ('rays', 'specks', 'arcs', 'sweep')
+FAN_SHADES = 64         # near colours a fan's hairs pick from, around each stamp's colour
+
+
+class FanStroke:
+    """🪭 Fan: the stroke pivots on where it started - paint laid between
+    that point and the pen, as a fan brush swept round its handle.
+
+    *kind*:
+      'rays'   a hair from the pivot to the pen at each step: a ribbed fan
+      'specks' specks scattered along those hairs, thinning out towards the
+               pen: a sprayed, fading fan
+      'arcs'   *hairs* hairs at their own distances from the pivot, each
+               following the pen's way scaled down: rings of parallel arcs
+      'sweep'  the area swept, solid, fading in from the pivot
+
+    *width*: a hair's thickness, % of the brush size (pressure too);
+    *inner*: % of the way from the pivot where the hairs start (a hole in
+    the middle); *vary*: % each hair's own colour strays from the brush's.
+    Same face as NoiseStroke (add / compose / fill): its own picture of the
+    paint, device-sized, laid over what is under it and kept as pixels."""
+
+    def __init__(self, rect, kind='rays', hairs=40, width=8, inner=0, vary=0, seed=None):
+        self.rect = rect
+        self.canvas = QImage(rect.size(), QImage.Format_ARGB32_Premultiplied)
+        self.canvas.fill(Qt.transparent)
+        self.kind = kind if kind in FAN_KINDS else 'rays'
+        self.hairs = max(2, min(400, int(hairs)))
+        self.width = max(1, min(100, int(width))) / 100.0
+        self.inner = max(0, min(95, int(inner))) / 100.0
+        self.vary = max(0, min(100, int(vary))) / 100.0
+        self._rng = np.random.default_rng(seed)
+        self.origin = None          # the pivot, device px (the first stamp)
+        self.last = None            # the pen's last place, device px
+        # Colours: each stamp's own (the brush colour as Colour jitter left
+        # it - per stroke, per stamp, streaks ...) spread by Colour vary into
+        # FAN_SHADES near colours, the same spread for every one (one set of
+        # random offsets a stroke), so a hair keeps its place in it.
+        self._vary_u = self._rng.uniform(-1.0, 1.0, (3, FAN_SHADES))
+        self._palettes = {}         # 0xRRGGBB -> [QColor] * FAN_SHADES
+        self._pal = None            # the palette of the stamp being laid
+        self._pal_arrays = {}       # id(palette) -> (palette, its colours as an array)
+        self._specks = []           # 'specks': gathered in a pen event (see _splat)
+        self._radii = None          # 'arcs': each hair's distance from the pivot, 0..1
+        self._hair_shade = None     # 'arcs': each hair's place in the palette
+        if self.kind == 'arcs':
+            lo = self.inner
+            # evenly spread, each nudged a little: worn hairs, not a ruler
+            k = (np.arange(self.hairs) + 0.5) / self.hairs
+            k = k + self._rng.uniform(-0.35, 0.35, self.hairs) / self.hairs
+            self._radii = lo + (1.0 - lo) * np.clip(k, 0.0, 1.0)
+            self._hair_shade = self._rng.integers(0, FAN_SHADES, self.hairs)
+            self._hair_alpha = 1.0 - 0.45 * self._rng.random(self.hairs) ** 2
+
+    def _palette_for(self, rgb):
+        """The FAN_SHADES colours hairs pick from for a stamp's colour *rgb*:
+        one 0xRRGGBB, or a tuple of several (Colour jitter across the tip /
+        every speck) - then they take turns, each hair one of them, so the
+        streaks and specks of colour show in the fan too."""
+        pal = self._palettes.get(rgb)
+        if pal is None:
+            if isinstance(rgb, tuple):
+                members = [int(c) & 0xFFFFFF for c in rgb[1:]] or [0]
+            else:
+                members = [int(rgb) & 0xFFFFFF]
+            m = np.array(members, np.int64)[np.arange(FAN_SHADES) % len(members)]
+            cols = np.stack([(m >> 16) & 255, (m >> 8) & 255, m & 255], -1) / 255.0
+            if self.vary > 0:
+                u, v = self._vary_u, self.vary
+                cols = jitter_rgb(cols, 0.35 * v, 0.5 * v, 0.3 * v, u[0], u[1], u[2])
+            cols = np.clip(np.round(np.asarray(cols) * 255.0), 0, 255).astype(int)
+            pal = [QColor(int(r), int(g), int(b)) for r, g, b in cols]
+            if len(self._palettes) > 256:           # (jitter per stamp: a few dozen at most)
+                self._palettes.clear()
+            self._palettes[rgb] = pal
+        return pal
+
+    def _pal_rgb(self, pal):
+        """*pal* as a (FAN_SHADES, 3) float array (kept with it)."""
+        key = id(pal)
+        arr = self._pal_arrays.get(key)
+        if arr is None or arr[0] is not pal:
+            arr = (pal, np.array([[c.red(), c.green(), c.blue()] for c in pal], np.float32))
+            self._pal_arrays[key] = arr
+        return arr[1]
+
+    def _splat(self):
+        """Lay the specks gathered in this pen event straight into the
+        canvas's pixels: each an antialiased disc, over what is there. Specks
+        on the same pixel are mixed in any order (their colours weighted by
+        strength, their cover multiplied) - the same to the eye for specks,
+        and no loop over them."""
+        cx = np.concatenate([s[0] for s in self._specks]).astype(np.float32)
+        cy = np.concatenate([s[1] for s in self._specks]).astype(np.float32)
+        rgb = np.concatenate([s[2] for s in self._specks])
+        alpha = np.concatenate([np.broadcast_to(np.float32(s[3]), s[0].shape) if np.ndim(s[3]) == 0
+                                else s[3] for s in self._specks]).astype(np.float32)
+        rad = np.concatenate([np.full(s[0].shape, s[4], np.float32) for s in self._specks])
+        self._specks = []
+        reach = int(math.ceil(float(rad.max()) + 0.5))
+        off = np.arange(-reach, reach + 1, dtype=np.int32)
+        ox, oy = np.meshgrid(off, off)
+        ox, oy = ox.ravel(), oy.ravel()                         # (K,)
+        bx = np.floor(cx).astype(np.int32)
+        by = np.floor(cy).astype(np.int32)
+        px = bx[:, None] + ox[None, :]                          # (N, K)
+        py = by[:, None] + oy[None, :]
+        dist = np.hypot(px + 0.5 - cx[:, None], py + 0.5 - cy[:, None])
+        cover = np.clip(rad[:, None] + 0.5 - dist, 0.0, 1.0) * alpha[:, None]
+        h, w = self.canvas.height(), self.canvas.width()
+        keep = (cover > 0.002) & (px >= 0) & (px < w) & (py >= 0) & (py < h)
+        if not keep.any():
+            return
+        idx = (py * w + px)[keep]
+        a = np.minimum(cover[keep], 0.999)
+        col = np.broadcast_to(rgb[:, None, :], cover.shape + (3,))[keep]
+        pix, inv = np.unique(idx, return_inverse=True)
+        through = np.exp(np.bincount(inv, np.log1p(-a)))       # what shows through, per pixel
+        weight = np.bincount(inv, a)
+        laid = 1.0 - through
+        bpl = self.canvas.bytesPerLine()
+        buf = np.frombuffer(self.canvas.bits(), np.uint8).reshape(h, bpl)[:, :w * 4].reshape(h * w, 4)
+        new = buf[pix].astype(np.float32) * through[:, None]   # B G R A, premultiplied
+        for ch, c in ((0, 2), (1, 1), (2, 0)):                  # (B from blue ...)
+            new[:, ch] += np.bincount(inv, a * col[:, c]) / weight * laid
+        new[:, 3] += 255.0 * laid
+        buf[pix] = np.clip(new + 0.5, 0, 255).astype(np.uint8)
+
+    def _colour(self, alpha, shade=None):
+        if shade is None:
+            shade = int(self._rng.integers(0, FAN_SHADES))
+        c = QColor(self._pal[shade])
+        c.setAlphaF(max(0.0, min(1.0, alpha)))
+        return c
+
+    def add(self, texture, stamps, view):
+        scale = math.sqrt(abs(view.determinant()))
+        p = None
+        if self.kind == 'specks':
+            self._specks = []       # gathered, then laid at once (see _splat)
+        else:
+            p = QPainter(self.canvas)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.translate(-self.rect.x(), -self.rect.y())
+        dirty = None
+        for stamp in stamps:
+            x, y, size, _angle, opacity, rgb = stamp[:6]
+            pt = view.map(QPointF(x, y))
+            if self.origin is None:
+                self.origin = QPointF(pt)
+                self.last = QPointF(pt)
+                continue
+            if opacity <= 0.0:
+                self.last = QPointF(pt)
+                continue
+            hair = max(0.6, size * scale * self.width)
+            self._pal = self._palette_for(rgb if isinstance(rgb, tuple) else int(rgb) & 0xFFFFFF)
+            box = self._lay(p, pt, hair, float(opacity))
+            self.last = QPointF(pt)
+            if box is not None:
+                dirty = box if dirty is None else dirty.united(box)
+        if p is not None:
+            p.end()
+        elif self._specks:
+            self._splat()
+        if dirty is None:
+            return None
+        return dirty.adjusted(-2, -2, 2, 2).intersected(self.rect)
+
+    def _lay(self, p, pt, hair, opacity):
+        o, last = self.origin, self.last
+        dx, dy = pt.x() - o.x(), pt.y() - o.y()
+        lo = self.inner
+        if self.kind == 'rays':
+            a = QPointF(o.x() + dx * lo, o.y() + dy * lo)
+            pen = QPen(self._colour(opacity), hair)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            p.drawLine(a, pt)
+            pts = (a, pt)
+        elif self.kind == 'specks':
+            length = math.hypot(dx, dy)
+            n = max(1, int(self.hairs * (0.3 + length / 60.0)))
+            # most specks near the pivot, thinning out to the pen
+            t = lo + (1.0 - lo) * self._rng.random(n) ** 1.6
+            jit = self._rng.normal(0.0, 0.6, (n, 2)) * hair
+            # Gathered for one numpy splat a pen event (see _splat): drawn
+            # one by one with QPainter a fan's thousands of specks took ~25 ms
+            # an event, ~8 even in batches
+            cx = o.x() + dx * t + jit[:, 0] - self.rect.x()
+            cy = o.y() + dy * t + jit[:, 1] - self.rect.y()
+            rgb = self._pal_rgb(self._pal)[self._rng.integers(0, FAN_SHADES, n)]
+            alpha = opacity * (1.0 - 0.75 * (t - lo) / max(1e-6, 1.0 - lo))
+            self._specks.append((cx, cy, rgb, alpha, hair * 0.5))
+            pts = (QPointF(o.x() + dx * lo, o.y() + dy * lo), pt)
+        elif self.kind == 'arcs':
+            ldx, ldy = last.x() - o.x(), last.y() - o.y()
+            # The hairs lay paint as the pen sweeps round the pivot: a move
+            # straight out (or in) only drew them over each other - one
+            # thick streak along the radius.
+            mx, my = dx - ldx, dy - ldy
+            move, reach = math.hypot(mx, my), math.hypot(dx, dy)
+            if move < 1e-6 or reach < 1e-6:
+                return None
+            sideways = abs(mx * dy - my * dx) / (move * reach)      # |sin| of the move to the radius
+            opacity *= min(1.0, sideways * 1.6)
+            if opacity <= 0.01:
+                return None
+            pts = []
+            for k in range(self.hairs):
+                rk = float(self._radii[k])
+                a = QPointF(o.x() + ldx * rk, o.y() + ldy * rk)
+                b = QPointF(o.x() + dx * rk, o.y() + dy * rk)
+                c = self._colour(opacity * float(self._hair_alpha[k]), int(self._hair_shade[k]))
+                pen = QPen(c, hair * (0.6 + 0.4 * rk))
+                pen.setCapStyle(Qt.RoundCap)
+                p.setPen(pen)
+                p.drawLine(a, b)
+                pts += [a, b]
+            pts = (min(pts, key=lambda q: q.x()), max(pts, key=lambda q: q.x()),
+                   min(pts, key=lambda q: q.y()), max(pts, key=lambda q: q.y()))
+        else:   # 'sweep'
+            from PySide6.QtGui import QLinearGradient, QPolygonF
+            a0 = QPointF(o.x() + (last.x() - o.x()) * lo, o.y() + (last.y() - o.y()) * lo)
+            a1 = QPointF(o.x() + dx * lo, o.y() + dy * lo)
+            poly = QPolygonF([a0, last, pt, a1])
+            g = QLinearGradient(o, pt)
+            c = self._colour(opacity)
+            clear = QColor(c)
+            clear.setAlphaF(opacity * 0.15)
+            g.setColorAt(0.0, clear)
+            g.setColorAt(1.0, c)
+            from PySide6.QtGui import QBrush
+            p.setBrush(g)
+            # (outlined a little in the same fade: neighbouring slivers meet without seams)
+            p.setPen(QPen(QBrush(g), max(1.0, hair * 0.25)))
+            p.drawPolygon(poly)
+            pts = (a0, last, pt, a1)
+        xs = [q.x() for q in pts]
+        ys = [q.y() for q in pts]
+        pad = hair * 2 + 3
+        return QRectF(min(xs) - pad, min(ys) - pad, max(xs) - min(xs) + 2 * pad,
+                      max(ys) - min(ys) + 2 * pad).toAlignedRect()
+
+    def fill(self, polygon):
+        """(A shape is run over as a stroke: no fill of its own.)"""
+        return None
+
+    def compose(self, rect):
+        """The fan's paint inside device *rect* (transparent where none)."""
+        local = rect.translated(-self.rect.x(), -self.rect.y()).intersected(self.canvas.rect())
+        if local.isEmpty() or local.size() != rect.size():
+            out = _clear_image(rect.size())
+            if not local.isEmpty():
+                p = QPainter(out)
+                p.setCompositionMode(QPainter.CompositionMode_Source)
+                p.drawImage(local.topLeft() - rect.translated(-self.rect.x(), -self.rect.y()).topLeft(),
+                            self.canvas.copy(local))
+                p.end()
+            return out
+        return self.canvas.copy(local)
 
 
 class DragStroke:

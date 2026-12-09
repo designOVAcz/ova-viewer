@@ -178,6 +178,7 @@ class LayerWindow(QWidget):
     import_requested = Signal()             # 📥 a PNG / picture onto this layer
     edges_requested = Signal()              # ⌇ the picture's edges, on transparency, onto a new layer
     remove_requested = Signal()
+    merge_requested = Signal()              # ⤓ the selected layer merged into the one below
     move_requested = Signal(int)    # +1 up the stack, -1 down
     background_requested = Signal()
     background_clear_toggled = Signal(bool)     # ▦ the background see-through (checkerboard)
@@ -409,10 +410,15 @@ class LayerWindow(QWidget):
             self.edges_requested.emit)
         self._remove_btn = self._tool_button(
             "−", "Delete this layer and its marks (no undo)", self.remove_requested.emit)
+        self._merge_btn = self._tool_button(
+            "⤓", "Merge down (Ctrl+E): this layer into the one below, as you see them - its "
+                 "blend mode (Overlay, Multiply ...) and opacity baked into the paint. The "
+                 "result keeps the lower layer's name, blend and opacity. Ctrl+Z splits "
+                 "them again", self.merge_requested.emit)
         self._up_btn = self._tool_button("▲", "Move up", lambda: self.move_requested.emit(1))
         self._down_btn = self._tool_button("▼", "Move down", lambda: self.move_requested.emit(-1))
         for btn in (self._add_btn, self._canvas_btn, self._import_btn, self._edges_btn,
-                    self._remove_btn, self._up_btn, self._down_btn):
+                    self._merge_btn, self._remove_btn, self._up_btn, self._down_btn):
             buttons.addWidget(btn)
         buttons.addStretch(1)
         inner.addLayout(buttons)
@@ -472,6 +478,7 @@ class LayerWindow(QWidget):
         self._show_impasto(getattr(active, 'impasto', None))
         self._up_btn.setEnabled(position < len(self._layers) - 1)
         self._down_btn.setEnabled(position > 0)
+        self._merge_btn.setEnabled(position > 0)        # (something below to merge into)
         self._quiet = False
         self.adjustSize()
 

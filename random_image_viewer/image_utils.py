@@ -63,33 +63,57 @@ def drop_dub_tracks(paths):
                                      and os.path.normcase(os.path.splitext(p)[0]) in videos)]
 
 
+# SRT "01:02:03,456 --> ..." and WebVTT "01:02:03.456" / "02:03.456 --> ..."
+# (VTT may leave the hours out; cue settings such as "align:start" may follow).
 _SRT_TIME_RE = re.compile(
-    r'(\d+):(\d{1,2}):(\d{1,2})[,.](\d{1,3})\s*-->\s*'
-    r'(\d+):(\d{1,2}):(\d{1,2})[,.](\d{1,3})'
+    r'(?:(\d+):)?(\d{1,2}):(\d{1,2})[,.](\d{1,3})\s*-->\s*'
+    r'(?:(\d+):)?(\d{1,2}):(\d{1,2})[,.](\d{1,3})'
 )
 _SRT_TAG_RE = re.compile(r'<[^>]+>')
 
+SUBTITLE_EXTENSIONS = ('.srt', '.vtt')
+
+# What may follow the video's name in a subtitle's: a language or a note -
+# "clip.en.vtt", "clip_eng.srt", "clip English.vtt", "clip [English SDH].srt",
+# "clip.pt-BR.vtt". Starts with a separator and a letter, so "Part 1" never
+# takes "Part 11 English.vtt".
+_SUB_SUFFIX_RE = re.compile(r'^[\s._\-\[(]+[a-z][a-z\s._\-()\[\]]{0,30}$')
+_SUB_PREFERRED_RE = re.compile(r'(^|[^a-z])(en|eng|english)([^a-z]|$)')
+
 
 def find_subtitle_file(video_path):
-    """Return the path to a sibling ``.srt`` with the same stem, or None.
+    """Return a subtitle file (``.srt`` or WebVTT ``.vtt``) beside
+    *video_path*, or None.
 
-    Matches the subtitle extension case-insensitively (``.srt`` / ``.SRT``).
+    Best first: the same name exactly (``.srt`` before ``.vtt``), then the
+    name followed by a language - English first (``clip English.vtt``,
+    ``clip.en.srt``), then any other. Extensions match case-insensitively.
     """
     if not video_path:
         return None
     base = os.path.splitext(video_path)[0]
-    for ext in ('.srt', '.SRT'):
-        candidate = base + ext
-        if os.path.isfile(candidate):
-            return candidate
-    # Fall back to a case-insensitive directory scan on the stem
+    for ext in SUBTITLE_EXTENSIONS:
+        if os.path.isfile(base + ext):
+            return base + ext
     try:
         folder = os.path.dirname(video_path) or '.'
         stem = os.path.basename(base).lower()
-        for name in os.listdir(folder):
-            n = name.lower()
-            if n.endswith('.srt') and os.path.splitext(n)[0] == stem:
-                return os.path.join(folder, name)
+        best = None
+        for name in sorted(os.listdir(folder)):
+            root, ext = os.path.splitext(name.lower())
+            if ext not in SUBTITLE_EXTENSIONS or not root.startswith(stem):
+                continue
+            rest = root[len(stem):]
+            if rest == '':
+                rank = 0                        # (case differs from the video's)
+            elif _SUB_SUFFIX_RE.match(rest):
+                rank = 1 if _SUB_PREFERRED_RE.search(rest) else 2
+            else:
+                continue
+            key = (rank, SUBTITLE_EXTENSIONS.index(ext))
+            if best is None or key < best[0]:
+                best = (key, os.path.join(folder, name))
+        return best[1] if best else None
     except OSError:
         pass
     return None
@@ -131,15 +155,20 @@ def find_dub_audio_file(video_path):
 
 def _srt_to_ms(h, m, s, frac):
     frac = (frac + '000')[:3]
-    return ((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int(frac)
+    return ((int(h or 0) * 60 + int(m)) * 60 + int(s)) * 1000 + int(frac)
 
 
 def parse_srt(path):
-    """Parse an SRT file into a sorted list of ``(start_ms, end_ms, text)``.
+    """Parse an SRT or WebVTT file into a sorted list of
+    ``(start_ms, end_ms, text)``.
 
-    Robust to common encodings, stray index lines and simple ``<tag>`` markup.
+    Robust to common encodings, stray index / cue-id lines and simple
+    ``<tag>`` markup (VTT's ``<c.x>``, ``<v Name>``, ``<00:01.000>`` too).
+    VTT's ``WEBVTT`` header, ``NOTE``, ``STYLE`` and ``REGION`` blocks have no
+    time line, so they are skipped; ``&amp;`` and the like are decoded.
     Returns an empty list if the file cannot be read or has no cues.
     """
+    import html
     try:
         with open(path, 'rb') as f:
             raw = f.read()
@@ -173,7 +202,7 @@ def parse_srt(path):
         start = _srt_to_ms(match.group(1), match.group(2), match.group(3), match.group(4))
         end = _srt_to_ms(match.group(5), match.group(6), match.group(7), match.group(8))
         content = '\n'.join(lines[t_idx + 1:]).strip()
-        content = _SRT_TAG_RE.sub('', content).strip()
+        content = html.unescape(_SRT_TAG_RE.sub('', content)).strip()
         if content and end >= start:
             cues.append((start, end, content))
 
@@ -215,6 +244,16 @@ def _load_pixmap_via_pillow(file_path, max_dimension=None):
         return QPixmap.fromImage(qimage), None
     except Exception as e:
         return None, f"Error loading image: {str(e)}"
+
+
+def read_qimage(file_path):
+    """The whole picture as a QImage: Qt's reader, or Pillow for what Qt has
+    no plugin for (AVIF, JPEG XL, JPEG 2000). Null when neither can."""
+    image = QImageReader(file_path).read()
+    if not image.isNull():
+        return image
+    pixmap, _ = _load_pixmap_via_pillow(file_path)
+    return pixmap.toImage() if pixmap is not None else QImage()
 
 
 def load_thumbnail_pixmap(file_path, size=40):

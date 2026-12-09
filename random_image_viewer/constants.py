@@ -1,8 +1,16 @@
 import os
 
-IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp',
-                    '.jp2', '.j2k', '.jpf', '.jpx',
-                    '.jxl'}     # JPEG XL: decoded by imagecodecs (see jxl_plugin)
+# JPEG under its other names: .jfif (what browsers often save a JPEG as),
+# .jpe, and .pjpeg / .pjp (progressive JPEG). The same files - decoded by
+# their content, not their name, as every picture is (Qt sniffs the bytes).
+JPEG_EXTENSIONS = {'.jpg', '.jpeg', '.jfif', '.jpe', '.pjpeg', '.pjp'}
+IMAGE_EXTENSIONS = JPEG_EXTENSIONS | {
+    '.png', '.apng',            # (.apng: animated PNG - shown as its first frame)
+    '.bmp', '.gif', '.webp',
+    '.avif', '.avifs',          # AVIF: Qt has no reader, Pillow does (see image_utils)
+    '.tif', '.tiff',
+    '.jp2', '.j2k', '.jpf', '.jpx',
+    '.jxl'}                     # JPEG XL: decoded by imagecodecs (see jxl_plugin)
 
 # Image formats that can hold an animation; Qt's QMovie plays both of these.
 # (Note .webp is a picture, .webm a video - they are different files.)

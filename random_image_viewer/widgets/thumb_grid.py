@@ -136,6 +136,7 @@ class ThumbGrid(QAbstractScrollArea):
     pages_toggled = Signal(bool)     # show the open document's pages (True) or the folder
     audio_started = Signal(str)      # ♪ a song started playing in its row
     progress = Signal(int, int)      # thumbnails loaded / wanted around the view
+    slideshow_started = Signal()     # ▶ a picture got its turn (the viewer's ⏳ line follows)
 
     # Keys the grid handles itself even though the main window has global
     # QShortcuts on them (accepting ShortcutOverride routes them here).
@@ -929,6 +930,7 @@ class ThumbGrid(QAbstractScrollArea):
                 if n < len(self._items):
                     # The next picture is not laid out yet: try again shortly
                     # rather than wrap back to the first one.
+                    self._slideshow_holding = True      # (the time line stays full)
                     self._slideshow.start(400)
                     return
                 i = 0
@@ -947,8 +949,10 @@ class ThumbGrid(QAbstractScrollArea):
         if autoplay_next and pl is not None and pl['path'] == self._items[i]:
             # Like the viewer's ⏭: a clip plays to its end, then the show moves on.
             pl['advance_on_end'] = True
+        self._slideshow_holding = False
         self._slideshow.start(int(max(1, seconds) * 1000 + FLIGHT_S * 1000))
         self._update_status()
+        self.slideshow_started.emit()
 
     def _slideshow_tick(self):
         """Time for the next picture — unless a clip is still playing through
@@ -956,9 +960,24 @@ class ThumbGrid(QAbstractScrollArea):
         frame (undecodable) does not hold the show up."""
         pl = self._playing
         if pl is not None and pl.get('advance_on_end') and pl['frame'] is not None:
+            self._slideshow_holding = True  # (the time line stays full meanwhile)
             self._slideshow.start(1000)
             return
         self._slideshow_step()
+
+    def slideshow_progress(self):
+        """How much of the current picture's turn has gone, 0..1, or None
+        with no slideshow running - for the viewer's ⏳ time line."""
+        if not self._slideshow_btn.isChecked():
+            return None
+        if self._slideshow_pending or not self._slideshow.isActive():
+            return 0.0
+        if getattr(self, '_slideshow_holding', False):
+            return 1.0
+        total = self._slideshow.interval()
+        if total <= 0:
+            return None
+        return max(0.0, min(1.0, 1.0 - self._slideshow.remainingTime() / total))
 
     def _on_names(self, on):
         self._names = on

@@ -7,9 +7,9 @@ A fast media viewer and painting companion for Windows, built with PySide6. Imag
 ## Features
 
 **Viewing**
-- 🖼 Images (JPEG, PNG, BMP, WebP, JPEG 2000), 📄 PDF (book spreads), 📚 EPUB, 🗜 CBR/CBZ, 🎞 GIF/WebP animations, 🎬 video
+- 🖼 Images (JPEG incl. .jfif / .jpe / .pjpeg, PNG / APNG, WebP, AVIF, JPEG XL, TIFF, BMP, JPEG 2000), 📄 PDF (book spreads), 📚 EPUB, 🗜 CBR/CBZ, 🎞 GIF/WebP animations, 🎬 video
 - ▦ Thumbnail grid (**G**): instant on huge folders, zoom and pan like PureRef, with a fly-through slideshow
-- ⚡ Slideshow and film playback (seconds or fps), ⏭ autoplay-next, 🔁 loop. Videos: ← → seek, ↑ ↓ previous / next clip
+- ⚡ Slideshow and film playback (seconds or fps), ⏳ a 1 px yellow time line along the status bar for timed gesture drawing, ⏭ autoplay-next, 🔁 loop. Videos: ← → seek, ↑ ↓ previous / next clip
 - 🔍 Zoom, pan, rotate, flip, fullscreen: drawn on the GPU while the view moves, with each layer kept as one picture-resolution image, so they are instant even over a big painting. ⟲ shows the real size (100 %), click again to fit. Two-finger Wacom / touchpad pan works at any zoom
 - ➕ Add mode for combining folders, 🗂 file-type filter, history, alphabetical or random order
 
@@ -20,7 +20,7 @@ A fast media viewer and painting companion for Windows, built with PySide6. Imag
 **Painting**
 - ✏ Freehand brush (**B**) with pen pressure, tilt and the pen's eraser end
 - 🖌 Textured brush tips (load PNG packs), plus built-in Round, Soft (adjustable softness), Bristles, Rake, Dust and Spray
-- Brush modes: Paint, Blend, Smudge, History, Pick blend, Erase, 🌊 **Smear** (hair-style transport of paint) and 🧊 **Push** (liquify, with an "ice" crack option)
+- Brush modes: Paint, Blend, Smudge, History, Pick blend, Erase, 🌊 **Smear** (hair-style transport of paint) and 🧊 **Push** (liquify, with an "ice" crack option), 🌫 Noise, ⚡ Distort and 🪭 **Fan** (the stroke pivots on where it started: rays, fading specks, arcs or a solid sweep)
 - **Brush blend** for Paint and History: Multiply, Screen, Overlay, Soft / Hard Light, Darken, Lighten, Color Dodge / Burn, Difference, blending the stroke with everything under it (History in a blend mode mixes the original picture back into the painting)
 - Lines, polylines, lasso / polygon / shape fills, ⬚ select and transform, ✂ crop
 - Lines are paint (brushes smudge and blend them) or guides drawn over it. In a brush mode other than Paint, the line tools run the brush along the line, and the shape tools run it over the whole shape, kept inside it (a lasso in Blend softens just that area; in Erase it cuts it out)

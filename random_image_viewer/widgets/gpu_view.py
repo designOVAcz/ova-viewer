@@ -1117,6 +1117,9 @@ class GpuView(QOpenGLWidget):
                 tex = self._layer_texture(image, note)
                 if tex is None:
                     return False
+                # (zoomed out: its mipmaps made now - sampled unmade, a layer
+                # in Overlay, Multiply ... came out empty, gone from view)
+                self._sharp_filter(tex, transform)
                 # the stroke being drawn on this very layer, if it is (see
                 # RandomImageViewer._live_merge): (texture id, w, h, k, x0, y0, alpha)
                 live = None

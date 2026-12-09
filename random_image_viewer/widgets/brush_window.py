@@ -30,7 +30,7 @@ _SLIDER_SECTION = {'smoothing': 'stroke', 'pressure_curve': 'stroke',
                    'scatter': 'stamps', 'size_jitter': 'stamps',
                    'hue_jitter': 'jitter', 'sat_jitter': 'jitter', 'val_jitter': 'jitter'}
 _TIP_PREFIXES = ('water_', 'soft_', 'spray_', 'hair_', 'rake_')
-_MODE_PREFIXES = ('smear_', 'push_', 'noise_', 'distort_')
+_MODE_PREFIXES = ('smear_', 'push_', 'noise_', 'distort_', 'fan_')
 
 
 class _Section(QWidget):
@@ -142,6 +142,18 @@ class BrushWindow(QWidget):
         ('distort_split', 'Split', (0, 40), 'px',
          "Distort: red and blue pulled apart sideways - the colour fringes of a broken "
          "signal. 0: none"),
+        ('fan_hairs', 'Hairs', (2, 200), '',
+         "Fan: Arcs - how many hairs, each drawing its own arc; Specks - how many specks "
+         "each step scatters (more the farther the pen is from the pivot)"),
+        ('fan_width', 'Hair width', (1, 100), '%',
+         "Fan: a hair's (or speck's) thickness, % of the brush size - pen pressure "
+         "thins it too, as the size"),
+        ('fan_inner', 'Hole', (0, 95), '%',
+         "Fan: how far out from the pivot the hairs start - 0 % they meet in a point, "
+         "higher leaves the middle empty: a ring, a rainbow"),
+        ('fan_vary', 'Colour vary', (0, 100), '%',
+         "Fan: how far each hair's colour strays from the brush colour - 0 % all one "
+         "colour, higher a fan of near colours, 100 % a rainbow"),
         ('water_wet', 'Wet', (0, 100), '%',
          "Watercolor: how wet - wet feathers the edge out and the wash dries a little "
          "blotchy; dry gives a crisp edge that breaks on the paper's tooth (dry brush)"),
@@ -302,6 +314,7 @@ class BrushWindow(QWidget):
         self._mode.addItem("🧊 Push (liquify)", 'push')
         self._mode.addItem("🌫 Noise", 'noise')
         self._mode.addItem("⚡ Distort (glitch)", 'distort')
+        self._mode.addItem("🪭 Fan", 'fan')
         self._mode.setToolTip("Paint: the brush colour. Blend: mixed with what is under it. "
                               "Smudge: drags the colours under the pen along. Pick blend: Blend "
                               "with the colour under the pen where the stroke starts. Erase: the "
@@ -309,7 +322,8 @@ class BrushWindow(QWidget):
                               "under it into sharp streaks. Push: liquify - moves the paint "
                               "under it along as a mass, Ice cracks it. Noise: grain over the paint "
                               "under it. Distort: the pixels under it displaced in hard steps, a glitch "
-                              "(keys 1-9, 0).\n"
+                              "(keys 1-9, 0). Fan: the stroke pivots on where it started - rays, "
+                              "specks, arcs or a sweep in the brush colour.\n"
                               "Lines and shapes take the mode too: a line runs the brush along it, "
                               "a shape is worked over inside its outline. For colour, gradient or "
                               "star lines and shapes: Paint")
@@ -403,6 +417,23 @@ class BrushWindow(QWidget):
         self._distort_kind.currentIndexChanged.connect(
             lambda i: self._emit('distort_kind', self._distort_kind.itemData(i)))
         inner.addWidget(self._distort_kind)
+        # 🪭 Fan: which fan (its Hairs, Hair width, Hole, Colour vary sliders come below)
+        self._fan_kind = QComboBox()
+        self._fan_kind.addItem("Fan: rays", 'rays')
+        self._fan_kind.addItem("Fan: specks (fading)", 'specks')
+        self._fan_kind.addItem("Fan: arcs", 'arcs')
+        self._fan_kind.addItem("Fan: sweep (solid)", 'sweep')
+        self._fan_kind.setToolTip(
+            "Fan: the stroke pivots on where it started - press, then sweep the pen round.\n"
+            "Rays: a hair from the pivot to the pen at each step, a ribbed fan (Spacing sets "
+            "how close). Specks: specks scattered along them, many near the pivot, thinning "
+            "out to the pen. Arcs: Hairs hairs at their own distances, each tracing the pen's "
+            "way scaled down - rings of parallel arcs. Sweep: the whole area swept, solid, "
+            "fading in from the pivot.\nHole leaves the middle empty; Colour vary gives each "
+            "hair its own colour")
+        self._fan_kind.currentIndexChanged.connect(
+            lambda i: self._emit('fan_kind', self._fan_kind.itemData(i)))
+        inner.addWidget(self._fan_kind)
         # (the mixing choices: shown only in the modes they serve - see _show_mix)
         self._mixing_at = inner.count()
         self._mode_slider_at = self._mixing_at
@@ -786,9 +817,10 @@ class BrushWindow(QWidget):
     def _show_mix(self):
         mode = self._mode_value
         # What a mode does not use is not shown (it was greyed out, a row each)
-        self._set_shown('mix', self._mix_row, mode not in ('paint', 'erase'))
+        self._set_shown('mix', self._mix_row, mode not in ('paint', 'erase', 'fan'))
         self._set_shown('noise_kind', (self._noise_kind,), mode == 'noise')
         self._set_shown('distort_kind', (self._distort_kind,), mode == 'distort')
+        self._set_shown('fan_kind', (self._fan_kind,), mode == 'fan')
         if hasattr(self, '_sample'):
             self._set_shown('sample', (self._sample,),
                             mode in ('blend', 'smudge', 'pick', 'smear', 'push', 'noise', 'distort'))
@@ -860,6 +892,7 @@ class BrushWindow(QWidget):
         self._noise_kind.setCurrentIndex(max(0, self._noise_kind.findData(settings.get('noise_kind', 'film'))))
         self._distort_kind.setCurrentIndex(
             max(0, self._distort_kind.findData(settings.get('distort_kind', 'slices'))))
+        self._fan_kind.setCurrentIndex(max(0, self._fan_kind.findData(settings.get('fan_kind', 'rays'))))
         self._water_shape.setCurrentIndex(max(0, self._water_shape.findData(settings.get('water_tip') or '')))
         opened = settings.get('panel_open')
         if isinstance(opened, str):
@@ -902,7 +935,8 @@ class BrushWindow(QWidget):
                                   ('smear_', self._mode_value == 'smear'),
                                   ('push_', self._mode_value == 'push'),
                                   ('noise_', self._mode_value == 'noise'),
-                                  ('distort_', self._mode_value == 'distort')):
+                                  ('distort_', self._mode_value == 'distort'),
+                                  ('fan_', self._mode_value == 'fan')):
                 if key.startswith(prefix):
                     self._set_shown(key, widgets, shown)
         self._set_shown('water_shape', (self._water_shape,), bool(path) and path.startswith(':water'))
