@@ -510,6 +510,14 @@ class GpuView(QOpenGLWidget):
                 if tex is None:
                     return False
                 self._sharp_filter(tex, transform)
+                spec = note.get('tooth')
+                if spec is not None and not self._tooth_failed:
+                    try:
+                        self._draw_toothed(image, tex, spec, transform, opacity, area)    # 🧵
+                        return True
+                    except Exception as e:
+                        print(f"🧵 Tooth on the graphics card off: {e}")
+                        self._tooth_failed = True
                 self._blit(tex.textureId(), image.width(), image.height(), transform, opacity, area)
                 return True
             finally:
@@ -687,7 +695,7 @@ class GpuView(QOpenGLWidget):
         uniform float liveAlpha;
         uniform float dpr;
         vec4 blended(vec2 tc, vec2 frag) {
-            vec4 s = TEX(src, tc);
+            vec4 s = tooth(TEX(src, tc), tc);       // (🧵 thin paint off the canvas's gaps)
             if (hasLive == 1) {
                 // the stroke laid into the layer first (plain painting
                 // within it), then the two blended once - as when the pen
@@ -742,7 +750,7 @@ class GpuView(QOpenGLWidget):
             return r;
         }
         vec4 lit(vec2 uv) {
-            vec4 c = TEXB(colour, uv, 0.0);
+            vec4 c = tooth(TEXB(colour, uv, 0.0), uv);         // (🧵 thin paint off the gaps)
             if (c.a <= 0.0) return vec4(0.0);
             vec2 dx = vec2(texel.x, 0.0), dy = vec2(0.0, texel.y);
             float gx = (rel(uv + dx) - rel(uv - dx)) * bump;
@@ -768,6 +776,197 @@ class GpuView(QOpenGLWidget):
         }
     """
 
+    # -- 🧵 the canvas's tooth, on the graphics card -------------------------
+    #
+    # Thin paint off the canvas's gaps (weave.apply_tooth) as the layer is
+    # drawn: its height map a repeating texture, laid over the layer's image
+    # by hScale / hOffset (image uv -> canvas tiles), only inside the canvas
+    # (hLimit, in tiles). Done on the CPU it was ~50 ms at every pen-up - the
+    # whole layer image toothed again and sent up to the card whole, not
+    # just where it changed.
+
+    # The tooth itself, shared by this shader, impasto's and the blend modes':
+    # c (premultiplied, sampled at uv of its texture) with thin paint taken
+    # off the canvas's gaps. tX / tY: uv -> canvas tiles (an affine map, so a
+    # turned view or the live stroke's own pixels work too); hLimit: the
+    # canvas, in tiles (outside: as it is). The height map on texture unit 3.
+    _TOOTH_FN = """
+        uniform sampler2D toothMap;
+        uniform int hasTooth;
+        uniform vec3 tX;
+        uniform vec3 tY;
+        uniform vec2 hLimit;
+        uniform float gain;
+        vec4 tooth(vec4 c, vec2 uv) {
+            if (hasTooth == 0 || c.a <= 0.0) return c;
+            vec3 q = vec3(uv, 1.0);
+            vec2 t = vec2(dot(tX, q), dot(tY, q));
+            if (t.x < 0.0 || t.y < 0.0 || t.x > hLimit.x || t.y > hLimit.y) return c;
+            float h = TOOTHTEX(toothMap, t).r;
+            float a2 = clamp((1.0 + gain) * c.a - gain * (1.0 - h), 0.0, 1.0);
+            return vec4(c.rgb * (a2 / c.a), a2);
+        }
+    """
+
+    _TOOTH_FRAG = """
+        uniform sampler2D colour;
+        uniform float opacity;
+        vec4 toothed(vec2 uv) {
+            return tooth(TEXB(colour, uv, 0.0), uv) * opacity;
+        }
+    """
+
+    _tooth_failed = False
+
+    def _tooth_program(self):
+        """The tooth shader for this context (made once)."""
+        prog = getattr(self, '_tooth_prog', None)
+        if prog is not None:
+            return prog
+        from PySide6.QtGui import QSurfaceFormat
+        from PySide6.QtOpenGL import QOpenGLShaderProgram, QOpenGLShader
+        ctx = self.context()
+        fmt = ctx.format()
+        if ctx.isOpenGLES():
+            head = "#version 100\nprecision highp float;\n"
+            vin, vout, fin, tex, outv, decl = "attribute", "varying", "varying", "texture2D", "gl_FragColor", ""
+        elif fmt.profile() == QSurfaceFormat.CoreProfile:
+            head = "#version 330 core\n"
+            vin, vout, fin, tex, outv, decl = "in", "out", "in", "texture", "fragColour", "out vec4 fragColour;\n"
+        else:
+            head = "#version 120\n"
+            vin, vout, fin, tex, outv, decl = "attribute", "varying", "varying", "texture2D", "gl_FragColor", ""
+        vert = (head + f"{vin} vec2 pos;\nuniform mat4 matrix;\n{vout} vec2 tc;\n"
+                "void main() { tc = pos; gl_Position = matrix * vec4(pos, 0.0, 1.0); }\n")
+        frag = (head + f"#define TEXB {tex}\n#define TOOTHTEX {tex}\n{fin} vec2 tc;\n{decl}"
+                + self._TOOTH_FN + self._TOOTH_FRAG + f"void main() {{ {outv} = toothed(tc); }}\n")
+        prog = QOpenGLShaderProgram()
+        if not (prog.addShaderFromSourceCode(QOpenGLShader.Vertex, vert)
+                and prog.addShaderFromSourceCode(QOpenGLShader.Fragment, frag)
+                and prog.link()):
+            raise RuntimeError("tooth shader: " + prog.log())
+        self._blend_program()           # (its quad: the same unit square)
+        self._tooth_prog = prog
+        prog.bind()
+        loc = prog.attributeLocation("pos")
+        self._blend_vao.bind()
+        self._blend_buf.bind()
+        prog.enableAttributeArray(loc)
+        prog.setAttributeBuffer(loc, 0x1406, 0, 2)          # GL_FLOAT
+        self._blend_buf.release()
+        self._blend_vao.release()
+        prog.release()
+        return prog
+
+    def _tooth_texture(self, spec):
+        """The canvas's height map as a repeating, mipmapped texture (kept by its key)."""
+        from PySide6.QtOpenGL import QOpenGLTexture
+        cache = self.__dict__.setdefault('_tooth_textures', {})
+        tex = cache.get(spec['key'])
+        if tex is None:
+            for old in cache.values():
+                old.destroy()
+            cache.clear()
+            tex = QOpenGLTexture(spec['height'], QOpenGLTexture.GenerateMipMaps)
+            tex.setWrapMode(QOpenGLTexture.Repeat)
+            tex.setMinMagFilters(QOpenGLTexture.LinearMipMapLinear, QOpenGLTexture.Linear)
+            cache[spec['key']] = tex
+        return tex
+
+    def _bind_tooth(self, prog, spec):
+        """The tooth's uniforms on *prog* (bound) and its height map on unit
+        3 - or hasTooth 0 when *spec* is None."""
+        GL_TEXTURE_2D, GL_TEXTURE0 = 0x0DE1, 0x84C0
+        if spec is None:
+            prog.setUniformValue1i("hasTooth", 0)
+            return
+        f = self.context().functions()
+        htex = self._tooth_texture(spec)
+        f.glActiveTexture(GL_TEXTURE0 + 3)
+        f.glBindTexture(GL_TEXTURE_2D, htex.textureId())
+        f.glActiveTexture(GL_TEXTURE0)
+        prog.setUniformValue1i("toothMap", 3)
+        prog.setUniformValue1i("hasTooth", 1)
+        prog.setUniformValue("tX", *[float(v) for v in spec['tX']])
+        prog.setUniformValue("tY", *[float(v) for v in spec['tY']])
+        prog.setUniformValue("hLimit", float(spec['limit'][0]), float(spec['limit'][1]))
+        prog.setUniformValue1f("gain", float(spec['gain']))
+
+    def _unbind_tooth(self):
+        GL_TEXTURE_2D, GL_TEXTURE0 = 0x0DE1, 0x84C0
+        f = self.context().functions()
+        f.glActiveTexture(GL_TEXTURE0 + 3)
+        f.glBindTexture(GL_TEXTURE_2D, 0)
+        f.glActiveTexture(GL_TEXTURE0)
+
+    def draw_texture_toothed(self, p, texture_id, w, h, transform, opacity, area, spec):
+        """A texture of another context (the GPU stroke's preview) drawn like
+        draw_texture_id, with the canvas's tooth (*spec*, its uv mapped to the
+        canvas's tiles). False when it cannot."""
+        if self._tooth_failed:
+            return False
+        try:
+            p.beginNativePainting()
+            try:
+                self._draw_toothed((w, h), texture_id, spec, transform, opacity, area)
+                return True
+            finally:
+                p.endNativePainting()
+        except Exception as e:
+            print(f"🧵 Tooth on the graphics card off: {e}")
+            self._tooth_failed = True
+            return False
+
+    def _draw_toothed(self, image, tex, spec, transform, opacity, area):
+        """The layer's texture *tex* drawn with the canvas's tooth (see above)
+        through *transform*, at *opacity*. Native painting must be on."""
+        from PySide6.QtGui import QMatrix4x4
+        GL_TEXTURE_2D, GL_TEXTURE0, GL_BLEND, GL_SCISSOR_TEST = 0x0DE1, 0x84C0, 0x0BE2, 0x0C11
+        GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_TRIANGLE_STRIP = 1, 0x0303, 0x0005
+        prog = self._tooth_program()
+        f = self.context().functions()
+        dpr = self.devicePixelRatioF()
+        W, H = self.width(), self.height()
+        dw, dh = self._device_size(W, H, dpr)
+        f.glViewport(0, 0, dw, dh)
+        dev = getattr(self, '_area_dev', None) if area is not None else None
+        if dev is not None:
+            f.glEnable(GL_SCISSOR_TEST)
+            f.glScissor(dev.x(), dh - dev.y() - dev.height(), dev.width(), dev.height())
+        f.glEnable(GL_BLEND)
+        f.glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)          # premultiplied
+        # (*image*: a QImage, or the (w, h) of another context's texture; *tex*:
+        # its QOpenGLTexture or that texture's id)
+        iw, ih = (image.width(), image.height()) if hasattr(image, 'width') else image
+        tid = tex.textureId() if hasattr(tex, 'textureId') else int(tex)
+        f.glActiveTexture(GL_TEXTURE0)
+        f.glBindTexture(GL_TEXTURE_2D, tid)
+        quad = QTransform(iw, 0, 0, ih, 0, 0)
+        prog.bind()
+        prog.setUniformValue("matrix", QMatrix4x4(quad * transform * self._clip_space(W, H, dpr)))
+        prog.setUniformValue1i("colour", 0)
+        self._bind_tooth(prog, spec)
+        prog.setUniformValue1f("opacity", float(opacity))
+        self._blend_vao.bind()
+        f.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
+        self._blend_vao.release()
+        prog.release()
+        if dev is not None:
+            f.glDisable(GL_SCISSOR_TEST)
+        self._unbind_tooth()
+
+    def _tooth_of(self, note):
+        """The layer's tooth (see main_window._tooth_spec) unless it failed here."""
+        spec = note.get('tooth') if isinstance(note, dict) else None
+        return None if (spec is None or self._tooth_failed) else spec
+
+    @staticmethod
+    def _tooth_key(spec):
+        if spec is None:
+            return None
+        return (spec['key'], tuple(round(v, 7) for v in spec['tX']),
+                tuple(round(v, 7) for v in spec['tY']), round(spec['gain'], 5))
+
     def _impasto_program(self):
         """The impasto shader for this context (made once), or None."""
         prog = getattr(self, '_impasto_prog', None)
@@ -788,8 +987,8 @@ class GpuView(QOpenGLWidget):
             vin, vout, fin, tex, outv, decl = "attribute", "varying", "varying", "texture2D", "gl_FragColor", ""
         vert = (head + f"{vin} vec2 pos;\nuniform mat4 matrix;\n{vout} vec2 tc;\n"
                 "void main() { tc = pos; gl_Position = matrix * vec4(pos, 0.0, 1.0); }\n")
-        frag = (head + f"#define TEXB {tex}\n{fin} vec2 tc;\n{decl}" + self._IMPASTO_FRAG
-                + f"void main() {{ {outv} = lit(tc); }}\n")
+        frag = (head + f"#define TEXB {tex}\n#define TOOTHTEX {tex}\n{fin} vec2 tc;\n{decl}"
+                + self._TOOTH_FN + self._IMPASTO_FRAG + f"void main() {{ {outv} = lit(tc); }}\n")
         prog = QOpenGLShaderProgram()
         if not (prog.addShaderFromSourceCode(QOpenGLShader.Vertex, vert)
                 and prog.addShaderFromSourceCode(QOpenGLShader.Fragment, frag)
@@ -848,7 +1047,8 @@ class GpuView(QOpenGLWidget):
                                                    transform.m21(), transform.m22(), transform.m23(),
                                                    transform.m31(), transform.m32(), transform.m33())),
                        round(float(opacity), 5),
-                       tuple(sorted(imp['uniforms'].items())))
+                       tuple(sorted(imp['uniforms'].items())),
+                       self._tooth_key(note.get('tooth')))
                 cache = self.__dict__.setdefault('_impasto_kept', {})
                 kept = cache.get(serial)
                 self.__dict__.setdefault('_impasto_used', set()).add(serial)
@@ -859,7 +1059,8 @@ class GpuView(QOpenGLWidget):
                 if (pending or kept is None or kept[0] != key
                         or getattr(self, '_impasto_fbo_failed', False)):
                     cache[serial] = (key, None)     # (a picture kept before: freed)
-                    self._impasto_lit(image, imp, tex, htex, transform, opacity, area, dw, dh, dpr)
+                    self._impasto_lit(image, imp, tex, htex, transform, opacity, area, dw, dh, dpr,
+                                      tooth=self._tooth_of(note))
                     return True
                 # the same as the frame before: lit once more, into a picture kept
                 f = self.context().functions()
@@ -874,7 +1075,7 @@ class GpuView(QOpenGLWidget):
                     f.glClearColor(0.0, 0.0, 0.0, 0.0)
                     f.glClear(0x4000)                       # GL_COLOR_BUFFER_BIT
                     self._impasto_lit(image, imp, tex, htex, transform, opacity, None, dw, dh, dpr,
-                                      flip=True)
+                                      flip=True, tooth=self._tooth_of(note))
                 except Exception as e:
                     print(f"⛰ Impasto lit every frame (no picture kept): {e}")
                     self._impasto_fbo_failed = True
@@ -883,7 +1084,8 @@ class GpuView(QOpenGLWidget):
                     f.glBindFramebuffer(0x8D40, self.defaultFramebufferObject())   # GL_FRAMEBUFFER
                 cache[serial] = (key, fbo)
                 if fbo is None:
-                    self._impasto_lit(image, imp, tex, htex, transform, opacity, area, dw, dh, dpr)
+                    self._impasto_lit(image, imp, tex, htex, transform, opacity, area, dw, dh, dpr,
+                                      tooth=self._tooth_of(note))
                 else:
                     self._blit(fbo.texture(), dw, dh, to_canvas, 1.0, area)
                 return True
@@ -894,7 +1096,8 @@ class GpuView(QOpenGLWidget):
             self._impasto_failed = True
             return False
 
-    def _impasto_lit(self, image, imp, tex, htex, transform, opacity, area, dw, dh, dpr, flip=False):
+    def _impasto_lit(self, image, imp, tex, htex, transform, opacity, area, dw, dh, dpr, flip=False,
+                     tooth=None):
         """The lit layer drawn into what is bound: the screen, or the picture
         kept (*flip*: row 0 at the top, a texture as _blit takes it)."""
         from PySide6.QtGui import QMatrix4x4
@@ -930,12 +1133,15 @@ class GpuView(QOpenGLWidget):
             else:
                 prog.setUniformValue1f(name, float(value))
         prog.setUniformValue1f("opacity", float(opacity))
+        self._bind_tooth(prog, tooth)
         self._blend_vao.bind()
         f.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
         self._blend_vao.release()
         prog.release()
         if dev is not None:
             f.glDisable(GL_SCISSOR_TEST)
+        if tooth is not None:
+            self._unbind_tooth()
         f.glActiveTexture(GL_TEXTURE0 + 1)
         f.glBindTexture(GL_TEXTURE_2D, 0)
         f.glActiveTexture(GL_TEXTURE0)
@@ -990,10 +1196,11 @@ class GpuView(QOpenGLWidget):
         vert = (head_v + f"{vin} vec2 pos;\nuniform mat4 matrix;\n{vout} vec2 tc;\n"
                 "void main() { tc = pos; gl_Position = matrix * vec4(pos, 0.0, 1.0); }\n")
         if brush:
-            frag = (head_f + f"#define TEX {tex}\n#define OUT {outv}\n{fin} vec2 tc;\n{decl}"
-                    + self._BLEND_FRAG + self._BRUSH_BLEND_MAIN)
+            frag = (head_f + f"#define TEX {tex}\n#define TOOTHTEX {tex}\n#define OUT {outv}\n{fin} vec2 tc;\n{decl}"
+                    + self._TOOTH_FN + self._BLEND_FRAG + self._BRUSH_BLEND_MAIN)
         else:
-            frag = (head_f + f"#define TEX {tex}\n{fin} vec2 tc;\n{decl}" + self._BLEND_FRAG
+            frag = (head_f + f"#define TEX {tex}\n#define TOOTHTEX {tex}\n{fin} vec2 tc;\n{decl}"
+                    + self._TOOTH_FN + self._BLEND_FRAG
                     + f"void main() {{ {outv} = blended(tc, gl_FragCoord.xy); }}\n")
         prog = QOpenGLShaderProgram()
         if not (prog.addShaderFromSourceCode(QOpenGLShader.Vertex, vert)
@@ -1172,6 +1379,8 @@ class GpuView(QOpenGLWidget):
                 prog.setUniformValue1i("mode", int(code))
                 prog.setUniformValue1i("live", 2)
                 prog.setUniformValue1f("dpr", float(dpr))
+                tooth = self._tooth_of(note)
+                self._bind_tooth(prog, tooth)
                 if live is not None:
                     tid, lw, lh, lk, lx, ly, la = live
                     f.glActiveTexture(GL_TEXTURE0 + 2)
@@ -1194,6 +1403,8 @@ class GpuView(QOpenGLWidget):
                 if live is not None:
                     f.glActiveTexture(GL_TEXTURE0 + 2)
                     f.glBindTexture(GL_TEXTURE_2D, 0)
+                if tooth is not None:
+                    self._unbind_tooth()
                 f.glActiveTexture(GL_TEXTURE0 + 1)
                 f.glBindTexture(GL_TEXTURE_2D, 0)
                 f.glActiveTexture(GL_TEXTURE0)
@@ -1283,6 +1494,17 @@ class GpuCanvasWindow(QOpenGLWindow):
     draw_brush_blend = GpuView.draw_brush_blend
     _brush_blend_failed = False
     _IMPASTO_FRAG = GpuView._IMPASTO_FRAG
+    _TOOTH_FRAG = GpuView._TOOTH_FRAG
+    _TOOTH_FN = GpuView._TOOTH_FN
+    _bind_tooth = GpuView._bind_tooth
+    _unbind_tooth = GpuView._unbind_tooth
+    _tooth_of = GpuView._tooth_of
+    _tooth_key = staticmethod(GpuView._tooth_key)
+    draw_texture_toothed = GpuView.draw_texture_toothed
+    _tooth_program = GpuView._tooth_program
+    _tooth_texture = GpuView._tooth_texture
+    _draw_toothed = GpuView._draw_toothed
+    _tooth_failed = False
     _impasto_program = GpuView._impasto_program
     _draw_impasto = GpuView._draw_impasto
     _impasto_lit = GpuView._impasto_lit
@@ -1298,6 +1520,17 @@ class GpuCanvasWindow(QOpenGLWindow):
 
     def __init__(self, window, canvas):
         super().__init__(QOpenGLWindow.PartialUpdateBlit)
+        # Presented without waiting for the screen's refresh (swap interval 0):
+        # with it, the GPU brush - its own context - waited for the frame just
+        # shown every time it was made current again after one, ~6 ms a frame
+        # in the middle of the pen's events (makeCurrent: 232 ms in a 120-event
+        # stroke; now 9 ms). Windows composes the window itself (no tearing);
+        # frames still come only when one is asked for. OVA_VSYNC=1: as before.
+        import os as _os
+        if _os.environ.get('OVA_VSYNC') != '1':
+            fmt = self.format()
+            fmt.setSwapInterval(0)
+            self.setFormat(fmt)
         self._owner = window
         self._canvas = canvas
         self._full = True

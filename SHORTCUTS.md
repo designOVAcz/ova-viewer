@@ -108,6 +108,7 @@ History paints the picture as it was loaded (before effects and marks); on a lay
 |---|---|
 | `L` | Layers panel on / off |
 | `H` | Hide / show the selected layer (its 👁 eye in the Layers panel follows) |
+| `Shift+H` | Hide all layers at once (to see the picture and the effects on it without the paint), press again to show the same layers again - layers you had hidden before stay hidden. Also 👁 in the Layers panel |
 | ✎ chip in the status bar | The layer you are drawing on (shown once there is more than one layer): 📄 a canvas layer, ✨ the effects reach it, struck through while it is hidden. Click it for 📚. Switching layers also shows the name beside the pointer for a moment |
 | Click a layer | Draw on it; `Ctrl+Z` and the eraser work on this layer only |
 | Tick box | Show / hide the layer (drawing on a hidden layer shows it again) |

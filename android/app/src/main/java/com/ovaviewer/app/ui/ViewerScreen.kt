@@ -10,7 +10,14 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import android.os.SystemClock
 import androidx.compose.foundation.Canvas
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.withFrameMillis
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -78,6 +86,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -100,6 +109,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.ovaviewer.app.data.CubeLut
@@ -134,6 +145,9 @@ fun ViewerScreen(vm: ViewerViewModel, onBack: () -> Unit, onGrid: () -> Unit) {
 
     var showUi by remember { mutableStateOf(true) }
     var panel by remember { mutableStateOf<Panel?>(null) }
+    // panels popped out as floating windows (several at once; the bar stays usable)
+    val floating = remember { mutableStateListOf<Panel>() }
+    fun open(p: Panel) { if (p !in floating) panel = p }
     val config = LocalConfiguration.current
     val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
     // an open panel takes the bottom (portrait) or the right side (landscape): the picture fits beside it
@@ -160,9 +174,34 @@ fun ViewerScreen(vm: ViewerViewModel, onBack: () -> Unit, onGrid: () -> Unit) {
     // One player for the whole viewer: it plays whichever video page has settled on screen.
     val player = remember { ExoPlayer.Builder(context).build() }
     DisposableEffect(Unit) { onDispose { player.release() } }
+    // ♪ a song left part-way goes on from there next time (as the desktop's list remembers)
+    var playingSong by remember { mutableStateOf<android.net.Uri?>(null) }
     LaunchedEffect(current?.uri) {
-        if (current?.kind == Kind.VIDEO) {
-            player.setMediaItem(PlayerItem.fromUri(current.uri))
+        playingSong?.let { was ->
+            val at = player.currentPosition
+            val len = player.duration
+            if (at > 1500 && (len <= 0 || at < len - 1500)) vm.songPos[was] = at else vm.songPos.remove(was)
+        }
+        playingSong = if (current?.kind == Kind.AUDIO) current.uri else null
+        if (current?.kind == Kind.AUDIO) {
+            player.setMediaItem(PlayerItem.fromUri(current.uri), vm.songPos[current.uri] ?: 0L)
+            player.prepare()
+            player.playWhenReady = true
+        } else if (current?.kind == Kind.VIDEO) {
+            // 💬 its .srt / .vtt beside it (see MediaScanner.pairSubtitles), on by default
+            val sub = current.subtitle
+            player.setMediaItem(
+                if (sub == null) PlayerItem.fromUri(current.uri)
+                else PlayerItem.Builder().setUri(current.uri).setSubtitleConfigurations(
+                    listOf(
+                        PlayerItem.SubtitleConfiguration.Builder(sub.uri)
+                            .setMimeType(if (sub.isVtt) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP)
+                            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                            .setLabel(sub.name)
+                            .build()
+                    )
+                ).build()
+            )
             player.prepare()
             player.playWhenReady = true
         } else {
@@ -177,15 +216,21 @@ fun ViewerScreen(vm: ViewerViewModel, onBack: () -> Unit, onGrid: () -> Unit) {
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { player.pause() }
 
     // Slideshow: wait (or let the video finish), then move on; wraps to the start.
+    // ⏳ slideStart: when this picture's turn began (uptime ms; 0 = no timed turn - a video, or off)
+    var slideStart by remember { mutableLongStateOf(0L) }
     LaunchedEffect(vm.slideshow, pagerState, pagerState.settledPage, vm.intervalSec) {
+        slideStart = 0L
         if (!vm.slideshow || items.size < 2) return@LaunchedEffect
-        if (items.getOrNull(pagerState.settledPage)?.kind == Kind.VIDEO) awaitVideoEnd(player)
-        else delay((vm.intervalSec * 1000).toLong())
+        if (items.getOrNull(pagerState.settledPage)?.kind?.plays == true) awaitVideoEnd(player)
+        else {
+            slideStart = SystemClock.uptimeMillis()
+            delay((vm.intervalSec * 1000).toLong())
+        }
         val next = pagerState.settledPage + 1
         if (next < items.size) pagerState.animateScrollToPage(next) else pagerState.scrollToPage(0)
     }
 
-    ImmersiveMode(hideBars = !showUi, keepScreenOn = vm.slideshow || current?.kind == Kind.VIDEO)
+    ImmersiveMode(hideBars = !showUi, keepScreenOn = vm.slideshow || current?.kind?.plays == true)
 
     val guides = if (vm.guidesOn) vm.guides else null
 
@@ -220,6 +265,8 @@ fun ViewerScreen(vm: ViewerViewModel, onBack: () -> Unit, onGrid: () -> Unit) {
                         onTap = { showUi = !showUi },
                     )
                     Kind.PDF -> ZoomPage(PdfPage(item.uri, 0), item.name, vm.effects, vm.lut, guides, vm.guideOpacity, vm.guidesThick) { showUi = !showUi }
+                    Kind.AUDIO -> SongPage(item) { showUi = !showUi }
+                    Kind.PROJECT -> ProjectPage(item, onOpen = { vm.openProject(item) }) { showUi = !showUi }
                 }
             }
             if (item.kind == Kind.PDF) {
@@ -243,6 +290,8 @@ fun ViewerScreen(vm: ViewerViewModel, onBack: () -> Unit, onGrid: () -> Unit) {
             Row(
                 Modifier
                     .fillMaxWidth()
+                    // (landscape: it ends where a docked panel begins)
+                    .padding(end = if (landscape) panelInset else 0.dp)
                     .background(Brush.verticalGradient(listOf(Color(if (vm.showInfo) 0xB0000000 else 0x50000000), Color.Transparent)))
                     .windowInsetsPadding(
                         WindowInsets.systemBarsIgnoringVisibility.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
@@ -273,8 +322,13 @@ fun ViewerScreen(vm: ViewerViewModel, onBack: () -> Unit, onGrid: () -> Unit) {
         // The launchers: each opens its own panel (hidden while a panel is open: it takes their place)
         // (the order the user asked for: Effects, Guides, Paint, Slideshow, View, More)
         val launchers: @Composable () -> Unit = {
-            BarButton(Icons.Filled.Tune, "Effects", active = vm.effects.active || vm.lut != null) { panel = Panel.EFFECTS }
-            BarButton(Icons.Filled.GridOn, "Guides", active = vm.guidesOn) { panel = Panel.GUIDES }
+            BarButton(Icons.Filled.Tune, "Effects", active = !vm.effects.off && (vm.effects.active || vm.lut != null)) { open(Panel.EFFECTS) }
+            // an on / off switch (as the desktop's ▦): on shows the guides and opens their panel to
+            // pick them, off hides them - the grids chosen are kept for next time
+            BarButton(Icons.Filled.GridOn, "Guides", active = vm.guidesOn) {
+                vm.toggleGuidesOn()
+                if (vm.guidesOn) open(Panel.GUIDES) else { if (panel == Panel.GUIDES) panel = null; floating.remove(Panel.GUIDES) }
+            }
             if (current?.kind == Kind.IMAGE) {
                 BarButton(Icons.Filled.Brush, "Paint", active = vm.paintDocs.containsKey(current.uri)) { vm.startPaint(current) }
             }
@@ -288,9 +342,9 @@ fun ViewerScreen(vm: ViewerViewModel, onBack: () -> Unit, onGrid: () -> Unit) {
             BarButton(
                 Icons.Filled.Rotate90DegreesCw, "View",
                 active = vm.quarterTurns != 0 || vm.flipped,
-            ) { panel = Panel.VIEW }
+            ) { open(Panel.VIEW) }
             if (!vm.singleMode) {
-                BarButton(Icons.Filled.MoreHoriz, "More") { panel = Panel.MORE }
+                BarButton(Icons.Filled.MoreHoriz, "More") { open(Panel.MORE) }
             }
         }
 
@@ -314,7 +368,7 @@ fun ViewerScreen(vm: ViewerViewModel, onBack: () -> Unit, onGrid: () -> Unit) {
                 ) { launchers() }
             }
             // a video's controls along the bottom, past the rail
-            if (current?.kind == Kind.VIDEO) {
+            if (current?.kind?.plays == true) {
                 AnimatedVisibility(
                     showUi && panel == null, enter = fadeIn(), exit = fadeOut(),
                     modifier = Modifier.align(Alignment.BottomCenter),
@@ -345,7 +399,7 @@ fun ViewerScreen(vm: ViewerViewModel, onBack: () -> Unit, onGrid: () -> Unit) {
                         )
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                 ) {
-                    if (current?.kind == Kind.VIDEO) VideoControls(player)
+                    if (current?.kind?.plays == true) VideoControls(player)
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
@@ -354,6 +408,11 @@ fun ViewerScreen(vm: ViewerViewModel, onBack: () -> Unit, onGrid: () -> Unit) {
                 }
             }
         }
+
+        // ⏳ the slideshow's time, over everything - seen with the bars and panels away too
+        if (vm.timeLine && slideStart > 0L) {
+            SlideshowTime(slideStart, vm.intervalSec, Modifier.align(Alignment.BottomStart))
+        }
     }
 
 
@@ -361,10 +420,57 @@ fun ViewerScreen(vm: ViewerViewModel, onBack: () -> Unit, onGrid: () -> Unit) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
     }
 
-    panel?.let { p ->
-        PanelSheet(vm, p, current, onDismiss = { panel = null }, onRandom = {
+    // the floating ones, then the docked one
+    for (p in floating.toList()) key(p) {
+        PanelSheet(vm, p, current, onDismiss = { floating.remove(p) }, floating = true,
+            onFloat = { out -> if (!out) { floating.remove(p); panel = p } }, onRandom = {
             scope.launch { pagerState.scrollToPage(Random.nextInt(items.size)) }
         })
+    }
+    panel?.let { p ->
+        PanelSheet(vm, p, current, onDismiss = { panel = null },
+            onFloat = { out -> if (out) { panel = null; if (p !in floating) floating.add(p) } }, onRandom = {
+            scope.launch { pagerState.scrollToPage(Random.nextInt(items.size)) }
+        })
+    }
+}
+
+private val TIME_LINE = Color(0xFFFFD600)      // the desktop's ⏳ yellow
+private val TIME_TEXT = Color(0xFFC9B45A)      // ... its readout's muted yellow
+
+private fun clock(seconds: Int): String {
+    val m = seconds / 60
+    val s = seconds % 60
+    return if (m >= 60) "%d:%02d:%02d".format(m / 60, m % 60, s) else "%d:%02d".format(m, s)
+}
+
+/**
+ * ⏳ The desktop's slideshow time line: a 1 px yellow line along the bottom edge filling up over
+ * the interval, and a small "0:07 / 0:30" above its start - to time a gesture drawing by.
+ * The line is redrawn each frame in the draw phase only; the readout recomposes once a second.
+ */
+@Composable
+private fun SlideshowTime(start: Long, intervalSec: Float, modifier: Modifier = Modifier) {
+    var now by remember { mutableLongStateOf(SystemClock.uptimeMillis()) }
+    LaunchedEffect(start) {
+        while (true) withFrameMillis { now = SystemClock.uptimeMillis() }
+    }
+    val total = (intervalSec * 1000f).coerceAtLeast(1f)
+    val second by remember(start) { derivedStateOf { ((now - start) / 1000L).toInt().coerceAtLeast(0) } }
+    Column(modifier.fillMaxWidth()) {
+        Text(
+            "${clock(second.coerceAtMost(intervalSec.toInt().coerceAtLeast(1)))} / ${clock(kotlin.math.round(intervalSec).toInt())}",
+            color = TIME_TEXT, fontSize = 10.sp,
+            modifier = Modifier
+                .padding(start = 8.dp, bottom = 3.dp)
+                .background(Color(0x66000000), RoundedCornerShape(3.dp))
+                .padding(horizontal = 4.dp),
+        )
+        Canvas(Modifier.fillMaxWidth().height(1.dp)) {
+            val f = ((now - start) / total).coerceIn(0f, 1f)
+            drawRect(Color(0x30FFFFFF), topLeft = Offset(0f, size.height - 1f), size = Size(size.width, 1f))
+            drawRect(TIME_LINE, topLeft = Offset(0f, size.height - 1f), size = Size(size.width * f, 1f))
+        }
     }
 }
 
@@ -383,10 +489,11 @@ private fun ZoomPage(
 ) {
     val zoomableState = rememberZoomableState(zoomSpec = ZoomSpec(maxZoomFactor = 12f))
     val imageState = rememberZoomableImageState(zoomableState)
-    val palette = rememberPalette(model, effects)
+    val rules = rememberRules(model, effects)
+    val palette = rememberPalette(model, effects, lut, rules)
     Box(Modifier.fillMaxSize()) {
         // The effects on the picture and its paint together, as the desktop shows them.
-        Box(Modifier.fillMaxSize().mediaEffects(effects, lut, palette)) {
+        Box(Modifier.fillMaxSize().mediaEffects(effects, lut, palette, rules)) {
             ZoomableAsyncImage(
                 model = model,
                 contentDescription = name,
@@ -401,6 +508,7 @@ private fun ZoomPage(
                 }
             }
         }
+        NumbersOverlay(rememberNumbers(model, effects, palette, rules, lut)) { zoomableState.transformedContentBounds }
         if (guides != null) {
             GuidesOverlay(guides, guideOpacity, guidesThick) { zoomableState.transformedContentBounds }
         }
@@ -470,15 +578,19 @@ internal fun BarButton(icon: ImageVector, label: String, active: Boolean = false
 }
 
 @Composable
-private fun PanelSheet(vm: ViewerViewModel, panel: Panel, current: MediaItem?, onDismiss: () -> Unit, onRandom: () -> Unit) {
+private fun PanelSheet(
+    vm: ViewerViewModel, panel: Panel, current: MediaItem?, onDismiss: () -> Unit,
+    floating: Boolean = false, onFloat: ((Boolean) -> Unit)? = null, onRandom: () -> Unit,
+) {
     val lutFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) vm.chooseLutFolder(uri)
     }
     // The picture stays visible and live above the panel: changes show as they are made.
-    FloatingPanel(onDismiss) {
+    val title = when (panel) { Panel.VIEW -> "View"; Panel.GUIDES -> "Guides"; Panel.EFFECTS -> "Effects"; Panel.MORE -> "More" }
+    FloatingPanel(onDismiss, title = title, floating = floating, onFloat = onFloat) {
         when (panel) {
             Panel.VIEW -> ViewPanel(vm, onCrop = current?.takeIf { it.kind == Kind.IMAGE }?.let { c -> { onDismiss(); vm.startCrop(c) } })
-            Panel.GUIDES -> GuidesPanel(vm)
+            Panel.GUIDES -> GuidesPanel(vm, onOff = onDismiss)
             Panel.EFFECTS -> EffectsPanel(vm) { lutFolderPicker.launch(vm.lutFolder) }
             Panel.MORE -> MorePanel(vm, onRandom)
         }
@@ -527,10 +639,11 @@ private fun ViewPanel(vm: ViewerViewModel, onCrop: (() -> Unit)? = null) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun GuidesPanel(vm: ViewerViewModel) {
+internal fun GuidesPanel(vm: ViewerViewModel, onOff: () -> Unit = {}) {
     Section("Guides")
     LabeledRow("Show guides") {
-        Switch(checked = vm.guidesOn, onCheckedChange = { vm.toggleGuidesOn() })
+        // off puts the panel away too, as the Guides button does (the grids stay chosen)
+        Switch(checked = vm.guidesOn, onCheckedChange = { vm.toggleGuidesOn(); if (!it) onOff() })
     }
     Text(
         "Tap a grid to lay it on (several at once). The turn icon on a chosen grid turns it.",
@@ -589,12 +702,35 @@ internal fun EffectsPanel(vm: ViewerViewModel, onPickLutFolder: () -> Unit) {
     val e = vm.effects
     // at the top, in place of a title: undo every effect at once (and the LUT)
     Spacer(Modifier.height(4.dp))
-    OutlinedButton(onClick = vm::resetEffects, enabled = e.active || vm.lut != null) {
-        Icon(Icons.Filled.Refresh, null, Modifier.size(18.dp))
-        Spacer(Modifier.size(6.dp))
-        Text("Reset effects")
+    // (clear of the docked panel's ✕ in the top-right corner)
+    // (Reset alone on its row, clear of the docked panel's ✕; the on / off switch on the next -
+    // side by side they ran into each other with a big font on a narrow panel)
+    Row(Modifier.padding(end = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedButton(onClick = vm::resetEffects, enabled = e.active || vm.lut != null) {
+            Icon(Icons.Filled.Refresh, null, Modifier.size(18.dp))
+            Spacer(Modifier.size(6.dp))
+            Text("Reset effects", maxLines = 1, softWrap = false)
+        }
+    }
+    // the whole stack off for a moment and back - every setting kept (no reset)
+    LabeledRow(if (e.off) "Effects off (kept)" else "Effects on") {
+        Switch(checked = !e.off, onCheckedChange = { vm.changeEffects(e.copy(off = !it)) })
     }
     Spacer(Modifier.height(6.dp))
+    if (vm.screen == Screen.PAINT && vm.paintDoc?.isStudio == true) {
+        // ◧ Studio: the effects over the canvas, the picture beside it, or both
+        Text("Studio: effects on", style = MaterialTheme.typography.bodyMedium)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            StudioFx.entries.forEach { t ->
+                FilterChip(selected = e.studioTarget == t, onClick = { vm.changeEffects(e.copy(studioTarget = t)) },
+                    label = { Text(t.label) })
+            }
+        }
+        if (e.studioTarget == StudioFx.INSTEAD) Text(
+            "The picture through the effects on the canvas - a study to paint over; the picture beside it clean, your paint untouched.",
+            color = Color.Gray, style = MaterialTheme.typography.bodySmall,
+        )
+    }
     if (!effectsSupported) {
         Text("Effects need Android 13 or newer.", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
     }
@@ -611,10 +747,124 @@ internal fun EffectsPanel(vm: ViewerViewModel, onPickLutFolder: () -> Unit) {
         "Value filter", if (e.valueLevels >= 2) "${e.valueLevels} tones" else "off",
         e.valueLevels.coerceAtLeast(1).toFloat(), 1f..10f, steps = 8,
     ) { vm.changeEffects(e.copy(valueLevels = it.toInt())) }
+    // numbers on the areas: of the value bands, else the colour groups, else the 🍭 families
+    LabeledRow("Numbers on the areas (values / groups / rules)") {
+        Switch(checked = e.numbers, onCheckedChange = { vm.changeEffects(e.copy(numbers = it)) })
+    }
+    if (e.valueLevels >= 2) {
+        // ◑ as the desktop's: true values (even steps of perceived lightness, CIE L*, in the
+        // palette's value greys) or the old luma bands
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FilterChip(selected = e.trueValues, onClick = { vm.changeEffects(e.copy(trueValues = true)) },
+                label = { Text("True values") })
+            FilterChip(selected = !e.trueValues, onClick = { vm.changeEffects(e.copy(trueValues = false)) },
+                label = { Text("Luma bands") })
+        }
+    }
+
+    Section("Iridescence")
+    LabeledRow("🦚 Iridescence (hue shift, values kept)") {
+        Switch(checked = e.iris, onCheckedChange = { if (!it || vm.allow(com.ovaviewer.app.Feature.IRIDESCENCE)) vm.changeEffects(e.copy(iris = it)) })
+    }
+    if (e.iris) {
+        SliderRow("Shift", "${e.irisShift.toInt()}°", e.irisShift, 0f..360f) { vm.changeEffects(e.copy(irisShift = it.toInt().toFloat())) }
+        SliderRow("Tones", "${(e.irisTones * 100).toInt()} %", e.irisTones, 0f..1f) { vm.changeEffects(e.copy(irisTones = (it * 100).toInt() / 100f)) }
+        SliderRow("Form", "${(e.irisForm * 100).toInt()} %", e.irisForm, 0f..1f) { vm.changeEffects(e.copy(irisForm = (it * 100).toInt() / 100f)) }
+        SliderRow("Vivid", "${(e.irisVivid * 100).toInt()} %", e.irisVivid, 0f..1f) { vm.changeEffects(e.copy(irisVivid = (it * 100).toInt() / 100f)) }
+        SliderRow("Opacity", "${(e.irisOpacity * 100).toInt()} %", e.irisOpacity, 0f..1f) { vm.changeEffects(e.copy(irisOpacity = (it * 20).toInt() / 20f)) }
+    }
+
+    Section("Color rules")
+    LabeledRow("🍭 Each colour family to its own colour") {
+        Switch(checked = e.rules, onCheckedChange = { if (!it || vm.allow(com.ovaviewer.app.Feature.COLOUR_RULES)) vm.changeEffects(e.copy(rules = it)) })
+    }
+    if (e.rules) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            com.ovaviewer.app.data.Harmony.entries.forEach { h ->
+                FilterChip(selected = e.rulesHarmony == h, onClick = { vm.changeEffects(e.copy(rulesHarmony = h)) },
+                    label = { Text(h.label) })
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                SliderRow("Variant", if (e.rulesVariant == 0) "the picture's" else "${e.rulesVariant}", e.rulesVariant.toFloat(), 0f..99f) {
+                    vm.changeEffects(e.copy(rulesVariant = it.toInt()))
+                }
+            }
+            // 🎲 another palette: a random variant, never the one shown
+            OutlinedButton(onClick = {
+                var v: Int
+                do { v = Random.nextInt(1, 100) } while (v == e.rulesVariant)
+                vm.changeEffects(e.copy(rulesVariant = v))
+            }) { Text("🎲") }
+        }
+        SliderRow("Families", "${e.rulesFamilies}", e.rulesFamilies.toFloat(), 2f..12f, steps = 9) {
+            vm.changeEffects(e.copy(rulesFamilies = it.toInt()))
+        }
+        SliderRow("Turn", "${e.rulesTurn.toInt()}°", e.rulesTurn, 0f..360f) { vm.changeEffects(e.copy(rulesTurn = it.toInt().toFloat())) }
+        SliderRow("Contrast", "${(e.rulesContrast * 100).toInt()} %", e.rulesContrast, 0f..1f) {
+            vm.changeEffects(e.copy(rulesContrast = (it * 20).toInt() / 20f))
+        }
+        SliderRow("Chroma", "${(e.rulesChroma * 100).toInt()} %", e.rulesChroma, 0f..1f) {
+            vm.changeEffects(e.copy(rulesChroma = (it * 20).toInt() / 20f))
+        }
+        SliderRow("Keep (own variation)", "${(e.rulesKeep * 100).toInt()} %", e.rulesKeep, 0f..1f) {
+            vm.changeEffects(e.copy(rulesKeep = (it * 20).toInt() / 20f))
+        }
+        SliderRow("Bands (cels)", if (e.rulesBands < 2) "off" else "${e.rulesBands}", e.rulesBands.coerceAtLeast(1).toFloat(), 1f..12f, steps = 10) {
+            vm.changeEffects(e.copy(rulesBands = it.toInt()))
+        }
+        LabeledRow("Lines between families") {
+            Switch(checked = e.rulesLines, onCheckedChange = { vm.changeEffects(e.copy(rulesLines = it)) })
+        }
+        SliderRow("Opacity", "${(e.rulesOpacity * 100).toInt()} %", e.rulesOpacity, 0f..1f) {
+            vm.changeEffects(e.copy(rulesOpacity = (it * 20).toInt() / 20f))
+        }
+        // the rules: each family before and after, numbered dark to light (the desktop's rows)
+        lastRules?.let { r ->
+            val (from, to) = r.rows(10f + 60f * e.rulesChroma)
+            Text("Rules: from → to (1 = darkest)", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
+            for ((label, row) in listOf("from" to from, "to" to to)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(label, Modifier.width(36.dp), color = Color.Gray, style = MaterialTheme.typography.labelSmall)
+                    row.forEachIndexed { i, c ->
+                        Box(Modifier.size(22.dp).background(Color(c)), contentAlignment = Alignment.Center) {
+                            val light = (0.2126f * ((c shr 16) and 255) + 0.7152f * ((c shr 8) and 255) + 0.0722f * (c and 255)) > 140f
+                            Text("${i + 1}", fontSize = 9.sp, color = if (light) Color.Black else Color.White)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Section("Grain")
+    SliderRow("Amount", if (e.grain <= 0f) "off" else "${(e.grain * 100).toInt()} %", e.grain, 0f..1f) {
+        vm.changeEffects(e.copy(grain = (it * 20).toInt() / 20f))
+    }
+    if (e.grain > 0f) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            GrainKind.entries.forEach { k ->
+                FilterChip(selected = e.grainKind == k, onClick = { vm.changeEffects(e.copy(grainKind = k)) },
+                    label = { Text(k.label) })
+            }
+        }
+        SliderRow("Grain size", "${e.grainSize} px", e.grainSize.toFloat(), 1f..12f, steps = 10) {
+            vm.changeEffects(e.copy(grainSize = it.toInt()))
+        }
+        SliderRow("Colour", "${(e.grainColour * 100).toInt()} %", e.grainColour, 0f..1f) {
+            vm.changeEffects(e.copy(grainColour = (it * 20).toInt() / 20f))
+        }
+        OutlinedButton(onClick = { vm.changeEffects(e.copy(grainSeed = e.grainSeed + 1)) }) {
+            Icon(Icons.Filled.Casino, null, Modifier.size(18.dp))
+            Spacer(Modifier.size(6.dp))
+            Text("New grain")
+        }
+    }
 
     Section("Edges")
     LabeledRow("Edge detection") {
-        Switch(checked = e.edges, onCheckedChange = { vm.changeEffects(e.copy(edges = it)) })
+        Switch(checked = e.edges, onCheckedChange = { if (!it || vm.allow(com.ovaviewer.app.Feature.EDGES)) vm.changeEffects(e.copy(edges = it)) })
     }
     if (e.edges) {
         SliderRow("Sensitivity", "${e.edgeSensitivity}", e.edgeSensitivity.toFloat(), 0f..100f) {
@@ -681,7 +931,8 @@ private fun MorePanel(vm: ViewerViewModel, onRandom: () -> Unit) {
 
     Section("Show")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf(Kind.IMAGE to "Pictures", Kind.VIDEO to "Videos", Kind.PDF to "PDFs").forEach { (k, label) ->
+        listOf(Kind.IMAGE to "Pictures", Kind.VIDEO to "Videos", Kind.PDF to "PDFs", Kind.AUDIO to "Songs",
+            Kind.PROJECT to "Projects").forEach { (k, label) ->
             FilterChip(
                 selected = k in vm.kinds,
                 onClick = { vm.toggleKind(k) },
@@ -701,6 +952,9 @@ private fun MorePanel(vm: ViewerViewModel, onRandom: () -> Unit) {
         }
     }
     Text("Videos play to their end before the show moves on.", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
+    LabeledRow("⏳ Time line (yellow line + 0:07 / 0:30)") {
+        Switch(checked = vm.timeLine, onCheckedChange = vm::toggleTimeLine)
+    }
 
     Section("Order")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

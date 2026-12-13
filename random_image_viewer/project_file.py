@@ -376,6 +376,16 @@ def snapshot(viewer, thumbnail=True, patches=True):
                  'lines_visible': bool(getattr(viewer, 'lines_visible', True)),
                  'guides_visible': bool(getattr(viewer, 'guides_visible', True)),
                  'guides_opacity': float(getattr(viewer, 'guides_opacity', 1.0))},
+        # 🧴 the real paint canvas the painting was made on (older projects: none - the app's own stays)
+        'real_paint': {'weave': getattr(viewer, 'canvas_weave', '') or '',
+                       'strength': int(getattr(viewer, 'canvas_weave_strength', 55)),
+                       'scale': int(getattr(viewer, 'canvas_weave_scale', 100)),
+                       'tooth': bool(getattr(viewer, 'canvas_tooth', True)),
+                       'sheet_color': viewer.sheet_color().name() if hasattr(viewer, 'sheet_color') else None,
+                       'wet_canvas': bool(getattr(viewer, 'wet_canvas', False)),
+                       'water': int(getattr(viewer, 'wet_water', 50)),
+                       'dry': int(getattr(viewer, 'paint_dry_s', 0)),
+                       'load': int(getattr(viewer, 'paint_load', 0))},
         'view': {'zoom': float(label.zoom_factor), 'pan': [float(label.pan_offset_x), float(label.pan_offset_y)],
                  'rotation': int(viewer.rotation_angle), 'flip_h': bool(viewer.flipped_h),
                  'flip_v': bool(viewer.flipped_v)},
@@ -469,7 +479,7 @@ def _write_snapshot(snap, path, progress, strict, pause=None):
         manifest = dict(snap['head'])
         manifest['layers'] = layers
         # (the same order of keys as ever: layers before active_layer)
-        order = ['format', 'version', 'saved', 'app', 'picture', 'mode', 'view', 'layers',
+        order = ['format', 'version', 'saved', 'app', 'picture', 'mode', 'real_paint', 'view', 'layers',
                  'active_layer', 'layer_count', 'palette', 'color_rules']
         manifest = {k: manifest[k] for k in order if k in manifest}
         progress(0.78, "packing the marks")

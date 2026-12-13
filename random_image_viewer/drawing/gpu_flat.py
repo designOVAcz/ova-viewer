@@ -617,6 +617,7 @@ class GpuFlatStroke:
         self._dirty = None      # changed since the last preview()
         self._tbox = None       # the tail's copy, at the last preview
         self._levels = {}       # id(texture) -> [(w, h)] per level
+        self.sync = None        # the last preview's fence (see wait)
         self.done = False
 
     # -- the app's side -------------------------------------------------------
@@ -631,6 +632,11 @@ class GpuFlatStroke:
     @property
     def overlay_size(self):
         return self.kit.overlay.width(), self.kit.overlay.height()
+
+    @property
+    def overlay_fbo(self):
+        """The preview's framebuffer (to blit from: 💦 the live bleed)."""
+        return self.kit.overlay
 
     def bounds(self):
         """Layer px the stroke covers so far, tail included (QRect)."""
@@ -671,13 +677,26 @@ class GpuFlatStroke:
             return None
         k = self.kit
         k.compose(k.overlay, rect, tbox, False, self.overlay_size)
-        # Finished, not just sent: the canvas window draws this texture from
-        # its own (shared) context, and with glFlush alone it sampled it half
-        # written - the stroke torn by bare 1 px rows, a ladder of grey lines
-        # through it while the pen was down (any GPU brush; the bristles,
-        # dense and white, showed it plainly).
-        g.f.glFinish()
+        # Finished before the canvas samples it: the canvas window draws this
+        # texture from its own (shared) context, and with glFlush alone it
+        # sampled it half written - the stroke torn by bare 1 px rows, a
+        # ladder of grey lines through it while the pen was down. A fence
+        # the canvas waits on, on the card (see wait); glFinish, which made
+        # the CPU wait ~3 ms a frame, only where there are no sync objects.
+        if self.sync is not None:
+            g.delete_sync(self.sync)
+        self.sync = g.fence()
+        g.f.glFlush()
+        if self.sync is None:
+            g.f.glFinish()
         return rect
+
+    def wait(self):
+        """In the context about to draw the overlay (the GPU canvas): its next
+        commands wait, on the card, for the last preview's draws."""
+        s, self.sync = self.sync, None
+        if s is not None:
+            self.gpu.wait_gpu(s)
 
     def commit(self):
         """Lay the stroke on the layer (SourceOver), tail and all. Returns the
@@ -700,6 +719,9 @@ class GpuFlatStroke:
         self._end(self.bounds())
 
     def _end(self, rect):
+        if self.sync is not None:
+            self.gpu.delete_sync(self.sync)
+            self.sync = None
         b = rect if not rect.isEmpty() else None
         if self._tbox is not None:
             b = self._tbox if b is None else b.united(self._tbox)

@@ -137,7 +137,9 @@ internal class SmearStroke(private val doc: PaintDoc, layer: PaintLayer, private
     private val aroundLen = max(8f, s.size * 0.3f)
     private val edge = (0.02f + 0.45f * s.smearEdge) * 255f
     private val grab = s.smearGrab
-    private val radius = max(1f, s.size * 0.5f)
+    // a library tip (ShapeTip): its height across the stroke, its density there each hair's weight
+    private val shapeTip = ShapeTip.of(s)
+    private val radius = max(1f, shapeTip?.let { it.h * 0.5f } ?: (s.size * 0.5f))
 
     // hairs: about 2 per pixel across the tip (4 per radius px made no visible difference
     // over 2 and cost twice the time)
@@ -148,7 +150,8 @@ internal class SmearStroke(private val doc: PaintDoc, layer: PaintLayer, private
     private val amount = FloatArray(n)                                                              // ... and how much is left
     private val started = BooleanArray(n)
     private val across = FloatArray(n) { (it + 0.5f) / n * 2f - 1f }                               // -1..1 across the tip
-    private val rim = FloatArray(n) { across[it].let { t -> (1f - t * t).let { v -> v * v } } }      // the rim touches less
+    private val rim = shapeTip?.across(n)                                                           // the tip's own density ...
+        ?: FloatArray(n) { across[it].let { t -> (1f - t * t).let { v -> v * v } } }                // ... or: the rim touches less
 
     private var lastX = Float.NaN; private var lastY = 0f
     private var segX = Float.NaN; private var segY = 0f
@@ -184,6 +187,7 @@ internal class SmearStroke(private val doc: PaintDoc, layer: PaintLayer, private
         val str = s.strength * pressure.coerceIn(0.4f, 1f)
         var bx0 = Int.MAX_VALUE; var by0 = Int.MAX_VALUE; var bx1 = -1; var by1 = -1
         for (i in 0 until n) {
+            if (rim[i] <= 0.004f) continue      // (a gap in a shape tip: that hair does not touch)
             val t = across[i]
             val ix = (x + nx * t + 0.5f).toInt()
             val iy = (y + ny * t + 0.5f).toInt()
@@ -257,12 +261,16 @@ internal class PushStroke(private val doc: PaintDoc, layer: PaintLayer, private 
     private val dirty = Dirty(doc, layer, tiles)
     private var lastX = Float.NaN; private var lastY = 0f
 
-    private val r = max(2, (s.size * 0.5f).roundToInt())
+    // a library tip as its shape (ShapeTip), turned with the stroke - else the round one
+    private val shapeTip = ShapeTip.of(s)
+    private val heading = Heading()
+    private var maskTurn = -1
+    private val r = max(2, (shapeTip?.reach ?: (s.size * 0.5f)).roundToInt())
     private val side = 2 * r + 1
     // the tip's weight at each pixel of its square: the round tip's grey (full to 55 %, then
     // falling to the rim) given a body (1 - (1 - grey)^3), times (1 - Ice × lag) later
     private val mask = FloatArray(side * side).also { m ->
-        for (j in 0 until side) for (i in 0 until side) {
+        if (shapeTip == null) for (j in 0 until side) for (i in 0 until side) {
             val dist = hypot((i - r).toFloat(), (j - r).toFloat()) / r
             if (dist >= 1f) continue
             val grey = if (dist < 0.55f) 1f else 1f - (dist - 0.55f) / 0.45f
@@ -271,6 +279,19 @@ internal class PushStroke(private val doc: PaintDoc, layer: PaintLayer, private 
     }
     private val tmpX = FloatArray(side * side)
     private val tmpY = FloatArray(side * side)
+
+    /** The shape tip's weights turned to the heading (made again only when it turns a step on). */
+    private fun turnMask() {
+        val tip = shapeTip ?: return
+        val b = heading.bucket(TURNS)
+        if (b == maskTurn) return
+        maskTurn = b
+        val (c, sn) = heading.angleOf(b, TURNS)
+        for (j in 0 until side) for (i in 0 until side) {
+            val grey = tip.at((i - r).toFloat(), (j - r).toFloat(), c, sn)
+            mask[j * side + i] = if (grey <= 0f) 0f else 1f - (1f - grey).let { it * it * it }
+        }
+    }
 
     override fun moveTo(x: Float, y: Float, pressure: Float) {
         if (lastX.isNaN()) { lastX = x; lastY = y; return }
@@ -283,6 +304,7 @@ internal class PushStroke(private val doc: PaintDoc, layer: PaintLayer, private 
         tiles.ensure((min(lastX, x) - m).toInt(), (min(lastY, y) - m).toInt(), (max(lastX, x) + m).toInt(), (max(lastY, y) + m).toInt())
         for (k in 1..steps) {
             val px = lastX + dx * k / steps; val py = lastY + dy * k / steps
+            heading.update(px, py); turnMask()
             push(px, py, dx / steps, dy / steps, pressure)
         }
         lastX = x; lastY = y

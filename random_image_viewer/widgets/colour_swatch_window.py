@@ -3,7 +3,7 @@
 Frameless, always on top, it never takes focus: drag it anywhere, resize it
 from the lower right corner (as big as you like - to judge a colour on its
 own, away from the painting), ✕ to put it away. It follows the brush colour
-whatever sets it: the picker, palette, eyedropper, ColorPenguin, F8.
+whatever sets it: the picker, palette, eyedropper, F8.
 
 Signals: closed() when ✕ is clicked; moved_or_resized() to keep its place.
 """

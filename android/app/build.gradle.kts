@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -16,13 +18,45 @@ android {
         versionName = "0.1"
     }
 
+    // Two apps from one code for the Play Store (see Tier.kt): the free one and the paid one.
+    // `gradlew installProRelease` / `installFreeRelease`; `assembleRelease` builds both.
+    flavorDimensions += "tier"
+    productFlavors {
+        create("free") {
+            dimension = "tier"
+            applicationIdSuffix = ".free"
+            versionNameSuffix = "-free"
+            buildConfigField("boolean", "PAID", "false")
+            resValue("string", "app_name", "Ova Viewer Free")
+        }
+        create("pro") {
+            dimension = "tier"
+            buildConfigField("boolean", "PAID", "true")
+            resValue("string", "app_name", "Ova Viewer")
+        }
+    }
+
+    // Release signing: a real keystore when android/keystore.properties is there
+    // (storeFile, storePassword, keyAlias, keyPassword - never committed), else the debug key
+    // (sideloading). The Play Store needs the real one, and the same one for every update.
+    val keystoreFile = rootProject.file("keystore.properties")
+    if (keystoreFile.exists()) {
+        val props = Properties().apply { keystoreFile.inputStream().use { load(it) } }
+        signingConfigs.create("release") {
+            storeFile = rootProject.file(props.getProperty("storeFile"))
+            storePassword = props.getProperty("storePassword")
+            keyAlias = props.getProperty("keyAlias")
+            keyPassword = props.getProperty("keyPassword")
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Sideloading only for now: sign release with the debug key so it installs without a keystore.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (keystoreFile.exists()) signingConfigs.getByName("release")
+                else signingConfigs.getByName("debug")
         }
     }
 
@@ -35,6 +69,11 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true      // (Tier: BuildConfig.PAID)
+    }
+    // the release build's lint pass fetches its own tool (fails offline); release = the fast build to use
+    lint {
+        checkReleaseBuilds = false
     }
 }
 

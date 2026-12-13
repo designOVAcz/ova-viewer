@@ -14,6 +14,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.BusinessCenter
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,7 +39,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.ClosedCaptionDisabled
+import androidx.media3.common.C
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
@@ -67,7 +74,8 @@ fun VideoPage(
     guidesThick: Boolean,
     onTap: () -> Unit,
 ) {
-    val palette = rememberPalette(item.uri, effects)
+    val rules = rememberRules(item.uri, effects)
+    val palette = rememberPalette(item.uri, effects, lut, rules)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val boxW = constraints.maxWidth.toFloat()
         val boxH = constraints.maxHeight.toFloat()
@@ -82,14 +90,14 @@ fun VideoPage(
                 },
                 update = { it.player = player },
                 onRelease = { it.player = null },
-                modifier = Modifier.fillMaxSize().mediaEffects(effects, lut, palette),
+                modifier = Modifier.fillMaxSize().mediaEffects(effects, lut, palette, rules),
             )
         } else {
             AsyncImage(
                 model = item.uri,
                 contentDescription = item.name,
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize().mediaEffects(effects, lut, palette),
+                modifier = Modifier.fillMaxSize().mediaEffects(effects, lut, palette, rules),
             )
             Icon(
                 Icons.Filled.PlayCircle, null,
@@ -115,6 +123,54 @@ fun VideoPage(
     }
 }
 
+/**
+ * ♪ A song in the pager: its note and name in the middle. The shared player plays it (see
+ * ViewerScreen); the video controls under it seek and pause. Taps toggle the bars.
+ */
+@Composable
+fun SongPage(item: MediaItem, onTap: () -> Unit) {
+    Box(
+        Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures(onTap = { onTap() }) },
+        contentAlignment = Alignment.Center,
+    ) {
+        androidx.compose.foundation.layout.Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(Icons.Filled.MusicNote, null, tint = Color(0xFF6FB8FF), modifier = Modifier.size(120.dp))
+            Text(
+                item.name.substringBeforeLast('.'),
+                style = MaterialTheme.typography.titleMedium, color = Color.White,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
+            )
+        }
+    }
+}
+
+/** 💼 A project's saved thumbnail (the view as it was saved), or its case while it loads. */
+@Composable
+fun ProjectThumb(item: MediaItem, modifier: Modifier = Modifier) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val thumb by androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, item.uri) {
+        value = com.ovaviewer.app.data.OvaProject.thumbnail(context, item.uri)?.asImageBitmap()
+    }
+    Box(modifier, contentAlignment = Alignment.Center) {
+        val t = thumb
+        if (t != null) androidx.compose.foundation.Image(t, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+        else Icon(Icons.Filled.BusinessCenter, null, tint = Color(0xFF6FB8FF), modifier = Modifier.size(48.dp))
+    }
+}
+
+/** 💼 A project in the pager: its thumbnail and an Open button (it opens for painting). */
+@Composable
+fun ProjectPage(item: MediaItem, onOpen: () -> Unit, onTap: () -> Unit) {
+    Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures(onTap = { onTap() }) }, contentAlignment = Alignment.Center) {
+        ProjectThumb(item, Modifier.fillMaxSize())
+        androidx.compose.material3.FilledTonalButton(onClick = onOpen) {
+            Icon(Icons.Filled.BusinessCenter, null)
+            androidx.compose.foundation.layout.Spacer(Modifier.size(8.dp))
+            Text("Open project")
+        }
+    }
+}
+
 /** Where a video of [size] sits when fitted into a w × h box. */
 private fun fitRect(size: VideoSize, w: Float, h: Float): Rect {
     if (size.width <= 0 || size.height <= 0) return Rect.Zero
@@ -131,6 +187,20 @@ fun VideoControls(player: Player, modifier: Modifier = Modifier) {
     var playing by remember { mutableStateOf(player.isPlaying) }
     var dragging by remember { mutableStateOf(false) }
     var dragValue by remember { mutableFloatStateOf(0f) }
+
+    // 💬 subtitles: the button shows only when the video has a text track (its .srt / .vtt)
+    var hasSubs by remember { mutableStateOf(false) }
+    var subsOn by remember {
+        mutableStateOf(C.TRACK_TYPE_TEXT !in player.trackSelectionParameters.disabledTrackTypes)
+    }
+    DisposableEffect(player) {
+        val l = object : Player.Listener {
+            override fun onTracksChanged(tracks: Tracks) { hasSubs = tracks.containsType(C.TRACK_TYPE_TEXT) }
+        }
+        hasSubs = player.currentTracks.containsType(C.TRACK_TYPE_TEXT)
+        player.addListener(l)
+        onDispose { player.removeListener(l) }
+    }
 
     LaunchedEffect(player) {
         while (true) {
@@ -156,6 +226,16 @@ fun VideoControls(player: Player, modifier: Modifier = Modifier) {
             modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
         )
         Text(formatTime(duration), style = MaterialTheme.typography.labelMedium)
+        if (hasSubs) {
+            IconButton(onClick = {
+                subsOn = !subsOn
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !subsOn).build()
+            }) {
+                if (subsOn) Icon(Icons.Filled.ClosedCaption, "Subtitles off")
+                else Icon(Icons.Filled.ClosedCaptionDisabled, "Subtitles on")
+            }
+        }
     }
 }
 

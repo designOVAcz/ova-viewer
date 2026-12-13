@@ -9,7 +9,7 @@ Everything needed to pick this up again: daily commands, where things live, test
 ```bat
 cd C:\tools\random-image-viewer-main\android
 adb devices                 :: phone or emulator listed as "device"?
-gradlew installDebug        :: build + install (keeps the app's data)
+gradlew installProDebug     :: build + install (keeps the app's data; the paid flavour - free: installFreeDebug)
 adb logcat *:E              :: only errors; Ctrl+C to stop
 ```
 
@@ -17,13 +17,13 @@ Then open **Ova Viewer** on the device. After every code change, run `gradlew in
 
 | Want to… | Command |
 |---|---|
-| Build only | `gradlew assembleDebug` → `app\build\outputs\apk\debug\app-debug.apk` |
-| Build + install | `gradlew installDebug` |
+| Build only | `gradlew assembleProDebug` → `app\build\outputs\apk\pro\debug\app-pro-debug.apk` |
+| Build + install | `gradlew installProDebug` (`installFreeDebug`: the free app, `com.ovaviewer.app.free`) |
 | Start the app from the PC | `adb shell am start -n com.ovaviewer.app/.MainActivity` |
 | Read a crash | `adb logcat -d -b crash` |
 | Uninstall | `adb uninstall com.ovaviewer.app` |
-| Clean build | `gradlew clean assembleDebug` |
-| Small release APK | `gradlew assembleRelease` → `app\build\outputs\apk\release\app-release.apk` |
+| Clean build | `gradlew clean assembleProDebug` |
+| Small release APK | `gradlew assembleProRelease` → `app\build\outputs\apk\pro\release\app-pro-release.apk` |
 | Android code checks | `gradlew lint` → `app\build\reports\lint-results-debug.html` |
 | Dependency tree | `gradlew :app:dependencies --configuration debugRuntimeClasspath` |
 | List all tasks | `gradlew tasks` |

@@ -22,7 +22,9 @@ import kotlin.math.sqrt
 
 /** What a finger does in paint mode: paint freehand, or draw a line / shape. */
 enum class PaintTool(val label: String) {
-    FREEHAND("Brush"), LINE("Line"), RECT("Rectangle"), ELLIPSE("Ellipse"), LASSO("Lasso");
+    FREEHAND("Brush"), LINE("Line"), RECT("Rectangle"), ELLIPSE("Ellipse"), LASSO("Lasso"),
+    /** move, scale and turn the active layer (one finger moves, two scale and turn) */
+    TRANSFORM("Transform");
 
     val takesFill: Boolean get() = this == RECT || this == ELLIPSE || this == LASSO
 }
@@ -63,7 +65,7 @@ object Shapes {
                 for (p in lasso.drop(1)) lineTo(p.x, p.y)
                 close()
             }
-            PaintTool.FREEHAND -> Unit
+            PaintTool.FREEHAND, PaintTool.TRANSFORM -> Unit
         }
     }
 
@@ -96,7 +98,7 @@ object Shapes {
                 for (i in 1 until lasso.size) along(lasso[i - 1], lasso[i], out)
                 along(lasso.last(), lasso[0], out)
             }
-            PaintTool.FREEHAND -> Unit
+            PaintTool.FREEHAND, PaintTool.TRANSFORM -> Unit
         }
         return out
     }

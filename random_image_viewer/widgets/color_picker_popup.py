@@ -506,6 +506,7 @@ class ColorPickerPopup(QWidget):
     second_requested = Signal()     # its swatch clicked: pick it
     swap_requested = Signal()       # ⇄
     second_picked = Signal(QColor)  # Alt+click on a palette swatch
+    eyedropper_requested = Signal(bool)     # 💉 pressed (on) / pressed again (off)
 
     def __init__(self, parent=None):
         # A frameless tool window rather than Qt.Popup: a popup is closed by Qt
@@ -572,6 +573,18 @@ class ColorPickerPopup(QWidget):
                                   "Off: the smooth field")
         self._grid_btn.setStyleSheet(tool_style)
         header.addWidget(self._grid_btn, 0)
+        # 💉 the eyedropper (I): pick a colour off the canvas - shown where
+        # the picker is the brush's (enable_eyedropper)
+        self._drop_btn = QToolButton()
+        self._drop_btn.setText("\U0001f489")
+        self._drop_btn.setCheckable(True)
+        self._drop_btn.setFixedSize(20, 18)
+        self._drop_btn.setCursor(Qt.PointingHandCursor)
+        self._drop_btn.setToolTip("Eyedropper (I): click on the canvas to take its colour")
+        self._drop_btn.setStyleSheet(tool_style)
+        self._drop_btn.clicked.connect(lambda on: self.eyedropper_requested.emit(bool(on)))
+        self._drop_btn.hide()
+        header.addWidget(self._drop_btn, 0)
 
         self._pin_btn = QToolButton()
         self._pin_btn.setText("\U0001f4cc")
@@ -601,7 +614,7 @@ class ColorPickerPopup(QWidget):
         inner.addLayout(header)
 
         # hue across, lightness down, saturation on the bar below (OKLab)
-        self._hsl = (0.08, 0.6, 0.6)
+        self._hsl = (0.08, 0.5, 0.6)
         self._field = _HueLightField()
         self._field.setToolTip("Hue across, light to dark down - every colour at the same "
                                "lightness looks equally light")
@@ -709,6 +722,16 @@ class ColorPickerPopup(QWidget):
         self._swap_btn.setVisible(self._second_on)
         self._second_btn.setVisible(self._second_on)
 
+    def enable_eyedropper(self, on=True):
+        """Show the 💉 eyedropper button (it emits eyedropper_requested)."""
+        self._drop_btn.setVisible(bool(on))
+
+    def set_eyedropper_on(self, on):
+        """The 💉 button's state, kept in step with the tool (no signal)."""
+        self._drop_btn.blockSignals(True)
+        self._drop_btn.setChecked(bool(on))
+        self._drop_btn.blockSignals(False)
+
     def set_second_color(self, color):
         c = QColor(color)
         self._second_btn.setStyleSheet(
@@ -729,6 +752,10 @@ class ColorPickerPopup(QWidget):
             h, s, l = okhsl.from_rgb(new.redF(), new.greenF(), new.blueF())
             if h is None:
                 h = self._hsl[0]        # a grey: keep the hue it had
+            if l >= 0.995 or l <= 0.005:
+                # white / black: any saturation gives the same colour, so the
+                # bar keeps its place (the middle at first), not grey at left
+                s = self._hsl[1] if self._hsl[1] > 0.05 else 0.5
             self._show_hsl(h, s, l, new)
         self._color = new
         self._sync_readout()

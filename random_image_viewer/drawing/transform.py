@@ -40,7 +40,14 @@ def mark_points(kind, mark):
         if stamps:
             # A turned tip reaches its diagonal: ~0.71 of its size (as
             # brushes._stamps_box) - undo's patches must hold all of it.
-            return [(s[0], s[1], s[2] * 0.75) for s in stamps]
+            pts = [(s[0], s[1], s[2] * 0.75) for s in stamps]
+            halo = getattr(mark, 'halo', None)
+            if halo and halo.get('corners'):
+                # 💦 its bleed into the wet canvas reaches further than the stroke: the
+                # layer's patch redrawn for the stroke cut a wide bleed off at its box
+                (x0, y0), (x1, y1), (x2, y2) = halo['corners'][:3]
+                pts += [(x0, y0, 0.0), (x1, y1, 0.0), (x2, y2, 0.0), (x1 + x2 - x0, y1 + y2 - y0, 0.0)]
+            return pts
         reach = (getattr(mark, 'thickness', None) or 1) / 2.0
         return [(*_xy(p), reach) for p in mark]
     band = _star_band(mark) if kind in ('free_line', 'fill') else 0.0

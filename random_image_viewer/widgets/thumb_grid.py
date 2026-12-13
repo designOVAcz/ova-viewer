@@ -950,7 +950,8 @@ class ThumbGrid(QAbstractScrollArea):
             # Like the viewer's ⏭: a clip plays to its end, then the show moves on.
             pl['advance_on_end'] = True
         self._slideshow_holding = False
-        self._slideshow.start(int(max(1, seconds) * 1000 + FLIGHT_S * 1000))
+        self._slideshow_turn_ms = int(max(1, seconds) * 1000 + FLIGHT_S * 1000)
+        self._slideshow.start(self._slideshow_turn_ms)
         self._update_status()
         self.slideshow_started.emit()
 
@@ -964,6 +965,12 @@ class ThumbGrid(QAbstractScrollArea):
             self._slideshow.start(1000)
             return
         self._slideshow_step()
+
+    def slideshow_interval_ms(self):
+        """A picture's whole turn in the running slideshow (ms), or None."""
+        if not self._slideshow_btn.isChecked():
+            return None
+        return getattr(self, '_slideshow_turn_ms', None)
 
     def slideshow_progress(self):
         """How much of the current picture's turn has gone, 0..1, or None

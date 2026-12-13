@@ -11,6 +11,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.BusinessCenter
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayCircle
 import com.ovaviewer.app.data.Kind
@@ -89,7 +94,17 @@ fun GridScreen(vm: ViewerViewModel, onBack: () -> Unit, onOpen: (Int) -> Unit) {
                         .background(Color(0xFF1A1A1A))
                         .clickable { onOpen(i) },
                 ) {
-                    AsyncImage(
+                    if (item.kind == Kind.PROJECT) {
+                        ProjectThumb(item, Modifier.fillMaxSize())
+                    } else if (item.kind == Kind.AUDIO) {
+                        // ♪ a song: its note and name (no picture to show)
+                        Column(Modifier.fillMaxSize().padding(6.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center) {
+                            Icon(Icons.Filled.MusicNote, null, tint = Color(0xFF6FB8FF), modifier = Modifier.size(36.dp))
+                            Text(item.name.substringBeforeLast('.'), color = Color.LightGray, fontSize = 11.sp,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+                        }
+                    } else AsyncImage(
                         model = if (item.kind == Kind.PDF) PdfPage(item.uri, 0) else item.uri,
                         contentDescription = item.name,
                         contentScale = ContentScale.Crop,
@@ -99,6 +114,8 @@ fun GridScreen(vm: ViewerViewModel, onBack: () -> Unit, onOpen: (Int) -> Unit) {
                     val badge = when (item.kind) {
                         Kind.VIDEO -> Icons.Filled.PlayCircle
                         Kind.PDF -> Icons.Filled.PictureAsPdf
+                        Kind.AUDIO -> null
+                        Kind.PROJECT -> Icons.Filled.BusinessCenter
                         Kind.IMAGE -> null
                     }
                     if (badge != null) {

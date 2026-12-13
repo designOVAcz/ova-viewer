@@ -179,6 +179,7 @@ class LayerWindow(QWidget):
     edges_requested = Signal()              # ⌇ the picture's edges, on transparency, onto a new layer
     remove_requested = Signal()
     merge_requested = Signal()              # ⤓ the selected layer merged into the one below
+    all_visible_requested = Signal()        # 👁 all layers hidden / the same ones shown again
     move_requested = Signal(int)    # +1 up the stack, -1 down
     background_requested = Signal()
     background_clear_toggled = Signal(bool)     # ▦ the background see-through (checkerboard)
@@ -415,10 +416,15 @@ class LayerWindow(QWidget):
                  "blend mode (Overlay, Multiply ...) and opacity baked into the paint. The "
                  "result keeps the lower layer's name, blend and opacity. Ctrl+Z splits "
                  "them again", self.merge_requested.emit)
+        self._all_eye_btn = self._tool_button(
+            "👁", "Hide all layers (Shift+H) - to see the picture, and the effects on it, "
+                  "without the paint over it. Click again to show the same layers again "
+                  "(those hidden before stay hidden)", self.all_visible_requested.emit)
         self._up_btn = self._tool_button("▲", "Move up", lambda: self.move_requested.emit(1))
         self._down_btn = self._tool_button("▼", "Move down", lambda: self.move_requested.emit(-1))
         for btn in (self._add_btn, self._canvas_btn, self._import_btn, self._edges_btn,
-                    self._merge_btn, self._remove_btn, self._up_btn, self._down_btn):
+                    self._merge_btn, self._remove_btn, self._all_eye_btn, self._up_btn,
+                    self._down_btn):
             buttons.addWidget(btn)
         buttons.addStretch(1)
         inner.addLayout(buttons)
@@ -479,6 +485,15 @@ class LayerWindow(QWidget):
         self._up_btn.setEnabled(position < len(self._layers) - 1)
         self._down_btn.setEnabled(position > 0)
         self._merge_btn.setEnabled(position > 0)        # (something below to merge into)
+        # 👁 struck through while every layer is hidden: the next click shows them
+        hidden = not any(layer.visible for layer in self._layers)
+        self._all_eye_btn.setText("🙈" if hidden else "👁")
+        self._all_eye_btn.setToolTip(
+            "Show the layers again (Shift+H) - the ones hidden all at once"
+            if hidden else
+            "Hide all layers (Shift+H) - to see the picture, and the effects on it, without "
+            "the paint over it. Click again to show the same layers again (those hidden "
+            "before stay hidden)")
         self._quiet = False
         self.adjustSize()
 

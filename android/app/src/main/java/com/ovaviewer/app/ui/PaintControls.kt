@@ -7,6 +7,7 @@ import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material.icons.filled.FormatColorFill
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Gesture
+import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.CropSquare
 import androidx.compose.material.icons.filled.ShowChart
@@ -80,6 +81,8 @@ import com.ovaviewer.app.paint.BrushSettings
 import com.ovaviewer.app.paint.BrushTip
 import com.ovaviewer.app.paint.PaintBlend
 import com.ovaviewer.app.paint.TipLibrary
+import com.ovaviewer.app.paint.shapeTipOn
+import com.ovaviewer.app.paint.takesShapeTip
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -188,33 +191,53 @@ private val TYPES = listOf(
     BrushType("Round", BrushTip.ROUND, BrushMode.PAINT),
     BrushType("Texture", BrushTip.TEXTURE, BrushMode.PAINT),
     BrushType("Spray", BrushTip.SPRAY, BrushMode.PAINT),
+    BrushType("Watercolor", BrushTip.WATER, BrushMode.PAINT),
+    BrushType("Knife", BrushTip.ROUND, BrushMode.KNIFE),     // 🔪 the palette knife
     BrushType("Smudge", BrushTip.ROUND, BrushMode.SMUDGE),
     BrushType("Mix", BrushTip.ROUND, BrushMode.BLEND),
+    // 🌀 Mix by the tip: hairs streak the colours into each other; a texture stamps its shape
+    BrushType("Bristle mix", BrushTip.BRISTLES, BrushMode.BLEND),
+    BrushType("Texture mix", BrushTip.TEXTURE, BrushMode.BLEND),
     BrushType("Smear", BrushTip.ROUND, BrushMode.SMEAR),
     BrushType("Push", BrushTip.ROUND, BrushMode.PUSH),
     BrushType("Erase", BrushTip.ROUND, BrushMode.ERASE),
+    BrushType("Noise", BrushTip.ROUND, BrushMode.NOISE),
+    BrushType("Distort", BrushTip.ROUND, BrushMode.DISTORT),
+    BrushType("Fan", BrushTip.ROUND, BrushMode.FAN),
 )
 
-private fun typeIndex(b: BrushSettings): Int = when (b.mode) {
-    BrushMode.PAINT -> when (b.tip) { BrushTip.BRISTLES -> 0; BrushTip.ROUND -> 1; BrushTip.TEXTURE -> 2; BrushTip.SPRAY -> 3 }
-    BrushMode.SMUDGE -> 4
-    BrushMode.BLEND -> 5
-    BrushMode.SMEAR -> 6
-    BrushMode.PUSH -> 7
-    BrushMode.ERASE -> 8
+private fun typeIndex(b: BrushSettings): Int =
+    // the type of this mode and tip, else of the mode (smudge with a bristle tip: Smudge)
+    TYPES.indexOfFirst { it.mode == b.mode && it.tip == b.tip }.takeIf { it >= 0 }
+        ?: TYPES.indexOfFirst { it.mode == b.mode }.coerceAtLeast(0)
+
+/** ⭐ The type's feature when it is one the free app may not have (see Tier). */
+private fun BrushType.feature(): com.ovaviewer.app.Feature? = when {
+    tip == BrushTip.WATER -> com.ovaviewer.app.Feature.WATERCOLOR
+    tip == BrushTip.TEXTURE -> com.ovaviewer.app.Feature.TEXTURE_TIPS
+    mode == BrushMode.KNIFE -> com.ovaviewer.app.Feature.KNIFE
+    mode == BrushMode.SMEAR -> com.ovaviewer.app.Feature.SMEAR
+    mode == BrushMode.PUSH -> com.ovaviewer.app.Feature.PUSH
+    mode == BrushMode.NOISE -> com.ovaviewer.app.Feature.NOISE
+    mode == BrushMode.DISTORT -> com.ovaviewer.app.Feature.DISTORT
+    mode == BrushMode.FAN -> com.ovaviewer.app.Feature.FAN
+    else -> null
 }
 
 /** A type chosen; Texture takes the first tip in the library if none is chosen yet. */
 private fun withType(vm: ViewerViewModel, t: BrushType): BrushSettings {
+    t.feature()?.let { if (!vm.allow(it)) return vm.brush }
     val tex = if (t.tip == BrushTip.TEXTURE) vm.brush.texture ?: vm.tipFiles.firstOrNull()?.path else vm.brush.texture
     // a brush chosen: painting with it, freehand (a line / shape tool left on kept drawing lines)
     vm.paintTool = PaintTool.FREEHAND
     return vm.brush.copy(tip = t.tip, mode = t.mode, texture = tex)
 }
 
-// Size: 2..300 px on a squared curve (finer at the small end)
-private fun sizeOf(v: Float) = 2f + 298f * v * v
-private fun sliderOf(size: Float) = sqrt(((size - 2f) / 298f).coerceIn(0f, 1f))
+// Size: 2..1000 px on a cubed curve (as fine as the old 300 px squared one at the small end;
+// 300 px at two thirds of the way)
+const val SIZE_MAX = 1000f
+private fun sizeOf(v: Float) = 2f + (SIZE_MAX - 2f) * v * v * v
+private fun sliderOf(size: Float) = Math.cbrt((((size - 2f) / (SIZE_MAX - 2f)).coerceIn(0f, 1f)).toDouble()).toFloat()
 
 /**
  * The paint bar: a small floating strip with three knobs - Size, Type (bristle, round,
@@ -265,7 +288,7 @@ fun PaintBar(
             onStep = { s ->
                 val now = vm.brush.size
                 val step = maxOf(1f, now * 0.1f)
-                vm.brush = vm.brush.copy(size = (now + s * step).coerceIn(2f, 300f))
+                vm.brush = vm.brush.copy(size = (now + s * step).coerceIn(2f, SIZE_MAX))
             },
             onActive = onSizePreview,
         )
@@ -283,8 +306,9 @@ fun PaintBar(
             onStep = { s ->
                 vm.brush = withType(vm, TYPES[(typeIndex(vm.brush) + s).mod(TYPES.size)])
             },
-            // a tap: the next type (hold: all of them at once)
-            onTap = { vm.brush = withType(vm, TYPES[(typeIndex(vm.brush) + 1).mod(TYPES.size)]) },
+            // a tap: all of them to choose from (the user: stepping on a tap and holding for
+            // the list was the wrong way round for something changed often); a drag still steps
+            onTap = { onOptions(KnobOptions.TYPE) },
             onHold = { onOptions(KnobOptions.TYPE) },
         )
         // Blend: how the paint mixes with what is under it
@@ -301,8 +325,8 @@ fun PaintBar(
             onStep = { s ->
                 vm.brush = vm.brush.copy(blend = PaintBlend.entries[(vm.brush.blend.ordinal + s).mod(PaintBlend.entries.size)])
             },
-            // a tap: the next blend mode (hold: all of them at once)
-            onTap = { vm.brush = vm.brush.copy(blend = PaintBlend.entries[(vm.brush.blend.ordinal + 1).mod(PaintBlend.entries.size)]) },
+            // a tap: all the blend modes to choose from (a drag still steps through them)
+            onTap = { onOptions(KnobOptions.BLEND) },
             onHold = { onOptions(KnobOptions.BLEND) },
         )
         // Tip: the texture (its picture on the knob); tap for the library
@@ -317,7 +341,7 @@ fun PaintBar(
             onStep = { s -> vm.stepTip(s) },
             onTap = onTips,
             onHold = onTips,
-            face = if (tipFile != null && b.tip == BrushTip.TEXTURE) {
+            face = if (tipFile != null && (b.tip == BrushTip.TEXTURE || b.shapeTipOn)) {
                 {
                     val thumb = remember(tipFile.path) { TipLibrary.thumb(tipFile)?.asImageBitmap() }
                     if (thumb != null) {
@@ -345,11 +369,8 @@ fun PaintBar(
                 else Triple(0.25f, 0.5f, 1f)
                 vm.brush = now.copy(hueJitter = rh * to, satJitter = rs * to, valJitter = rv * to)
             },
-            onTap = {
-                // each stroke -> each dab -> each speck (particles) -> each stroke
-                val all = com.ovaviewer.app.paint.JitterEach.entries
-                vm.brush = vm.brush.copy(jitterEach = all[(vm.brush.jitterEach.ordinal + 1) % all.size])
-            },
+            // a tap: Hue / Saturation / Value and each stroke / dab / speck (a drag: the amount)
+            onTap = { onOptions(KnobOptions.JITTER) },
             onHold = { onOptions(KnobOptions.JITTER) },
         )
         ColourKnob(vm.brushColour, colourOpen, onColour)
@@ -358,7 +379,7 @@ fun PaintBar(
         val moves = b.mode.movesPaint
         val amount = if (moves) b.strength else b.opacity
         ScrubKnob(
-            if (moves) "Strength" else "Opacity",
+            if (b.mode.worksPixels) "Amount" else if (moves) "Strength" else "Opacity",
             "${(amount * 100).roundToInt()}",
             onScrub = { dp ->
                 val now = vm.brush
@@ -434,7 +455,32 @@ fun ColourBox(vm: ViewerViewModel, onPickFromPicture: () -> Unit, modifier: Modi
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Canvas(
+        // ▦ grid of steps or the field; ◐ the grid's swatches as values (the desktop's header)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(if (vm.pickerGrid) "Steps" else "Colour", fontSize = 12.sp, color = Color.LightGray,
+                modifier = Modifier.weight(1f))
+            if (vm.pickerGrid) {
+                Box(
+                    Modifier.size(30.dp).clip(RoundedCornerShape(6.dp))
+                        .background(if (vm.pickerGrey) Color(0xFF3A5A80) else Color(0x22FFFFFF))
+                        .clickable { vm.changePickerGrey(!vm.pickerGrey) },
+                    contentAlignment = Alignment.Center,
+                ) { Text("◐", fontSize = 15.sp, color = Color.White) }
+            }
+            Box(
+                Modifier.size(30.dp).clip(RoundedCornerShape(6.dp))
+                    .background(if (vm.pickerGrid) Color(0xFF3A5A80) else Color(0x22FFFFFF))
+                    .clickable { vm.changePickerGrid(!vm.pickerGrid) },
+                contentAlignment = Alignment.Center,
+            ) { Text("▦", fontSize = 15.sp, color = Color.White) }
+        }
+        if (vm.pickerGrid) StepGrid(
+            hue, sat, light, vm.pickerStep, vm.pickerGrey,
+            onPick = { h, l -> hue = h; light = l; apply() },
+            onDone = { vm.pickColour(vm.brushColour) },
+            onHue = { h -> hue = h; apply() },
+            onStep = vm::changePickerStep,
+        ) else Canvas(
             Modifier
                 .fillMaxWidth()
                 .height(176.dp)
@@ -546,18 +592,39 @@ fun TipBox(vm: ViewerViewModel, modifier: Modifier = Modifier) {
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // 💧👆🌊🧊🌫⚡ an effect brush: the tip is its shape (Round: its own), the tool stays
+        val shaping = vm.brush.takesShapeTip
         Text(
-            if (vm.tipFiles.isEmpty()) "No textures yet: add PNG brush tips" else "${vm.tipFiles.size} textures",
+            when {
+                vm.tipFiles.isEmpty() -> "No textures yet: add PNG brush tips"
+                shaping -> "${vm.brush.mode.label.takeIf { vm.brush.tip != BrushTip.WATER } ?: "Watercolor"}: its shape - round or a tip"
+                else -> "${vm.tipFiles.size} textures"
+            },
             style = MaterialTheme.typography.labelMedium, color = Color.LightGray,
         )
-        if (vm.tipFiles.isNotEmpty()) {
+        if (vm.tipFiles.isNotEmpty() || shaping) {
             FlowRow(
                 Modifier.heightIn(max = 230.dp).verticalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                if (shaping) {
+                    val round = !vm.brush.shapeTipOn
+                    Box(
+                        Modifier
+                            .size(46.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF3A3D41))
+                            .border(if (round) 2.dp else 1.dp, if (round) Color(0xFF6FB8FF) else Color(0x33FFFFFF), RoundedCornerShape(8.dp))
+                            .clickable { vm.brush = vm.brush.copy(shaped = false) }
+                            .padding(4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(Modifier.size(26.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Color(0xFFDDDDDD)))
+                    }
+                }
                 vm.tipFiles.forEach { f ->
-                    val selected = f.path == chosen && vm.brush.tip == BrushTip.TEXTURE
+                    val selected = f.path == chosen && (if (shaping) vm.brush.shapeTipOn else vm.brush.tip == BrushTip.TEXTURE)
                     val thumb = remember(f.path) { TipLibrary.thumb(f)?.asImageBitmap() }
                     Box(
                         Modifier
@@ -599,7 +666,8 @@ enum class KnobOptions { TYPE, BLEND, JITTER }
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun KnobOptionsBox(vm: ViewerViewModel, kind: KnobOptions, onDone: () -> Unit, modifier: Modifier = Modifier) {
+fun KnobOptionsBox(vm: ViewerViewModel, kind: KnobOptions, onDone: () -> Unit, modifier: Modifier = Modifier,
+                   onSettings: (() -> Unit)? = null) {
     Column(
         modifier
             .width(320.dp)
@@ -638,8 +706,9 @@ fun KnobOptionsBox(vm: ViewerViewModel, kind: KnobOptions, onDone: () -> Unit, m
                 KnobOptions.TYPE -> TYPES.forEachIndexed { i, t ->
                     FilterChip(
                         selected = typeIndex(vm.brush) == i,
-                        onClick = { vm.brush = withType(vm, t); onDone() },
-                        label = { Text(t.label) },
+                        // (the box stays: the type's settings are under the list)
+                        onClick = { vm.brush = withType(vm, t) },
+                        label = { Text(com.ovaviewer.app.Tier.mark(t.label, t.feature())) },
                     )
                 }
                 KnobOptions.BLEND -> PaintBlend.entries.forEach { m ->
@@ -652,6 +721,21 @@ fun KnobOptionsBox(vm: ViewerViewModel, kind: KnobOptions, onDone: () -> Unit, m
                 KnobOptions.JITTER -> Unit
             }
         }
+        // ⚙ the chosen type's own settings (Distort's bands, Noise's grain, Smear's drag, the
+        // hairs, the spray...): the Brush panel, where they are - one tap from here
+        if (kind == KnobOptions.TYPE) {
+            Column(
+                Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text("${TYPES[typeIndex(vm.brush)].label} settings", style = MaterialTheme.typography.labelMedium, color = Color.LightGray)
+                TypeSettings(vm)
+            }
+            if (onSettings != null) {
+                // the rest: stroke smoothing, spacing, dabs, colour jitter
+                androidx.compose.material3.TextButton(onClick = onSettings) { Text("⚙ All brush settings") }
+            }
+        }
     }
 }
 
@@ -661,6 +745,7 @@ fun toolIcon(t: PaintTool): ImageVector = when (t) {
     PaintTool.RECT -> Icons.Filled.CropSquare
     PaintTool.ELLIPSE -> Icons.Filled.RadioButtonUnchecked
     PaintTool.LASSO -> Icons.Filled.Gesture
+    PaintTool.TRANSFORM -> Icons.Filled.OpenWith
 }
 
 /** Brush, line or a shape, and how shapes are laid: filled or outlined, snapped or free. */

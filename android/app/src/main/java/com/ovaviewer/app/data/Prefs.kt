@@ -63,6 +63,28 @@ class Prefs(context: Context) {
         get() = p.getFloat("lutStrength", 1f)
         set(v) = p.edit().putFloat("lutStrength", v).apply()
 
+    /** The Pick button: stays on, every touch a colour (true), or one colour and back to painting. */
+    var pickStays: Boolean
+        // one colour, then back to painting, by default (the user); a new key so an old "on" is not kept
+        get() = p.getBoolean("pickStays2", false)
+        set(v) = p.edit().putBoolean("pickStays2", v).apply()
+
+    /** ▦ The colour box as a grid of steps (else the field), its step size and ◐ grey view. */
+    var pickerGrid: Boolean
+        get() = p.getBoolean("pickerGrid", false)
+        set(v) = p.edit().putBoolean("pickerGrid", v).apply()
+    var pickerStep: Int
+        get() = p.getInt("pickerStep", 3)
+        set(v) = p.edit().putInt("pickerStep", v).apply()
+    var pickerGrey: Boolean
+        get() = p.getBoolean("pickerGrey", false)
+        set(v) = p.edit().putBoolean("pickerGrey", v).apply()
+
+    /** ⏳ The slideshow's time: a 1 px yellow line along the bottom and the time readout. */
+    var slideshowTimeLine: Boolean
+        get() = p.getBoolean("slideshowTimeLine", true)
+        set(v) = p.edit().putBoolean("slideshowTimeLine", v).apply()
+
     /** The name and info text at the top (viewer and painting). */
     var showInfo: Boolean
         get() = p.getBoolean("showInfo", true)

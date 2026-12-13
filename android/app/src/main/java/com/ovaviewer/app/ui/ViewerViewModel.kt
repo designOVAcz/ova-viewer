@@ -12,6 +12,7 @@ import com.ovaviewer.app.paint.BrushMode
 import com.ovaviewer.app.paint.BrushSettings
 import com.ovaviewer.app.paint.BrushTip
 import com.ovaviewer.app.paint.TipLibrary
+import com.ovaviewer.app.paint.takesShapeTip
 import com.ovaviewer.app.paint.PaintDoc
 import android.content.Intent
 import android.net.Uri
@@ -42,13 +43,60 @@ enum class Screen { START, VIEWER, GRID, PDF, PAINT, CROP }
 /** The desktop's edge-detection looks. */
 enum class EdgeMode(val label: String) { WHITE_ON_BLACK("White on black"), BLACK_ON_WHITE("Black on white"), OVERLAY("Over picture") }
 
+/** ◧ Studio: where the effects go. */
+enum class StudioFx(val label: String) {
+    BOTH("Both"), CANVAS("Canvas only"), PICTURE("Picture only"),
+    /** the desktop's ◧✨←: the picture through the effects laid on the canvas half - a study to
+     *  paint over - and the picture beside it clean; the paint itself untouched by them */
+    INSTEAD("Canvas instead"),
+}
+
+/** 🎞 Grain kinds, as the desktop's noise.py: film (strongest in the midtones), even, specks. */
+enum class GrainKind(val label: String) { FILM("Film"), EVEN("Even"), SPECKS("Specks") }
+
 /** Non-destructive view effects, matching the desktop's. */
 data class Effects(
     val grayscale: Boolean = false,
     val contrast: Float = 1f,
     val brightness: Float = 0f,   // -1..1, a gamma curve
     val valueLevels: Int = 0,     // < 2 = off, otherwise number of grey tones (2..10)
+    // ◑ true values (the desktop's default): bands of even CIE L*, shown as the palette's value
+    // greys; off: the old luma bands (Rec. 709 on the stored RGB, even greys)
+    val trueValues: Boolean = true,
     val lutStrength: Float = 1f,  // how much of the loaded LUT is mixed in
+    // 🎞 Grain (the desktop's Noise effect), last of all
+    val grain: Float = 0f,        // amount 0..1 (0 = off)
+    val grainSize: Int = 1,       // screen px
+    val grainColour: Float = 0f,  // 0 grey .. 1 every channel its own
+    val grainKind: GrainKind = GrainKind.FILM,
+    val grainSeed: Int = 0,       // 🎲 a new grain
+    // 🦚 Iridescence (the desktop's): the hue turned by Shift, by tone (Tones) and by the form's
+    // facing (Form); Vivid adds colour, greys shimmer too; the values stay
+    val iris: Boolean = false,
+    val irisShift: Float = 60f,   // degrees
+    val irisTones: Float = 0.35f,
+    val irisForm: Float = 0.25f,
+    val irisVivid: Float = 0.15f,
+    val irisOpacity: Float = 1f,
+    // 🍭 Color rules (the desktop's): each colour family to its own replacement, values kept
+    val rules: Boolean = false,
+    val rulesFamilies: Int = 6,
+    val rulesHarmony: com.ovaviewer.app.data.Harmony = com.ovaviewer.app.data.Harmony.FREE,
+    val rulesVariant: Int = 0,     // 0 = the rules as they are; 1..99 another palette (🎲)
+    val rulesTurn: Float = 0f,     // degrees
+    val rulesContrast: Float = 0.5f,
+    val rulesChroma: Float = 0.55f,
+    val rulesKeep: Float = 0.25f,
+    val rulesBands: Int = 0,       // L* in this many cels (0 = kept)
+    val rulesLines: Boolean = false,
+    val rulesOpacity: Float = 1f,
+    // numbers on the areas (◑ values / colour groups / 🍭 families), as the desktop's Numbers
+    val numbers: Boolean = false,
+    // the whole stack off for a moment, every setting kept (the panel's "Effects on" switch)
+    val off: Boolean = false,
+    // ◧ Studio: what the effects go over - the canvas and the picture, the canvas alone (the
+    // reference stays clean), or the picture alone (the canvas as painted)
+    val studioTarget: StudioFx = StudioFx.BOTH,
     // Edge detection (plane changes)
     val edges: Boolean = false,
     val edgeSensitivity: Int = 50,
@@ -61,7 +109,8 @@ data class Effects(
     val groupOpacity: Float = 1f,
 ) {
     /** Any effect besides the LUT. */
-    val active: Boolean get() = grayscale || contrast != 1f || brightness != 0f || valueLevels >= 2 || edges || groups
+    val active: Boolean get() = grayscale || contrast != 1f || brightness != 0f || valueLevels >= 2 || edges || groups ||
+        grain > 0f || iris || rules
 }
 
 class ViewerViewModel(app: Application) : AndroidViewModel(app) {
@@ -113,6 +162,31 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     fun toggleInfo(on: Boolean) { showInfo = on; prefs.showInfo = on }
+
+    /** Pick: on until tapped again (true), or one colour then painting again - kept. */
+    var pickStays by mutableStateOf(prefs.pickStays)
+        private set
+    fun changePickStays(on: Boolean) { pickStays = on; prefs.pickStays = on }
+
+    /** ▦ The colour box's grid of steps (the desktop's), its step and ◐ grey view - kept. */
+    var pickerGrid by mutableStateOf(prefs.pickerGrid)
+        private set
+    var pickerStep by mutableIntStateOf(prefs.pickerStep)
+        private set
+    var pickerGrey by mutableStateOf(prefs.pickerGrey)
+        private set
+    fun changePickerGrid(on: Boolean) { pickerGrid = on; prefs.pickerGrid = on }
+    fun changePickerStep(k: Int) { pickerStep = k; prefs.pickerStep = k }
+    fun changePickerGrey(on: Boolean) { pickerGrey = on; prefs.pickerGrey = on }
+
+    /** ♪ Where each song was left (ms), to go on from there - for this session, as the desktop's list. */
+    val songPos = HashMap<Uri, Long>()
+
+    /** ⏳ The slideshow's time line and readout (the desktop's ⏳), kept for next time. */
+    var timeLine by mutableStateOf(prefs.slideshowTimeLine)
+        private set
+
+    fun toggleTimeLine(on: Boolean) { timeLine = on; prefs.slideshowTimeLine = on }
 
     // LUTs
     var lutFolder by mutableStateOf<Uri?>(null)
@@ -171,6 +245,7 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     private var scanJob: Job? = null
 
     init {
+        com.ovaviewer.app.paint.RealPaint.init(app)      // 🧴 drying, paint load, the canvas (kept between runs)
         // Keep only folders whose access the system still grants.
         val granted = resolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri }.toSet()
         folders = prefs.folders.filter { it in granted }
@@ -433,6 +508,62 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * 💼 Opens the Ova project [item] for painting: its picture and layers (the desktop's or one
+     * saved here), in ◧ Studio when it was made there.
+     */
+    fun openProject(item: MediaItem) {
+        if (item.kind != Kind.PROJECT || paintLoading) return
+        slideshow = false
+        sketchOpen = false
+        viewModelScope.launch {
+            paintLoading = true
+            try {
+                val opened = com.ovaviewer.app.data.OvaProject.open(getApplication(), item.uri)
+                val pictureDoc = PaintDoc(item.uri, opened.pictureName, opened.picture)
+                pictureDoc.pictureBytes = opened.pictureBytes
+                val target = if (opened.studio) {
+                    val canvas = Bitmap.createBitmap(pictureDoc.width, pictureDoc.height, Bitmap.Config.ARGB_8888)
+                    canvas.eraseColor(com.ovaviewer.app.paint.RealPaint.canvasColour)
+                    PaintDoc(Uri.parse("ova-studio://study?of=" + Uri.encode(item.uri.toString())),
+                        "Study of " + opened.pictureName.substringBeforeLast('.') + ".png", canvas,
+                        reference = pictureDoc.source, base = pictureDoc)
+                } else pictureDoc
+                // its layers in place of the empty one a painting starts with
+                opened.layers.forEach { l ->
+                    val layer = target.addLayerFrom(l.bitmap, l.name)
+                    layer.visible = l.visible
+                    layer.opacity = l.opacity
+                    layer.blend = l.blend
+                }
+                if (opened.layers.isNotEmpty()) target.removeLayer(0)
+                target.active = opened.active.coerceIn(0, target.layers.lastIndex)
+                keepDoc(pictureDoc)
+                if (opened.studio) { keepDoc(target); studio = true }
+                paintDoc = target
+                screen = Screen.PAINT
+                message = "💼 ${item.name}: ${opened.layers.size} layer(s)" +
+                    if (opened.skipped > 0) " - ${opened.skipped} desktop brush mark(s) without a saved layer image left out" else ""
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "Can't open the project: " + e.message
+            } finally {
+                paintLoading = false
+            }
+        }
+    }
+
+    /** 💼 The painting on screen saved as an Ova project (opens on the desktop with its layers). */
+    fun saveProject() {
+        val doc = paintDoc ?: return
+        doc.applyTransform()
+        viewModelScope.launch {
+            message = runCatching { "💼 Saved: " + com.ovaviewer.app.data.OvaProject.save(getApplication(), doc) }
+                .getOrElse { "Can't save the project: " + it.message }
+        }
+    }
+
     private fun keepDoc(doc: PaintDoc) {
         val kept = LinkedHashMap(paintDocs)
         while (kept.size >= 6) kept.remove(kept.keys.first())
@@ -467,7 +598,7 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         val key = Uri.parse("ova-studio://study?of=" + Uri.encode(d.uri.toString()))
         paintDocs[key]?.let { return it }
         val canvas = Bitmap.createBitmap(d.width, d.height, Bitmap.Config.ARGB_8888)
-        canvas.eraseColor(0xFF96A0AF.toInt())
+        canvas.eraseColor(com.ovaviewer.app.paint.RealPaint.canvasColour)
         val doc = PaintDoc(key, "Study of " + d.name.substringBeforeLast('.') + ".png", canvas, reference = d.source, base = d)
         keepDoc(doc)
         return doc
@@ -549,7 +680,7 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         val (w, h) = if (screenH >= screenW) (long * screenW / screenH.coerceAtLeast(1)) to long
         else long to (long * screenH / screenW.coerceAtLeast(1))
         val canvas = Bitmap.createBitmap(w.coerceAtLeast(256), h.coerceAtLeast(256), Bitmap.Config.ARGB_8888)
-        canvas.eraseColor(0xFF96A0AF.toInt())
+        canvas.eraseColor(com.ovaviewer.app.paint.RealPaint.canvasColour)
         val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmm", java.util.Locale.US).format(java.util.Date())
         val doc = PaintDoc(Uri.parse("ova-sketch://$stamp"), "Sketch_$stamp.png", canvas)
         lastSketch = doc
@@ -575,9 +706,24 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Paints with [file]'s texture (erasing stays erasing). */
+    /** ⭐ The feature may be used; else the user is told it is in the paid app (see Tier). */
+    fun allow(f: com.ovaviewer.app.Feature): Boolean {
+        if (com.ovaviewer.app.Tier.has(f)) return true
+        message = com.ovaviewer.app.Tier.locked(f)
+        return false
+    }
+
     fun selectTip(file: java.io.File) {
-        val mode = if (brush.mode == BrushMode.ERASE) BrushMode.ERASE else BrushMode.PAINT
-        brush = brush.copy(tip = BrushTip.TEXTURE, mode = mode, texture = file.path)
+        if (!allow(com.ovaviewer.app.Feature.TEXTURE_TIPS)) return
+        val b = brush
+        brush = when {
+            // 💧👆🌊🧊🌫⚡ an effect brush keeps what it does, shaped by the tip (see ShapeTip)
+            b.takesShapeTip -> b.copy(texture = file.path, shaped = true)
+            // 🌀 Mix: Texture mix (the tip stamped in the colour mixed from under it)
+            b.mode == BrushMode.BLEND -> b.copy(tip = BrushTip.TEXTURE, texture = file.path)
+            else -> b.copy(tip = BrushTip.TEXTURE, mode = if (b.mode == BrushMode.ERASE) BrushMode.ERASE else BrushMode.PAINT,
+                           texture = file.path)
+        }
         paintTool = com.ovaviewer.app.paint.PaintTool.FREEHAND   // a brush chosen: freehand again
     }
 

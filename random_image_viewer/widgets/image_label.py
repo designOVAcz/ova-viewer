@@ -362,7 +362,10 @@ class ImageLabel(QLabel):
             painter.end()
         else:
             super().paintEvent(event)
-        if viewer is not None and (getattr(viewer, 'dot_grid', False) or getattr(viewer, 'cross_grid', False)):
+        if viewer is not None and (getattr(viewer, 'dot_grid', False) or getattr(viewer, 'cross_grid', False)
+                                   or getattr(viewer, 'corner_marks', False)
+                                   or getattr(viewer, 'canvas_weave', '')
+                                   or getattr(viewer, 'show_wet_paint', False)):
             painter = QPainter(self)
             painter.setClipRegion(event.region())
             viewer.paint_dot_grid(painter)      # ∴ over the view, never in it
@@ -2214,16 +2217,11 @@ class ImageLabel(QLabel):
             gpu_action.toggled.connect(self.parent_viewer.toggle_gpu_canvas)
             menu.addAction(gpu_action)
 
-        # --- 🐧 Colours from ColorPenguin (its sync set to Rebelle) ---
-        if hasattr(self.parent_viewer, 'toggle_colour_sync'):
-            sync_action = QAction("🐧 Colours from ColorPenguin", self)
-            sync_action.setCheckable(True)
-            sync_action.setChecked(self.parent_viewer.colour_sync_enabled())
-            sync_action.setToolTip("ColorPenguin with its sync set to Rebelle sends the colour you "
-                                   "pick there to Ova Viewer as the brush colour")
-            sync_action.toggled.connect(self.parent_viewer.toggle_colour_sync)
-            menu.addAction(sync_action)
-            menu.addSeparator()
+        # --- 🎨 Real paint: 💧 drying, 🧵 canvas weave ---
+        if hasattr(self.parent_viewer, 'add_real_paint_menu'):
+            self.parent_viewer.add_real_paint_menu(menu)
+
+        menu.addSeparator()
 
         # --- View actions ---
         if self.parent_viewer.is_fullscreen:

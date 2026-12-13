@@ -29,7 +29,7 @@ _SLIDER_SECTION = {'smoothing': 'stroke', 'pressure_curve': 'stroke',
                    'spacing': 'stamps', 'angle': 'stamps', 'angle_jitter': 'stamps',
                    'scatter': 'stamps', 'size_jitter': 'stamps',
                    'hue_jitter': 'jitter', 'sat_jitter': 'jitter', 'val_jitter': 'jitter'}
-_TIP_PREFIXES = ('water_', 'soft_', 'spray_', 'hair_', 'rake_')
+_TIP_PREFIXES = ('water_', 'soft_', 'spray_', 'hair_', 'rake_', 'charcoal_', 'oil_')
 _MODE_PREFIXES = ('smear_', 'push_', 'noise_', 'distort_', 'fan_')
 
 
@@ -168,6 +168,27 @@ class BrushWindow(QWidget):
         ('water_paper', 'Paper', (0, 100), '%',
          "Watercolor: the paper's tooth, from fine (hot press) to coarse (rough). The "
          "paper is the same under every stroke, fixed to the picture"),
+        ('water_body', 'Body', (0, 100), '%',
+         "Watercolor: how much the pigment covers as well as glazes - 0 % a pure "
+         "transparent glaze (white and pale colours lay almost nothing, as in real "
+         "watercolour), higher the paint has body like gouache and white covers"),
+        ('charcoal_grain', 'Grain', (0, 100), '%',
+         "Charcoal: how much of the paper shows through - high, it catches only on the "
+         "paper's peaks (press harder to fill the valleys); low, a solid, smoother black"),
+        ('charcoal_stick', 'Stick', (0, 100), '%',
+         "Charcoal: 0 the point of the stick (a line), 100 its side dragged flat - a wide, "
+         "thin bar turned by the Angle (follow the stroke: across it)"),
+        ('charcoal_paper', 'Paper', (0, 100), '%',
+         "Charcoal: the paper's tooth, fine to coarse. The paper is fixed to the picture, the "
+         "same sheet as Watercolor's - every stroke catches on the same peaks"),
+        ('oil_wet', 'Wet', (0, 100), '%',
+         "Oil: how much the brush picks up the wet paint it crosses and carries it on - "
+         "wet into wet, colours mixing on the canvas. 0: clean paint each stroke"),
+        ('oil_streaks', 'Streaks', (0, 100), '%',
+         "Oil: how uneven the hairs are - bristle streaks combed into the paint"),
+        ('oil_flat', 'Flat', (0, 100), '%',
+         "Oil: 0 a round brush, 100 a flat one - a broad stroke, a thin line when dragged "
+         "edgeways"),
         ('soft_softness', 'Softness', (0, 100), '%',
          "Soft tip: how much of its radius fades out - 0 % a hard disc, 100 % all feather "
          "(an airbrush)"),
@@ -305,6 +326,7 @@ class BrushWindow(QWidget):
         mode_row.setContentsMargins(0, 0, 0, 0)
         self._mode = QComboBox()
         self._mode.addItem("🖍 Paint", 'paint')
+        self._mode.addItem("🔪 Palette knife", 'knife')
         self._mode.addItem("💧 Blend", 'blend')
         self._mode.addItem("👆 Smudge", 'smudge')
         self._mode.addItem("🕘 History", 'history')
@@ -817,7 +839,7 @@ class BrushWindow(QWidget):
     def _show_mix(self):
         mode = self._mode_value
         # What a mode does not use is not shown (it was greyed out, a row each)
-        self._set_shown('mix', self._mix_row, mode not in ('paint', 'erase', 'fan'))
+        self._set_shown('mix', self._mix_row, mode not in ('paint', 'knife', 'erase', 'fan'))
         self._set_shown('noise_kind', (self._noise_kind,), mode == 'noise')
         self._set_shown('distort_kind', (self._distort_kind,), mode == 'distort')
         self._set_shown('fan_kind', (self._fan_kind,), mode == 'fan')
@@ -825,7 +847,7 @@ class BrushWindow(QWidget):
             self._set_shown('sample', (self._sample,),
                             mode in ('blend', 'smudge', 'pick', 'smear', 'push', 'noise', 'distort'))
             self._set_shown('pigment', (self._pigment,), mode in ('blend', 'smudge', 'pick'))
-            self._set_shown('brush_blend', (self._brush_blend,), mode in ('paint', 'history'))
+            self._set_shown('brush_blend', (self._brush_blend,), mode in ('paint', 'knife', 'history'))
         self._mix_name.setText({'smudge': "Carry", 'history': "Tint", 'smear': "Drag",
                                 'push': "Strength", 'noise': "Amount",
                                 'distort': "Amount"}.get(mode, "Mix"))
@@ -932,6 +954,8 @@ class BrushWindow(QWidget):
                                   ('hair_', bool(path) and path.startswith(':hairs')),
                                   ('soft_', bool(path) and path.startswith(':soft')),
                                   ('water_', bool(path) and path.startswith(':water')),
+                                  ('charcoal_', bool(path) and path.startswith(':charcoal')),
+                                  ('oil_', bool(path) and path.startswith(':oil')),
                                   ('smear_', self._mode_value == 'smear'),
                                   ('push_', self._mode_value == 'push'),
                                   ('noise_', self._mode_value == 'noise'),

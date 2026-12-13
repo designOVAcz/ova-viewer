@@ -63,3 +63,6 @@ INTERNAL.md
 
 # Claude Code (agent worktrees, local settings)
 .claude/
+android/keystore.properties
+*.jks
+*.keystore

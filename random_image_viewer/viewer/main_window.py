@@ -56,6 +56,7 @@ from random_image_viewer.drawing.layers import Layer, BLEND_MODES, MARK_FIELDS
 from random_image_viewer.drawing import brushes
 from random_image_viewer.drawing import transform as mark_transform
 from random_image_viewer.viewer.mask_tool import MaskToolMixin
+from random_image_viewer.viewer.frame_tool import FrameToolMixin
 from random_image_viewer.widgets.brush_window import BrushWindow
 from random_image_viewer.services.frame_cache import FrameCache
 from random_image_viewer.widgets.image_label import ImageLabel
@@ -84,11 +85,13 @@ class Stroke(list):
     """
 
     __slots__ = ('thickness', 'color', 'texture', 'stamps', 'flat', 'render', 'history', 'erase',
-                 'pic_width', 'clip', 'gpu_render')
+                 'pic_width', 'clip', 'gpu_render', 'halo')
 
     def __init__(self, points=(), thickness=None, color=None, texture=None, stamps=None,
                  flat=False):
         super().__init__(points)
+        # 💦 its bleed into a wet canvas ({'image', 'corners'}), or None
+        self.halo = None
         # 🎮 its render came from the GPU brush (an erase one burns in from it too)
         self.gpu_render = False
         # A round-pen stroke's width in picture pixels as drawn (its layer's
@@ -199,6 +202,9 @@ class _SlideshowLine(QWidget):
         self._progress = progress
         self._px = -1
         self._on = True
+        self._label = None          # ⏳ the small "0:07 / 0:30" readout (see set_label)
+        self._total = None
+        self._text = None
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.hide()
         self._poll = QTimer(self)
@@ -209,6 +215,33 @@ class _SlideshowLine(QWidget):
         self._on = bool(on)
         self.wake()
 
+    def set_label(self, label, total):
+        """Keep *label* showing the time gone / *total*() seconds as the line
+        moves - its text changes once a second, hidden with the line."""
+        self._label, self._total = label, total
+        self._refresh()
+
+    @staticmethod
+    def _clock(seconds):
+        s = int(seconds)
+        m, s = divmod(s, 60)
+        return f"{m // 60}:{m % 60:02d}:{s:02d}" if m >= 60 else f"{m}:{s:02d}"
+
+    def _show_time(self, f):
+        label = self._label
+        if label is None:
+            return
+        total = self._total() if f is not None else None
+        text = (f"{self._clock(f * total)} / {self._clock(round(total))}"
+                if total else None)
+        if text != self._text:
+            self._text = text
+            if text is None:
+                label.hide()
+            else:
+                label.setText(text)
+                label.show()
+
     def wake(self):
         """A show started (or the line was turned on): follow it."""
         if self._on and not self._poll.isActive():
@@ -217,6 +250,7 @@ class _SlideshowLine(QWidget):
 
     def _refresh(self):
         f = self._progress() if self._on else None
+        self._show_time(f)
         if f is None or self._window.isMinimized():
             if self.isVisible():
                 self.hide()
@@ -678,6 +712,12 @@ class VideoControlsOverlay(QWidget):
         self._subs_btn.setCheckable(True)
         self._subs_btn.setFixedSize(28, 28)
         self._subs_btn.clicked.connect(self._on_subs_toggle)
+        # right-click: which subtitles - built into the video (an mkv's tracks)
+        # or the .srt / .vtt beside it
+        self._subs_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+        self._subs_btn.customContextMenuRequested.connect(
+            lambda pos: self._viewer and self._viewer.subtitle_track_menu(
+                self._subs_btn.mapToGlobal(pos)))
         ctrl_row.addWidget(self._subs_btn)
 
         self._dub_btn = QToolButton()
@@ -725,10 +765,7 @@ class VideoControlsOverlay(QWidget):
             self.update_autoplay_state(getattr(self._viewer, 'autoplay_next_enabled', False))
             self.update_loop_state(getattr(self._viewer, 'loop_media_enabled', False))
             self.update_dub_state(getattr(self._viewer, 'dub_audio_enabled', False))
-            self.update_subtitle_state(
-                bool(getattr(self._viewer, '_subtitle_cues', None)),
-                getattr(self._viewer, '_subtitles_enabled', True),
-                os.path.basename(getattr(self._viewer, '_subtitle_path', '') or '') or None)
+            self._viewer._sync_subtitle_button()
         self._play_btn.setText("\u23f8")
         self._time_label.setText("0:00 / 0:00")
         self._seek_slider.setRange(0, 0)
@@ -776,26 +813,30 @@ class VideoControlsOverlay(QWidget):
         self._autoplay_btn.setChecked(bool(enabled))
         self._autoplay_btn.blockSignals(False)
 
-    def update_subtitle_state(self, available, enabled, name=None):
+    def update_subtitle_state(self, available, enabled, name=None, choices=0):
         """Mirror subtitle availability and on/off state.
 
-        A video with no sibling .srt / .vtt greys the button out rather than hiding
-        it, so the control does not jump around between clips.
+        A video with no subtitles greys the button out rather than hiding
+        it, so the control does not jump around between clips. *choices*:
+        how many subtitles there are to choose from (right-click).
         """
-        self._subs_btn.setEnabled(bool(available))
+        self._subs_btn.setEnabled(bool(available) or choices > 0)
         self._subs_btn.blockSignals(True)
         self._subs_btn.setChecked(bool(available) and bool(enabled))
         self._subs_btn.blockSignals(False)
+        more = " - right-click: choose" if choices > 1 else ""
         if not available:
-            self._subs_btn.setToolTip("Subtitles: no matching .srt or .vtt beside this video")
+            self._subs_btn.setToolTip(
+                "Subtitles: off - right-click: choose" if choices
+                else "Subtitles: none (no .srt / .vtt beside this video, none built in)")
         elif enabled:
             self._subs_btn.setToolTip(
-                f"Subtitles: showing {name} (click to hide)" if name
-                else "Subtitles: on (click to hide)")
+                (f"Subtitles: showing {name} (click to hide)" if name
+                 else "Subtitles: on (click to hide)") + more)
         else:
             self._subs_btn.setToolTip(
-                f"Subtitles: {name} hidden (click to show)" if name
-                else "Subtitles: off (click to show)")
+                (f"Subtitles: {name} hidden (click to show)" if name
+                 else "Subtitles: off (click to show)") + more)
 
     def update_dub_state(self, enabled, detail=None):
         """Mirror the toolbar's dub-audio toggle; *detail* names the track."""
@@ -983,7 +1024,7 @@ class VideoControlsOverlay(QWidget):
         super().leaveEvent(event)
 
 
-class RandomImageViewer(MaskToolMixin, QMainWindow):
+class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
     # Small toolbar spin boxes: hide the arrow buttons so the number shows.
     _SPIN_NO_ARROWS = "QSpinBox::up-button, QSpinBox::down-button { width: 0px; border: none; }"
 
@@ -1325,6 +1366,20 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
         painter.setOpacity(1.0)
         painter.drawPixmap(0, 0, view)
+        # the guides over it again: the clean picture covered them too - a guide
+        # drawn on the picture showed on the canvas (its copy) but was gone from
+        # the picture itself (◧✨← and ◧🔒; the user). Guides are no marks of
+        # the picture's, they are for measuring against it.
+        if getattr(self, 'lines_visible', True):
+            guides = [(kind, mark) for layer in self.layers if layer.visible
+                      for kind, mark in self._ordered_marks(layer) if self._is_guide(kind, mark)]
+            if guides:
+                try:
+                    label = self.image_label
+                    self._paint_layer_marks(painter, guides, label.width(), label.height(),
+                                            *self._fx_view_params())
+                except Exception as e:
+                    print(f"◧ guides over the clean picture: {e}")
         painter.restore()
 
     def _apply_fixed_overlays_to_pixmap(self, pixmap):
@@ -1522,7 +1577,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             erasing = layer is self.active_layer and self.current_erase_stroke
             rubbing = (self._live_rub_image(painter.device()) if on_screen
                        and layer is self.active_layer else None)
-            if not on_screen and layer.is_plain() and not erasing:
+            if not on_screen and layer.is_plain() and not erasing and not self._tooth_on():
                 self._paint_layer_marks(painter, self._ordered_marks(layer), *view)
                 continue
             device = painter.device()
@@ -1565,6 +1620,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             elif layer.impasto and not erasing and rubbing is None:
                 # ⛰ Lit as relief (cached; erasing shows it flat until done).
                 image = self._impasto_layer(layer, image, view, painter.worldTransform())
+            if not on_screen:
+                # 🧵 for a file: thin paint on the threads, at the file's size
+                # (on screen _layer_image has done it)
+                image = self._tooth_device(image, self._layer_view_transform(view) * painter.worldTransform())
             painter.save()
             painter.resetTransform()
             painter.setOpacity(layer.opacity / 100)
@@ -2407,13 +2466,89 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     _HEIGHT_COAT = 0.30         # shapes, lines, the round pen: a thin coat
     _HEIGHT_LEVEL = 0.65        # a stroke wipes this much of the relief under it first
 
-    def _height_stamps(self, stamps):
+    _HEIGHT_PRESS = 0.55        # ⛰ a light touch lays this much thinner than a firm one
+
+    _KNIFE_THICK = 1.6          # 🔪 a knife lays its paint thicker than a brush
+    _KNIFE_LIP = 0.55           # 🔪 the paint heaped where the knife lifted: this much higher
+    _KNIFE_LIP_SHARE = 0.05     # ... over the last this share of the stroke (its start: half)
+
+    def _height_stamps(self, stamps, knife=False):
         n = len(stamps)
         out = []
+        if knife:
+            # 🔪 a knife lays its paint evenly (no brush running dry) and leaves
+            # a lip of it where it set down and, higher, where it lifted off
+            for i, s in enumerate(stamps):
+                u = i / max(1, n - 1)
+                lip = (1.0 + self._KNIFE_LIP * math.exp(-((1.0 - u) / self._KNIFE_LIP_SHARE) ** 2)
+                       + 0.5 * self._KNIFE_LIP * math.exp(-(u / (0.5 * self._KNIFE_LIP_SHARE)) ** 2))
+                out.append((s[0], s[1], s[2], s[3], min(1.0, s[4] * self._HEIGHT_STROKE * self._KNIFE_THICK * lip), 0xFFFFFF)
+                           + tuple(s[6:]))
+            return out
+        # ⛰ pressed harder, more paint: the pen's pressure where the stamp
+        # keeps it (bristles), else what it made of the size (Pressure: size)
+        # - a stroke of one size throughout counts as pressed evenly
+        sizes = [s[2] for s in stamps]
+        biggest = max(sizes) if sizes else 0.0
+        by_size = biggest > 0.0 and min(sizes) < biggest * 0.95
         for i, s in enumerate(stamps):
             load = 1.0 - self._HEIGHT_DRY * (i / max(1, n - 1)) ** 1.2
+            if len(s) > 6 and isinstance(s[6], (int, float)):
+                press = max(0.0, min(1.0, float(s[6])))
+            elif by_size:
+                press = s[2] / biggest
+            else:
+                press = 1.0
+            load *= 1.0 - self._HEIGHT_PRESS * (1.0 - press)
             out.append((s[0], s[1], s[2], s[3], s[4] * self._HEIGHT_STROKE * load, 0xFFFFFF) + tuple(s[6:]))
         return out
+
+    def _lay_height_once(self, painter, texture, stamps, tview, canvas_width, canvas_height, flat):
+        """⛰ A textured stroke's thickness (*stamps*, see _height_stamps) laid
+        into a scratch once, then: out of the map under it (levelled), and
+        over it. False when it cannot (nothing on the device): lay it the
+        old way."""
+        try:
+            device = painter.device()
+            world = painter.worldTransform()
+            view = tview * world
+            box = brushes._stamps_box(stamps, view, math.sqrt(abs(view.determinant())) or 1.0).intersected(
+                QRect(0, 0, device.width(), device.height()))
+            if box.isEmpty():
+                return True             # (off the map: nothing to lay)
+            scratch = QImage(box.size(), QImage.Format_RGBA64_Premultiplied)
+            scratch.fill(Qt.transparent)
+            sp = QPainter(scratch)
+            sp.setWorldTransform(world * QTransform.fromTranslate(-box.x(), -box.y()))
+            brushes.paint_stamps(sp, texture, stamps, tview, (canvas_width, canvas_height), flat=flat)
+            sp.end()
+            painter.save()
+            painter.resetTransform()
+            painter.setCompositionMode(QPainter.CompositionMode_DestinationOut)
+            painter.setOpacity(min(1.0, self._HEIGHT_LEVEL / self._HEIGHT_STROKE))
+            painter.drawImage(box.topLeft(), scratch)
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            painter.setOpacity(1.0)
+            painter.drawImage(box.topLeft(), scratch)
+            painter.restore()
+            return True
+        except Exception as e:
+            print(f"⛰ height in one pass failed, in two: {e!r}")
+            return False
+
+    @staticmethod
+    def _corners_moved(then, now):
+        """The picture transform taking an image mark's corners *then* (top-left,
+        top-right, bottom-left) to *now*; None when it cannot."""
+        try:
+            def frame(c):
+                (x0, y0), (x1, y1), (x2, y2) = [(float(p[0]), float(p[1])) if not isinstance(p, QPointF)
+                                                 else (p.x(), p.y()) for p in c[:3]]
+                return QTransform(x1 - x0, y1 - y0, x2 - x0, y2 - y0, x0, y0)
+            back, ok = frame(then).inverted()
+            return back * frame(now) if ok else None
+        except Exception:
+            return None
 
     def _paint_height_marks(self, painter, marks, view):
         """Lay *marks*' thickness onto *painter* (a thickness map, see above)."""
@@ -2441,6 +2576,20 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     # new paint levels what is under it: where it covers, most
                     # of the old relief goes first (laid only over, the grooves
                     # of every stroke beneath showed through at full depth)
+                    # The stroke's thickness laid once, into a scratch the size
+                    # of its box, and used twice: taken out of what is there
+                    # (levelling), then laid over it. Laid twice, a hair stroke
+                    # cost two bristle passes (~150-200 ms each at the pen-up).
+                    # Levelling goes with the thickness (a light, thin touch
+                    # levels less), _HEIGHT_LEVEL / _HEIGHT_STROKE where full.
+                    knife = getattr(mark, 'texture', '') == brushes.KNIFE
+                    if knife:
+                        # 🔪 the knife's paint: ridges along both sides, the middle scraped low
+                        texture = brushes.load_texture(brushes.KNIFE_RELIEF) or texture
+                    hs = self._height_stamps(mark.stamps, knife=knife)
+                    if self._lay_height_once(painter, texture, hs, tview, canvas_width, canvas_height,
+                                             getattr(mark, 'flat', False)):
+                        continue
                     level = [(s[0], s[1], s[2], s[3], s[4] * self._HEIGHT_LEVEL, 0xFFFFFF) + tuple(s[6:])
                              for s in mark.stamps]
                     painter.save()
@@ -2448,9 +2597,24 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     brushes.paint_stamps(painter, texture, level, tview, (canvas_width, canvas_height),
                                          flat=getattr(mark, 'flat', False))
                     painter.restore()
-                    brushes.paint_stamps(painter, texture, self._height_stamps(mark.stamps), tview,
+                    brushes.paint_stamps(painter, texture, hs, tview,
                                          (canvas_width, canvas_height), flat=getattr(mark, 'flat', False))
                     continue
+            relief = mark.get('relief') if kind == 'image' and isinstance(mark, dict) else None
+            if relief and relief.get('stamps') and mark.get('cut') is None:
+                # 🖍 a brush blend stroke, kept as pixels: its relief from the
+                # brush it was laid with (see _bake_brush_blend), moved as the
+                # mark was since (its corners then -> now)
+                texture = brushes.load_texture(relief.get('fill_tip'))
+                moved = self._corners_moved(relief.get('corners'), mark.get('corners'))
+                if texture is not None and moved is not None:
+                    knife = relief.get('fill_tip') == brushes.KNIFE
+                    if knife:
+                        texture = brushes.load_texture(brushes.KNIFE_RELIEF) or texture
+                    hs = self._height_stamps(relief['stamps'], knife=knife)
+                    if self._lay_height_once(painter, texture, hs, moved * tview, canvas_width,
+                                             canvas_height, relief.get('flat', False)):
+                        continue
             # anything else: its coverage, as a thin coat
             b = mark_transform.bounds([(kind, mark)])
             if b.isEmpty():
@@ -2775,6 +2939,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         canvas, rect, k = self._layer_canvas(layer, paint)
         lit = bool(layer.impasto) and not raw
         source = self._canvas_lit(layer, canvas, k) if lit else canvas
+        if not raw:
+            source = self._canvas_tooth(layer, source, rect, k)     # 🧵 thin paint on the threads
         out = QImage(device.width(), device.height(), QImage.Format_ARGB32_Premultiplied)
         out.fill(Qt.transparent)
         p = QPainter(out)
@@ -3102,6 +3268,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                         line_(painter, mark.get('color') or self.line_color)
 
             elif kind == 'free_stroke':
+                if getattr(mark, 'stamps', None) and getattr(mark, 'halo', None):
+                    # 💦 its bleed into the wet canvas, under it
+                    self._paint_snapshot(painter, mark.halo, to_display, unrot_w, unrot_h)
                 if getattr(mark, 'stamps', None):
                     view = self._picture_to_display(to_display, unrot_w, unrot_h)
                     render = getattr(mark, 'render', None)
@@ -3173,7 +3342,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         Paint - or None: they lay their colour. (A tick box could switch
         this off: lost unseen, Push then drew plain rectangles.)"""
         mode = self.brush_settings.get('mode', 'paint')
-        return mode if mode != 'paint' and mode in brushes.MODES else None
+        return mode if mode not in ('paint', 'knife') and mode in brushes.MODES else None
 
     def _brush_along(self, path, clip=None, report=None):
         """Run the brush (its mode, tip, size) along *path* (picture points)
@@ -3885,6 +4054,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.canvas_color = QColor(self._settings.value("canvas_color", "#000000"))
         if not self.canvas_color.isValid():
             self.canvas_color = QColor(Qt.black)
+        # 🎨 the canvas sheet's colour (the grey under the 🧵 weave: Studio, a sketch, a
+        # Canvas layer) - see set_sheet_color; the class's _CANVAS_FILL is the default
+        sheet = QColor(self._settings.value("sheet_color", "") or "")
+        if sheet.isValid():
+            self._CANVAS_FILL = (sheet.red(), sheet.green(), sheet.blue())
         # ▦ the background see-through: a checkerboard on screen, nothing in a file
         self.canvas_clear = self._settings.value("canvas_clear", False, type=bool)
         self._canvas_popup = None
@@ -3976,15 +4150,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                                    if os.path.isfile(p)]
         except (TypeError, ValueError):
             self.brush_textures = []
-        if (self.brush_settings['texture'] and self.brush_settings['texture'] not in (brushes.BRISTLES, brushes.DUST, brushes.SPRAY, brushes.RAKE, brushes.SOFT, brushes.HAIRS, brushes.WATER)
+        if (self.brush_settings['texture'] and self.brush_settings['texture'] not in (brushes.BRISTLES, brushes.DUST, brushes.SPRAY, brushes.RAKE, brushes.SOFT, brushes.HAIRS, brushes.WATER,
+                                                                                   brushes.KNIFE, brushes.CHARCOAL, brushes.OIL)
                 and not os.path.isfile(self.brush_settings['texture'])):
             self.brush_settings['texture'] = ''
         self._brush_window = None
         self._brush_window_pos = None
-        # 🐧 ColorPenguin sends the colour picked there (Rebelle's WebSocket
-        # port); started after the window is up, see _start_colour_sync.
-        self._colour_sync = None
-        QTimer.singleShot(1500, self._start_colour_sync)
         # Floating panels hide while another program is in front (see _on_app_state).
         self._panels_hidden_for_away = []
         QApplication.instance().applicationStateChanged.connect(self._on_app_state)
@@ -4150,6 +4321,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self._subtitle_starts = []           # cached start times for bisect lookup
         self._subtitle_path = None           # loaded .srt / .vtt path (or None)
         self._current_subtitle_text = ""     # cue text at the current position
+        self._sidecar_subs = None            # (cues, starts, path) of the .srt / .vtt beside it
+        self._embedded_subs = []             # names of the video's own subtitle tracks (an mkv's)
+        self._embedded_sub = -1              # the one showing, -1 none
         self._video_last_scaled = None       # last scaled frame (pre-subtitle) for redraw
 
         self.timer_interval = 5  # seconds
@@ -4386,6 +4560,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
         self.status = QStatusBar()
         self.setStatusBar(self.status)
+        # Right-click the status bar: every panel and window, to open or put away
+        self.status.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.status.customContextMenuRequested.connect(
+            lambda pos: self.show_panels_menu(self.status.mapToGlobal(pos)))
         # The size grip reserves a bottom-right corner that nudges permanent
         # widgets upward; disabling it lets them sit vertically centered.
         self.status.setSizeGripEnabled(False)
@@ -4411,12 +4589,21 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.zoom_label.setStyleSheet("QLabel { color: #b8bcc0; font-size: 10px; min-width: 38px; }")
         zoom_row.addWidget(self.zoom_label)
         self.status.addWidget(zoom_box)
+        # ⏳ the slideshow's time, as small as the zoom readout and right after
+        # it: elapsed / interval (kept in step by the time line, see _SlideshowLine)
+        self.slideshow_time_label = QLabel()
+        self.slideshow_time_label.setStyleSheet(
+            "QLabel { color: #c9b45a; font-size: 10px; padding: 0 6px 0 2px; }")
+        self.slideshow_time_label.setToolTip("⏳ Slideshow: time on this picture / the interval")
+        self.slideshow_time_label.hide()
+        self.status.addWidget(self.slideshow_time_label)
         self._status_text = QLabel("")
         self._status_text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.status.addWidget(self._status_text, 1)
         self._busy_line = _BusyLine(self.status)
         self._slideshow_line = _SlideshowLine(self, self.status, self._slideshow_progress)
         self._slideshow_line.set_enabled(self._settings.value("slideshow_line", True, type=bool))
+        self._slideshow_line.set_label(self.slideshow_time_label, self._slideshow_total)
         self._status_timer = QTimer(self)
         self._status_timer.setSingleShot(True)
         self._status_timer.timeout.connect(self._status_text.clear)
@@ -4661,9 +4848,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.delete_shortcut = QShortcut("Delete", self)
         self.delete_shortcut.activated.connect(self.delete_current_file)
 
-        # F8: the colour under the mouse, anywhere on screen, becomes the brush
-        # colour - how ColorPenguin's KB sync hands its colours over (it
-        # brings this window up and presses the key over its own swatch).
+        # F8: the colour under the mouse, anywhere on screen (other programs
+        # too), becomes the brush colour.
         self.screen_pick_shortcut = QShortcut("F8", self)
         self.screen_pick_shortcut.setContext(Qt.ApplicationShortcut)
         self.screen_pick_shortcut.activated.connect(self.pick_colour_under_mouse)
@@ -4685,7 +4871,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         # Brush mode: 1 Paint, 2 Blend, 3 Smudge, 4 History, 5 Pick blend, 6 Erase, 7 Smear, 8 Push,
         # 9 Noise, 0 Distort (🪭 Fan, the 11th, has no key: 1 is Paint's)
         self._mode_shortcuts = []
-        for i, mode in enumerate(brushes.MODES[:10], 1):
+        # (🔪 Knife, second in the list, has no number: the keys stay as they were)
+        for i, mode in enumerate([m for m in brushes.MODES if m != 'knife'][:10], 1):
             sc = QShortcut(str(i % 10), self)
             sc.activated.connect(lambda m=mode: self.set_brush_mode(m))
             self._mode_shortcuts.append(sc)
@@ -4713,6 +4900,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         # 👁 H: the selected layer hidden / shown, as its eye in 📚 Layers
         self.h_shortcut = QShortcut("H", self)
         self.h_shortcut.activated.connect(self.toggle_active_layer_visible)
+        # 👁 Shift+H: all layers hidden / the same ones shown again
+        self.all_layers_shortcut = QShortcut("Shift+H", self)
+        self.all_layers_shortcut.activated.connect(self.toggle_all_layers_visible)
 
         self.c_shortcut = QShortcut("C", self)
         self.c_shortcut.activated.connect(lambda: self.crop_btn.toggle())
@@ -4843,6 +5033,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.polygon_fill_btn = QToolButton(); self.polygon_fill_btn.setText("\u2b21"); self.polygon_fill_btn.setToolTip("Polygon Fill: click to place corners joined by straight edges \u2014 double-click, Enter or click the first corner to fill; Backspace removes the last corner, Esc cancels"); self.polygon_fill_btn.setCheckable(True); self.polygon_fill_btn.setFixedSize(24,24); self.polygon_fill_btn.toggled.connect(lambda c: self.toggle_fill_tool('polygon', c)); toolbar.addWidget(self.polygon_fill_btn)
         add_spacer(2)
         self.rect_fill_btn = QToolButton(); self.rect_fill_btn.setText("■"); self.rect_fill_btn.setToolTip("Rectangle Fill: drag out a filled rectangle — hold Shift for a square"); self.rect_fill_btn.setCheckable(True); self.rect_fill_btn.setFixedSize(24,24); self.rect_fill_btn.toggled.connect(lambda c: self.toggle_fill_tool('rect', c)); toolbar.addWidget(self.rect_fill_btn)
+        self.frame_fill_btn = QToolButton(); self.frame_fill_btn.setText("▣")
+        self.frame_fill_btn.setToolTip("Frame: click for a frame of the set size, drag for any size - its size, line width (1 px up) and look (line / brush) in its panel; ⊞ fills the sheet with frames for thumbnails")
+        self.frame_fill_btn.setCheckable(True); self.frame_fill_btn.setFixedSize(24, 24)
+        self.frame_fill_btn.toggled.connect(lambda c: self.toggle_fill_tool('frame', c)); toolbar.addWidget(self.frame_fill_btn)
         add_spacer(2)
         self.ellipse_fill_btn = QToolButton(); self.ellipse_fill_btn.setText("●"); self.ellipse_fill_btn.setToolTip("Ellipse Fill: drag out a filled ellipse — hold Shift for a circle"); self.ellipse_fill_btn.setCheckable(True); self.ellipse_fill_btn.setFixedSize(24,24); self.ellipse_fill_btn.toggled.connect(lambda c: self.toggle_fill_tool('ellipse', c)); toolbar.addWidget(self.ellipse_fill_btn)
         add_spacer(2)
@@ -4875,6 +5069,15 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                                       "layer of their own. For taking a background away")
         self.mask_tool_btn.setCheckable(True); self.mask_tool_btn.setFixedSize(24, 24)
         self.mask_tool_btn.toggled.connect(self.toggle_mask_tool); toolbar.addWidget(self.mask_tool_btn)
+        # 🧴 Real paint: drying, paint load, the knife, mixing, the canvas - a panel
+        # (a tube of paint: 🎨 was taken twice in DRAW already, the palette buttons)
+        self.real_paint_btn = QToolButton(); self.real_paint_btn.setText("🧴")
+        self.real_paint_btn.setToolTip("🧴 Real paint: paint that dries, a brush that runs out, "
+                                       "🔪 the palette knife, a mixing palette and a real canvas "
+                                       "under it all - a panel of switches to play with")
+        self.real_paint_btn.setCheckable(True); self.real_paint_btn.setFixedSize(24, 24)
+        self.real_paint_btn.toggled.connect(lambda on: self.toggle_real_paint_panel(on))
+        toolbar.addWidget(self.real_paint_btn)
         add_spacer(2)
         # Matches the brush range: erasing a 400px stroke with a 30px eraser is hopeless.
         self.eraser_size_spin = QSpinBox(); self.eraser_size_spin.setRange(1,400); self.eraser_size_spin.setValue(self.eraser_size); self.eraser_size_spin.setSuffix("px"); self.eraser_size_spin.setStyleSheet(self._SPIN_NO_ARROWS); self.eraser_size_spin.setAlignment(Qt.AlignCenter); self.eraser_size_spin.setFixedHeight(24); self.eraser_size_spin.setFixedWidth(58); self.eraser_size_spin.setToolTip("Eraser size (1-400px)"); self.eraser_size_spin.valueChanged.connect(self.update_eraser_size); toolbar.addWidget(self.eraser_size_spin)
@@ -4894,8 +5097,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         add_spacer(2)
         self.grid_tool_btn = QToolButton()
         self.grid_tool_btn.setIcon(self._create_overlay_icon('grid'))
-        self.grid_tool_btn.setToolTip("▦ Grids: composition grids - thirds, golden section and spiral, "
-                                      "armature, dynamic symmetry ... any number at once.\n"
+        self.grid_tool_btn.setToolTip("▦ Grids on / off: on shows the grids and opens the palette to pick "
+                                      "them (thirds, golden section and spiral, armature, dynamic symmetry "
+                                      "... any number at once); off hides them and the palette - your "
+                                      "picks are kept for next time.\n"
                                       "Right-click: grids off, ∴ dot grid and its spacing")
         self.grid_tool_btn.setCheckable(True)
         self.grid_tool_btn.setFixedSize(24, 24)
@@ -5347,7 +5552,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 'line_tool_btn', 'hline_tool_btn', 'free_line_tool_btn', 'polyline_btn',
                 '__sep__',
                 'lasso_fill_btn', 'polygon_fill_btn',
-                'rect_fill_btn', 'ellipse_fill_btn', 'triangle_fill_btn', 'gradient_fill_btn',
+                'rect_fill_btn', 'frame_fill_btn', 'ellipse_fill_btn', 'triangle_fill_btn',
+                'gradient_fill_btn',
                 '__sep__',
                 'line_color_btn', '__quick_colors__',
                 'palette_extract_btn', 'palette_clear_btn',
@@ -5356,7 +5562,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 '__sep__',
                 # ⌫ is the brush in 🧽 Erase mode (its size is the brush size),
                 # so the old eraser's own size box is not placed.
-                'eraser_tool_btn', 'select_tool_btn', 'mask_tool_btn',
+                'eraser_tool_btn', 'select_tool_btn', 'mask_tool_btn', 'real_paint_btn',
                 'undo_line_btn', 'redo_line_btn', 'clear_lines_btn',
                 '__sep__',
                 'crosshair_tool_btn', 'grid_tool_btn', 'cross_grid_btn',
@@ -5637,6 +5843,68 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 p.raise_()
         self._refresh_context_panel()
 
+    def show_panels_menu(self, global_pos):
+        """Right-click on the status bar: every panel to show or put away -
+        the toolbar panels one by one, and the windows (🎨 Real paint, the
+        mixing palette, 🖌 Brush, 📚 Layers ...), each through its own switch
+        so its button stays in step. A tool you cannot find is here."""
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        head = menu.addAction("Panels")
+        head.setEnabled(False)
+        panels = getattr(self, '_panel_by_key', {}) or {}
+        for key, panel in panels.items():
+            act = menu.addAction(key.title())
+            act.setCheckable(True)
+            act.setChecked(panel.isVisible())
+            act.setToolTip(f"The {key} panel of tools: shown or hidden (this session)")
+
+            def flip(on, p=panel):
+                p.setVisible(on)
+                if on:
+                    p.raise_()
+                    p.clamp_into_parent()
+            act.toggled.connect(flip)
+        every = menu.addAction("▣ Show all panels")
+        every.triggered.connect(lambda: self.set_panels_visible(True))
+        menu.addSeparator()
+        head = menu.addAction("Windows")
+        head.setEnabled(False)
+
+        def window(label, shown, toggle, tip):
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(bool(shown))
+            act.setToolTip(tip)
+            act.toggled.connect(toggle)
+
+        rp = self.__dict__.get('_real_paint_window')
+        window("🧴 Real paint (drying, knife, mixing, canvas)", rp is not None and rp.isVisible(),
+               lambda on: self.toggle_real_paint_panel(on),
+               "Paint that dries, a brush that runs out, the palette knife, a mixing palette and "
+               "real canvas textures")
+        mp = self.__dict__.get('_mixing_palette')
+        window("🎨 Mixing palette", mp is not None and mp.isVisible(),
+               lambda on: self.toggle_mixing_palette(on), "Mix colours like paint before painting")
+        for attr, label, tip in (('brush_texture_btn', "🖌 Brush", "The brush's tip, mode and settings"),
+                                 ('layers_btn', "📚 Layers", "Layers: opacity, blend, impasto ..."),
+                                 ('curves_btn', "📈 Curves", "RGB levels")):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                window(label, btn.isChecked(), lambda on, b=btn: b.setChecked(on), tip)
+        gw = self.__dict__.get('_grids_window')
+        window("▦ Grids", gw is not None and gw.isVisible(),
+               lambda on: self.toggle_grid_overlay() if on != bool(gw is not None and gw.isVisible()) else None,
+               "Composition grids: thirds, golden section, spiral ...")
+        window("🟥 Colour swatch", self.colour_swatch_shown(), lambda on: self.toggle_colour_swatch(on),
+               "The brush colour as a big floating square")
+        menu.addSeparator()
+        reset = menu.addAction("↺ Reset the panels' layout")
+        reset.triggered.connect(self._reset_panel_layout)
+        menu.popup(global_pos)
+        self._panels_menu = menu        # (kept while it is up)
+
     def _floating_windows(self):
         """The panels in windows of their own: 🎨 Color, 🖌 Brush, 📚 Layers,
         💉 Palette, the effect panels, curves, the colour swatch and the
@@ -5644,7 +5912,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         found = list(self._dock_windows().values())
         found += list((getattr(self, '_effect_windows', None) or {}).values())
         for attr in ('_curves_window', '_colour_swatch', '_canvas_popup', '_gradient_popup',
-                     '_type_filter_window', '_toon_gallery'):
+                     '_type_filter_window', '_toon_gallery', '_real_paint_window', '_mixing_palette'):
             win = self.__dict__.get(attr) or getattr(self, attr, None)
             if win is not None:
                 found.append(win)
@@ -6323,6 +6591,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self._subtitle_starts = []
         self._subtitle_path = None
         self._current_subtitle_text = ""
+        self._sidecar_subs = None
+        self._embedded_subs = []
+        self._embedded_sub = -1
         self._video_last_scaled = None
         if hasattr(self, '_video_controls_widget'):
             self._video_controls_widget.hide()
@@ -6360,6 +6631,13 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     player.mediaStatusChanged.connect(self._on_video_media_status)
                     player.errorOccurred.connect(
                         lambda _err, msg, p=img_path: self._on_video_error(p, msg))
+                    # 💬 subtitles built into the video (an mkv's tracks)
+                    player.tracksChanged.connect(
+                        lambda pl=player: self._on_video_tracks_changed(pl))
+                    sink = getattr(self.image_label, '_video_sink', None)
+                    if sink is not None:
+                        sink.subtitleTextChanged.connect(
+                            lambda text, pl=player: self._on_embedded_subtitle(pl, text))
                     # ⏯ where it was left last time: back there once it loads
                     self._resume_from_last(img_path, player)
                 except RuntimeError:
@@ -6605,14 +6883,136 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     self._subtitle_cues = cues
                     self._subtitle_starts = [c[0] for c in cues]
                     self._subtitle_path = srt_path
+                    self._sidecar_subs = (cues, self._subtitle_starts, srt_path)
                     self.status.showMessage(
                         f"Subtitles loaded: {os.path.basename(srt_path)}", 3000)
         except Exception as e:
             print(f"subtitle load error: {e}")
-        if hasattr(self, '_video_overlay'):
-            self._video_overlay.update_subtitle_state(
-                bool(self._subtitle_cues), self._subtitles_enabled,
-                os.path.basename(self._subtitle_path or '') or None)
+        self._embedded_subs = []
+        self._embedded_sub = -1
+        self._sync_subtitle_button()
+
+    # -- 💬 subtitles built into the video ------------------------------------
+    #
+    # An mkv (mp4, webm ...) can carry its own subtitle tracks. Qt's player
+    # reads text ones (SRT, ASS, WebVTT, mov_text) and hands the line due as
+    # the video plays (QVideoSink.subtitleTextChanged); picture subtitles
+    # (Blu-ray PGS, DVD VobSub) it does not decode. A track can only be
+    # chosen once the player has read the file (tracksChanged) - set before,
+    # it is forgotten. A .srt / .vtt beside the video still wins; right-click
+    # 💬 picks another (the choice's language is remembered).
+
+    def _on_video_tracks_changed(self, player):
+        if player is not getattr(self.image_label, '_media_player', None):
+            return          # (a video already left)
+        names = []
+        for i, meta in enumerate(player.subtitleTracks()):
+            from PySide6.QtMultimedia import QMediaMetaData
+            title = (meta.stringValue(QMediaMetaData.Title) or '').strip()
+            lang = (meta.stringValue(QMediaMetaData.Language) or '').strip()
+            if not title or title == lang:
+                name = lang
+            else:
+                name = f"{lang} - {title}" if lang else title
+            names.append(name or f"Track {i + 1}")
+        self._embedded_subs = names
+        if names and self._embedded_sub < 0 and not self._subtitle_cues:
+            want = str(self._settings.value("subtitle_language", "") or "")
+            pick = next((i for i, n in enumerate(names) if want and n.startswith(want)), 0)
+            self._choose_embedded_subtitle(pick, remember=False)
+        self._sync_subtitle_button()
+
+    @staticmethod
+    def _clean_subtitle(text):
+        """An embedded subtitle's line as plain text: ASS override tags
+        ({\\an8} ...) and HTML-ish ones (<i>) gone, ASS line breaks made real."""
+        import re
+        text = re.sub(r"\{[^}]*\}", "", text or "")
+        text = text.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+        text = re.sub(r"</?[a-zA-Z][^>]*>", "", text)
+        return "\n".join(line.strip() for line in text.strip().splitlines() if line.strip())
+
+    def _on_embedded_subtitle(self, player, text):
+        if player is not getattr(self.image_label, '_media_player', None) or self._embedded_sub < 0:
+            return
+        text = self._clean_subtitle(text)
+        if text != self._current_subtitle_text:
+            self._current_subtitle_text = text
+            self._redraw_video_subtitle()
+
+    def _choose_embedded_subtitle(self, index, remember=True):
+        """Show the video's own subtitle track *index* (-1: none of them)."""
+        player = getattr(self.image_label, '_media_player', None)
+        if player is None:
+            return
+        self._embedded_sub = index
+        if index >= 0:
+            # its own lines instead of the file beside it
+            self._subtitle_cues, self._subtitle_starts, self._subtitle_path = [], [], None
+            if remember and index < len(self._embedded_subs):
+                self._settings.setValue("subtitle_language", self._embedded_subs[index].split(" - ")[0])
+        self._current_subtitle_text = ""
+        try:
+            player.setActiveSubtitleTrack(index)
+        except RuntimeError:
+            return
+        self._redraw_video_subtitle()
+
+    def _choose_sidecar_subtitle(self):
+        """Back to the .srt / .vtt beside the video."""
+        if not self._sidecar_subs:
+            return
+        self._choose_embedded_subtitle(-1, remember=False)
+        cues, starts, path = self._sidecar_subs
+        self._subtitle_cues, self._subtitle_starts, self._subtitle_path = cues, starts, path
+        player = getattr(self.image_label, '_media_player', None)
+        if player is not None:
+            self._current_subtitle_text = self._lookup_subtitle(player.position())
+        self._redraw_video_subtitle()
+
+    def _subtitle_name(self):
+        if self._subtitle_cues:
+            return os.path.basename(self._subtitle_path or '') or None
+        if 0 <= self._embedded_sub < len(self._embedded_subs):
+            return f"{self._embedded_subs[self._embedded_sub]} (built in)"
+        return None
+
+    def _sync_subtitle_button(self):
+        if not hasattr(self, '_video_overlay'):
+            return
+        available = bool(self._subtitle_cues) or self._embedded_sub >= 0
+        choices = len(self._embedded_subs) + (1 if self._sidecar_subs else 0)
+        self._video_overlay.update_subtitle_state(available, self._subtitles_enabled,
+                                                  self._subtitle_name(), choices)
+
+    def subtitle_track_menu(self, at):
+        """💬 right-click: which subtitles - the video's own tracks, the
+        file beside it, or none."""
+        if not getattr(self, '_video_playing', False):
+            return
+        menu = QMenu(self)
+        group = []
+        if self._sidecar_subs:
+            a = menu.addAction(f"📄 {os.path.basename(self._sidecar_subs[2])}")
+            a.setCheckable(True)
+            a.setChecked(bool(self._subtitle_cues))
+            a.triggered.connect(lambda: (self._choose_sidecar_subtitle(), self.toggle_subtitles(True)))
+            group.append(a)
+        for i, name in enumerate(self._embedded_subs):
+            a = menu.addAction(f"💬 {name}")
+            a.setCheckable(True)
+            a.setChecked(i == self._embedded_sub)
+            a.triggered.connect(lambda _c=False, n=i: (self._choose_embedded_subtitle(n),
+                                                       self.toggle_subtitles(True)))
+            group.append(a)
+        if not group:
+            a = menu.addAction("No subtitles in or beside this video")
+            a.setEnabled(False)
+        else:
+            menu.addSeparator()
+            a = menu.addAction("Off")
+            a.triggered.connect(lambda: self.toggle_subtitles(False))
+        menu.exec(at)
 
     def _lookup_subtitle(self, pos_ms):
         """Return the cue text active at ``pos_ms`` (empty string if none)."""
@@ -6679,8 +7079,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.image_label.setPixmap(self._draw_subtitle_on(base))
 
     def has_video_subtitles(self):
-        """True if a subtitle track is loaded for the current video."""
-        return self._video_playing and bool(self._subtitle_cues)
+        """True if subtitles are loaded for the current video (a file beside
+        it, or one of its own tracks)."""
+        return self._video_playing and (bool(self._subtitle_cues) or self._embedded_sub >= 0)
 
     def toggle_subtitles(self, checked=None):
         """Show/hide subtitles. With no argument, flips the current state."""
@@ -6688,10 +7089,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self._subtitles_enabled = not self._subtitles_enabled
         else:
             self._subtitles_enabled = bool(checked)
-        if hasattr(self, '_video_overlay'):
-            self._video_overlay.update_subtitle_state(
-                bool(self._subtitle_cues), self._subtitles_enabled,
-                os.path.basename(self._subtitle_path or '') or None)
+        self._sync_subtitle_button()
         self._redraw_video_subtitle()
 
     # ── Autoplay next (advance when a video / GIF ends) ────────────────
@@ -11467,6 +11865,16 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.status.showMessage("⏳ Time line on: a yellow line along the status bar fills over each "
                                 "slideshow interval" if on else "⏳ Time line off", 3000)
 
+    def _slideshow_total(self):
+        """The slideshow's interval in seconds (the grid's ▶: a picture's whole
+        turn, its flight included), or None with none running."""
+        grid = getattr(self, '_thumb_grid', None)
+        if grid is not None and grid.isVisible():
+            ms = grid.slideshow_interval_ms()
+            return ms / 1000.0 if ms else None
+        spin = getattr(self, 'timer_spin', None)
+        return float(max(1, spin.value())) if spin is not None else None
+
     def _slideshow_progress(self):
         """How much of the slideshow's interval has gone, 0..1 - smooth, the
         second under way counted in - or None with no show running (the ⚡
@@ -12055,6 +12463,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if self._layer_window is not None:
             self._layer_window.set_background(self.canvas_color, self.canvas_clear)
         self._layer_redraw_timer.start()    # a picker drag sends many of these
+        self._sync_real_paint()             # (🧴 the panel's swatch)
 
     # -- ▦ the background see-through ------------------------------------
     #
@@ -12165,16 +12574,18 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             print(f"▦ see-through view failed: {e!r}")
             return None
 
-    def choose_canvas_color(self):
-        """Drop the line colour's picker under the background swatch, in its own
-        copy, so the canvas follows it live against the picture."""
+    def choose_canvas_color(self, anchor=None):
+        """Drop the line colour's picker under the background swatch (or
+        *anchor*: the Real paint panel's), in its own copy, so the canvas
+        follows it live against the picture."""
         popup = self._canvas_popup
+        btn = anchor if anchor is not None else self._layer_window.background_button
         if popup is None:
             popup = ColorPickerPopup(self)
             popup.set_title("Background")
             popup.color_picked.connect(self.set_canvas_color)
-            popup.set_anchor(self._layer_window.background_button)
             self._canvas_popup = popup
+        popup.set_anchor(btn)
         # The swatch toggles, like the colour button.
         if popup.isVisible():
             if popup.is_pinned():
@@ -12184,8 +12595,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         popup.set_color(self.canvas_color)
         popup.set_palette_colors(self._snapped_colors())
         popup.adjustSize()
-        self._place_color_popup(popup, self._layer_window.background_button,
-                                self._canvas_popup_pos)
+        self._place_color_popup(popup, btn, self._canvas_popup_pos)
         popup.show()
         popup.raise_()
 
@@ -12306,6 +12716,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             win.edges_requested.connect(self.edges_to_layer)
             win.remove_requested.connect(self.remove_layer)
             win.merge_requested.connect(self.merge_layer_down)
+            win.all_visible_requested.connect(self.toggle_all_layers_visible)
             win.move_requested.connect(self.move_layer)
             win.background_requested.connect(self.choose_canvas_color)
             win.background_clear_toggled.connect(self.set_canvas_clear)
@@ -12742,6 +13153,31 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             f"👁 {layer.name}: " + ("shown" if layer.visible
                                    else "hidden (H shows it again; painting on it stays unseen)"), 3000)
 
+    def toggle_all_layers_visible(self):
+        """👁 Shift+H (or 👁 in 📚): every shown layer hidden at once - to see
+        the picture, and the effects on it, without the paint over it - and
+        then the same layers shown again (the ones hidden before stay hidden).
+        With nothing remembered and all hidden: all shown."""
+        shown = [layer for layer in self.layers if layer.visible]
+        kept = [layer for layer in self.__dict__.get('_all_hidden', ())
+                if any(layer is l for l in self.layers)]
+        if shown:
+            self._all_hidden = shown
+            for layer in shown:
+                layer.visible = False
+            note = (f"👁 {len(shown)} layer{'s' if len(shown) != 1 else ''} hidden - "
+                    "Shift+H shows them again")
+        else:
+            back = kept or list(self.layers)
+            self._all_hidden = []
+            for layer in back:
+                layer.visible = True
+            note = f"👁 {len(back)} layer{'s' if len(back) != 1 else ''} shown again"
+        self._update_layer_badge()
+        self._redraw_layers()
+        self._refresh_layer_window()
+        self.status.showMessage(note, 3000)
+
     def set_layer_opacity(self, value):
         self.active_layer.opacity = value
         self._update_layer_badge()
@@ -12781,6 +13217,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         """The tip to stamp with: the PNG, or for Round the built-in round
         stamp when blending / smudging (painting Round keeps the plain pen)."""
         path = self.brush_settings['texture']
+        if self.brush_settings['mode'] == 'knife' and (not path or brushes.load_texture(path) is None):
+            path = brushes.KNIFE            # 🔪 the blade, whatever else
         if not path and self.brush_settings['mode'] != 'paint':
             path = brushes.ROUND
         if path == brushes.SPRAY:
@@ -12793,7 +13231,20 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         elif path == brushes.HAIRS:
             path = brushes.hairs_path(self.brush_settings)      # 🖌 ... and its hairs
         elif path == brushes.WATER:
-            path = brushes.water_path(self.brush_settings)      # 💧 ... and its water
+            settings = self.brush_settings
+            if self.wet_canvas:
+                # 💦 on a wet canvas the wash itself runs: wetter, its edge wandering and pooling
+                # more (in the path, so the stroke lays the same again at any zoom)
+                w = self.wet_water / 100.0
+                settings = dict(settings)
+                settings['water_wet'] = max(int(settings.get('water_wet', 55)), int(50 + 50 * w))
+                settings['water_edge'] = max(int(settings.get('water_edge', 60)), int(60 + 35 * w))
+                settings['water_bleed'] = min(100, int(settings.get('water_bleed', 40)) + int(45 * w))
+            path = brushes.water_path(settings)                 # 💧 ... and its water
+        elif path == brushes.CHARCOAL:
+            path = brushes.charcoal_path(self.brush_settings)   # ✏ ... its grain and stick
+        elif path == brushes.OIL:
+            path = brushes.oil_path(self.brush_settings)        # 🛢 ... its wetness and hairs
         return brushes.load_texture(path) if path else None
 
     def _history_picture(self):
@@ -12812,6 +13263,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         return kept[1]
 
     _MODE_LOOK = {'paint': ("🖍", "Paint: the brush lays its own colour"),
+                  'knife': ("🔪", "Palette knife: flat paint with sharp edges, the blade kept "
+                                  "across the stroke - with 🎨 paint load and 🧵 a weave it skips "
+                                  "over the canvas as it runs thin"),
                   'erase': ("🧽", "Erase: the brush rubs out what is drawn on this layer - "
                                   "its tip, size, pressure and opacity - never the picture"),
                   'history': ("🕘", "History: paints the original picture back, the brush colour "
@@ -12869,6 +13323,26 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if not self.free_draw_mode and hasattr(self, 'free_draw_tool_btn'):
             self.free_draw_tool_btn.setChecked(True)
         self.status.showMessage(self._MODE_LOOK[mode][1], 3000)
+        if mode == 'knife':
+            self._knife_impasto()
+
+    # 🔪 ⛰ what the knife lays is thick paint: its layer lit as relief, deep,
+    # with high edges - the ridges along a knife stroke, its lip where it
+    # lifted, catching the light and casting shadow (as in palette-knife
+    # paintings). Turned on once for a layer that is flat; a layer with
+    # its own impasto keeps it. Switched off in the Layers panel as usual.
+    _KNIFE_IMPASTO = {'depth': 85, 'grooves': 70, 'edges': 75, 'edge_width': 5, 'gloss': 35}
+
+    def _knife_impasto(self):
+        layer = getattr(self, 'active_layer', None)
+        if layer is None or layer.impasto or getattr(layer, 'fill', None) is not None:
+            return
+        from random_image_viewer.drawing import impasto
+        self.set_layer_impasto(dict(impasto.DEFAULTS, **self._KNIFE_IMPASTO))
+        self._refresh_layer_window()
+        self.status.showMessage("🔪 ⛰ Palette knife: impasto turned on for this layer, so the "
+                                "paint stands up - ridges along its edges, a lip where it lifts "
+                                "(Layers panel ⛰ to change or switch off)", 6000)
 
     def _update_brush_mode_button(self):
         btn = getattr(self, 'brush_mode_btn', None)
@@ -12879,6 +13353,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                            "→ Erase (keys 1 / 2 / 3 / 4 / 5 / 6)")
         self._sync_erase_button()
         self._update_brush_blend_button()
+        self._sync_real_paint()             # 🔪 the panel's knife
 
     @staticmethod
     def _blend_icon(name, size=26, dim=False):
@@ -12909,7 +13384,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         return QPixmap.fromImage(img)
 
     def _blend_applies(self):
-        return self.brush_settings.get('mode', 'paint') in ('paint', 'history')
+        return self.brush_settings.get('mode', 'paint') in ('paint', 'knife', 'history')
 
     def _update_brush_blend_button(self):
         btn = self.__dict__.get('brush_blend_btn')
@@ -12991,6 +13466,467 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             if self._brush_erasing():
                 self.set_brush_mode(back)
         self._sync_erase_button()
+
+    # -- 💧 drying: wet and dry paint ------------------------------------------
+    #
+    # Real paint stays wet for a while: a brush going through wet paint
+    # takes it up and mixes it, but dry paint stays put and new paint just
+    # lies over it (glazing). With a drying time set (canvas menu → 🎨 Real
+    # paint) each layer keeps a clock map: when paint last went down where
+    # (coarse - at most _WET_MAP_EDGE cells a side, in picture coordinates).
+    # A stroke's stamps are laid onto it as the pen lifts. As a Blend /
+    # Smudge / wet-hairs stroke starts, the view it picks up from is
+    # weighted by how wet each spot is (brushes.wet_only): dry paint gives
+    # nothing, like an empty spot - and a smudge lays what it carries over
+    # dry paint instead of in its place. Paint stays fully wet for half the
+    # drying time, then dries out by the end of it. What has no clock (the
+    # picture, lines, shapes, paint from before) counts as wet - until
+    # 🌬 Dry all now, which dries everything there. The clocks are for this
+    # picture and this session only (not saved; undo leaves them).
+
+    _WET_MAP_EDGE = 1536
+    DRY_CHOICES = ((0, "Off - paint never dries"), (20, "20 s"), (60, "1 min"), (180, "3 min"),
+                   (600, "10 min"))
+    _WET_MODES = ('blend', 'pick', 'smudge')     # brushes that pick up paint (+ 🖌 wet hairs)
+    _NOT_PAINT = ('erase', 'smear', 'push', 'noise', 'distort')     # strokes that lay no new paint
+
+    @property
+    def paint_dry_s(self):
+        v = self.__dict__.get('_paint_dry_s')
+        if v is None:
+            if self.__dict__.get('_settings') is None:
+                return 0
+            try:
+                v = max(0, int(float(self._setting("paint_dry_s", 0) or 0)))
+            except (TypeError, ValueError):
+                v = 0
+            self._paint_dry_s = v
+        return v
+
+    def set_paint_dry_s(self, seconds):
+        self._paint_dry_s = max(0, int(seconds))
+        self._settings.setValue("paint_dry_s", self._paint_dry_s)
+        if self._paint_dry_s:
+            label = dict(self.DRY_CHOICES).get(self._paint_dry_s, f"{self._paint_dry_s} s")
+            self.status.showMessage(f"💧 Paint dries in {label}: Blend, Smudge and wet hairs move "
+                                    "only wet paint - new paint lies over dry paint", 5000)
+        else:
+            self.status.showMessage("💧 Drying off: all paint stays wet", 3000)
+        self._sync_real_paint()
+
+    # 🎨 Paint load: the brush is dipped at each pen-down and runs out of
+    # paint along the stroke - full, then thinner, down to a dry scrape (see
+    # brushes.StampTrail._loaded). Painting brushes only: not Erase, Blend,
+    # Smudge and the pixel tools, nor Spray or the plain round pen. The
+    # value: tip widths a full brush lays at full opacity.
+    LOAD_CHOICES = ((0, "Endless - never runs out"), (60, "Lots (~60 tip widths)"),
+                    (24, "Some (~24 tip widths)"), (8, "Little (~8 tip widths)"))
+
+    @property
+    def paint_load(self):
+        v = self.__dict__.get('_paint_load')
+        if v is None:
+            if self.__dict__.get('_settings') is None:
+                return 0
+            try:
+                v = max(0, int(float(self._setting("paint_load", 0) or 0)))
+            except (TypeError, ValueError):
+                v = 0
+            self._paint_load = v
+        return v
+
+    def set_paint_load(self, value):
+        self._paint_load = max(0, int(value))
+        self._settings.setValue("paint_load", self._paint_load)
+        if self._paint_load:
+            label = dict(self.LOAD_CHOICES).get(self._paint_load, str(self._paint_load))
+            self.status.showMessage(f"🎨 Paint load: {label} - each stroke starts with a full "
+                                    "brush and runs dry as it goes; lift the pen to dip again", 5000)
+        else:
+            self.status.showMessage("🎨 Paint load: endless - the brush never runs out", 3000)
+        self._sync_real_paint()
+
+    # -- 🎨 the Real paint panel (widgets/real_paint_window.py) -----------------
+    #
+    # Drying, paint load, the knife, the mixing palette and the weave as big
+    # buttons in a floating panel, opened by 🎨 in DRAW - they were in a
+    # right-click submenu, where they had to be found first. The panel only
+    # shows: every setter calls _sync_real_paint, so it follows changes made
+    # anywhere (the old menu stays too).
+
+    def _real_paint_state(self):
+        win = self.__dict__.get('_mixing_palette')
+        return {'dry': self.paint_dry_s, 'load': self.paint_load, 'weave': self.canvas_weave,
+                'scale': self.canvas_weave_scale, 'wet_canvas': self.wet_canvas, 'water': self.wet_water,
+                'strength': self.canvas_weave_strength, 'tooth': self.canvas_tooth,
+                'wet_view': self.show_wet_paint, 'mode': self.brush_settings.get('mode'),
+                'canvas_color': self.sheet_color().name(),
+                'push_knife': (self.brush_settings.get('mode') == 'push'
+                               and self.brush_settings.get('texture') == brushes.KNIFE),
+                'mixing': bool(win is not None and win.isVisible())}
+
+    def _real_paint_wanted(self):
+        """Any of 🧴 real paint on: the canvas weave, wet canvas, drying, paint load, impasto."""
+        return bool(self.canvas_weave or self.wet_canvas or self.paint_dry_s > 0 or self.paint_load > 0
+                    or any(getattr(layer, 'impasto', None) for layer in getattr(self, 'layers', [])))
+
+    def _gpu_for_real_paint(self):
+        """🎮 Real paint runs on the graphics card - its tooth, bleed, wash, relief
+        all have GPU engines that only run on the GPU canvas. With the canvas
+        switched off in the settings every one of them fell back to its CPU
+        version: seconds-long stalls (the user's stall log: apply_tooth,
+        WaterStroke.compose, _finished_render). So real paint switches the GPU
+        canvas on, and says so; the right-click menu still turns it off."""
+        charcoal = str(self.brush_settings.get('texture') or '').startswith(brushes.CHARCOAL)
+        if (self.current_image and (self._real_paint_wanted() or charcoal) and not self.gpu_canvas_enabled()
+                and not os.environ.get('OVA_NO_GPU_CANVAS')):
+            self.toggle_gpu_canvas(True)
+            what = "charcoal" if charcoal and not self._real_paint_wanted() else "real paint"
+            self.status.showMessage(f"\U0001f3ae GPU canvas switched on: {what} runs on the graphics card "
+                                    "(right-click the canvas to change)", 8000)
+
+    def _sync_real_paint(self):
+        self._gpu_for_real_paint()
+        win = self.__dict__.get('_real_paint_window')
+        if win is not None:
+            win.set_state(self._real_paint_state())
+        btn = self.__dict__.get('real_paint_btn')
+        if btn is not None:
+            btn.blockSignals(True)
+            btn.setChecked(bool(win is not None and win.isVisible()))
+            btn.blockSignals(False)
+
+    def toggle_real_paint_panel(self, on=None):
+        """🧴 in DRAW: the Real paint panel shown / put away."""
+        from random_image_viewer.widgets.real_paint_window import RealPaintWindow
+        win = self.__dict__.get('_real_paint_window')
+        if on is None:
+            on = not (win is not None and win.isVisible())
+        if on:
+            if win is None:
+                win = self._real_paint_window = RealPaintWindow(self)
+                win.changed.connect(self._on_real_paint_changed)
+                win.action.connect(self._on_real_paint_action)
+                win.closed.connect(self._sync_real_paint)
+                btn = self.__dict__.get('real_paint_btn')
+                win.adjustSize()
+                if btn is not None and btn.isVisible():
+                    at = btn.mapToGlobal(btn.rect().bottomLeft())
+                    win.move(at.x() - win.width() // 2, at.y() + 6)
+                else:
+                    origin = self.image_label.mapToGlobal(QPoint(0, 0))
+                    win.move(origin.x() + 40, origin.y() + 80)
+            win.set_state(self._real_paint_state())
+            win.show()
+            win.raise_()
+        elif win is not None:
+            win.hide()
+        self._settings.setValue("real_paint_open", bool(on))
+        self._sync_real_paint()
+
+    def _on_real_paint_changed(self, key, value):
+        if key == 'dry':
+            self.set_paint_dry_s(value)
+        elif key == 'load':
+            self.set_paint_load(value)
+        elif key == 'weave':
+            self.set_canvas_weave(value)
+        elif key == 'strength':
+            self.set_canvas_weave_strength(value)
+        elif key == 'scale':
+            self.set_canvas_weave_scale(value)
+        elif key == 'wet_canvas':
+            self.set_wet_canvas(value)
+        elif key == 'water':
+            self.set_wet_water(value)
+        elif key == 'tooth':
+            self.set_canvas_tooth(value)
+        elif key == 'wet_view':
+            self.set_show_wet_paint(value)
+        elif key == 'knife':
+            self.set_brush_mode('knife' if value else 'paint')
+        self._sync_real_paint()
+
+    def _on_real_paint_action(self, name):
+        if name == 'dry_all':
+            self.dry_all_paint()
+        elif name == 'push_knife':
+            self.take_palette_knife(scrape=True)
+        elif name == 'mixing':
+            self.toggle_mixing_palette(True)
+        elif name == 'mixing_off':
+            self.toggle_mixing_palette(False)
+        elif name == 'own_canvas':
+            self.choose_canvas_texture()
+        elif name == 'canvas_colour':
+            # 🎨 the canvas sheet's colour (the grey under the weave): the picker under the panel's swatch
+            win = self.__dict__.get('_real_paint_window')
+            self.choose_sheet_color(getattr(win, 'colour_button', None) or self.image_label)
+        elif name == 'canvas_colour_brush':
+            self.set_sheet_color(QColor(self.line_color))
+        elif name == 'real':
+            # ✨ all of it at once, as a starting point to play with
+            self.set_paint_dry_s(60)
+            self.set_paint_load(24)
+            if not self.canvas_weave:
+                self.set_canvas_weave('canvas')
+            self.set_canvas_tooth(True)
+            self.status.showMessage("✨ Real paint: paint dries in a minute, the brush runs out "
+                                    "as it goes, a cotton canvas that catches thin paint - try "
+                                    "🔪 the knife and 🎨 the mixing palette too", 6000)
+        elif name == 'plain':
+            self.set_show_wet_paint(False)
+            if self.wet_canvas:
+                self.set_wet_canvas(False)
+            self.set_paint_dry_s(0)
+            self.set_paint_load(0)
+            self.set_canvas_weave('')
+            self.status.showMessage("Plain digital paint: no drying, endless paint, no weave", 3000)
+        self._sync_real_paint()
+
+    def toggle_mixing_palette(self, on=True):
+        """🎨 The mixing palette: a slab to mix paint on (widgets/mixing_palette.py);
+        a colour taken off it becomes the brush colour."""
+        from random_image_viewer.widgets.mixing_palette import MixingPaletteWindow
+        win = self.__dict__.get('_mixing_palette')
+        if on:
+            if win is None:
+                win = self._mixing_palette = MixingPaletteWindow(self, brush_colour=lambda: self.line_color)
+                win.colour_picked.connect(self._take_mixed_colour)
+                win.shown_changed.connect(lambda _on: self._sync_real_paint())
+                origin = self.image_label.mapToGlobal(QPoint(0, 0))
+                win.move(origin.x() + 60, origin.y() + 120)
+            win.show()
+            win.raise_()
+        elif win is not None:
+            win.close()
+
+    def _take_mixed_colour(self, colour):
+        self.set_line_color(QColor(colour).name())
+        self.status.showMessage(f"🎨 Brush colour from the mixing palette: {QColor(colour).name()}", 2500)
+
+    def take_palette_knife(self, scrape=False):
+        """🔪 The palette knife in hand: its blade tip (brushes.KNIFE), dragged
+        flat and kept crosswise to the stroke - a band of paint as wide as the
+        brush size, with sharp sides. *scrape*: in Push, shoving the paint
+        already there along with the blade instead of laying more (tried:
+        Smudge picked up the bare canvas and wiped a muddy band; Push moves
+        the colours themselves, crisp-sided, a ridge where it stops)."""
+        if not scrape:
+            self.set_brush_mode('knife')        # (its blade, flat and crosswise: see _trail_settings)
+            self._refresh_brush_window()
+            return
+        self.set_brush_mode('push')
+        self.set_brush_texture(brushes.KNIFE)
+        self._refresh_brush_window()
+        self.status.showMessage(
+            "🔪 Palette knife: pushes the paint that is there along with the blade (Push)" if scrape else
+            "🔪 Palette knife: flat paint with sharp edges - with 🎨 Paint load and 🧵 a weave "
+            "it skips over the threads as it runs thin", 5000)
+
+    def _trail_settings(self):
+        """The brush's settings for a stroke's StampTrail, with 🎨 Paint load;
+        🔪 Knife: laid as Paint, the blade flat and crosswise to the stroke."""
+        load = self.paint_load
+        s = dict(self.brush_settings, paint_load=load) if load else self.brush_settings
+        if s.get('mode') == 'knife':
+            s = dict(s, mode='paint', angle_mode='direction', angle=0, flat=True)
+            if not (s.get('hue_jitter') or s.get('sat_jitter') or s.get('val_jitter')):
+                # 🔪 a knife loaded with paint not quite mixed: its colour in
+                # lighter and darker streaks along the stroke (marbled), as a
+                # knife lays it - unless the brush has a jitter of its own
+                s.update(jitter_per_stamp='streaks', hue_jitter=3, sat_jitter=7, val_jitter=10)
+        return s
+
+    def _wet_state(self):
+        """This picture's drying clocks: {'image', 't0', 'floor', 'size', 'maps'}."""
+        st = self.__dict__.get('_wet')
+        if st is None or st['image'] != self.current_image:
+            st = self._wet = {'image': self.current_image, 't0': time.monotonic() - 1.0,
+                              'floor': None, 'size': None, 'maps': {}}
+        return st
+
+    def dry_all_paint(self):
+        """🌬 Everything on the canvas dry, now - paint, lines, the picture."""
+        st = self._wet_state()
+        st['floor'] = time.monotonic() - st['t0']
+        self.status.showMessage("🌬 All paint is dry: the next strokes lie over it and do not "
+                                "mix with it", 4000)
+
+    def _wet_record(self, size, stamps=None, points=None, width=None):
+        """A stroke just laid: where it went, the active layer's paint is
+        wet from now (stamps (x, y, size, ...) or round-pen *points* *width*
+        wide, picture px of *size*)."""
+        if self.paint_dry_s <= 0 or size is None or not (stamps or points):
+            return
+        try:
+            import cv2
+            import numpy as np
+            W, H = int(size.width()), int(size.height())
+            if W <= 0 or H <= 0:
+                return
+            st = self._wet_state()
+            s = min(1.0, self._WET_MAP_EDGE / max(W, H))
+            mw, mh = max(1, int(math.ceil(W * s))), max(1, int(math.ceil(H * s)))
+            if st['size'] != (W, H, s):
+                st['size'], st['maps'] = (W, H, s), {}
+            clock = st['maps'].get(id(self.active_layer))
+            if clock is None:
+                clock = st['maps'][id(self.active_layer)] = np.zeros((mh, mw), np.float32)
+            mask = np.zeros((mh, mw), np.uint8)
+            if stamps:
+                for stamp in stamps:
+                    cv2.circle(mask, (int(round(stamp[0] * s)), int(round(stamp[1] * s))),
+                               max(1, int(round(stamp[2] * s * 0.5))), 255, -1)
+            else:
+                pts = np.round(np.asarray([(p[0], p[1]) for p in points], np.float64) * s).astype(np.int32)
+                thick = max(1, int(round((width or 1) * s)))
+                cv2.polylines(mask, [pts.reshape(-1, 1, 2)], False, 255, thickness=thick)
+                for x, y in (pts[0], pts[-1]):
+                    cv2.circle(mask, (int(x), int(y)), max(1, thick // 2), 255, -1)
+            clock[mask > 0] = time.monotonic() - st['t0']
+        except Exception as e:      # never let it stop a stroke
+            print(f"💧 wet record: {e}")
+
+    def _wet_weights(self, to_screen, w, h, source=None):
+        """How wet the paint is under a stroke starting now, as a (h, w)
+        uint8 map (255 wet .. 0 dry) of the device whose pixels *to_screen*
+        maps picture coordinates to - or None when it is all wet."""
+        if self.paint_dry_s <= 0 or w <= 0 or h <= 0 or self.wet_canvas:
+            return None             # (💦 a wet canvas: all of it wet)
+        try:
+            import cv2
+            import numpy as np
+            st = self._wet_state()
+            wet = self._wet_grid(source or self.brush_settings.get('sample', 'below'))
+            floor = st['floor']
+            if wet is None:
+                return None if floor is None else np.zeros((h, w), np.uint8)
+            if wet.min() >= 1.0:
+                return None
+            s = st['size'][2]
+            A = np.float64([[to_screen.m11() / s, to_screen.m21() / s, to_screen.dx()],
+                            [to_screen.m12() / s, to_screen.m22() / s, to_screen.dy()]])
+            return cv2.warpAffine((wet * 255.0 + 0.5).astype(np.uint8), A, (int(w), int(h)),
+                                  flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                                  borderValue=0 if floor is not None else 255)
+        except Exception as e:
+            print(f"💧 wet weights: {e}")
+            return None
+
+    def _wet_grid(self, source='all', clock=False):
+        """How wet the paint is, 0..1 float32, on the clocks' own coarse grid
+        (picture px times st['size'][2]) - the layers *source* reads ('layer':
+        the active one, 'below': it and those under it, else all) - or None
+        when none has a clock yet. *clock*: (wet, the clocks) instead."""
+        import numpy as np
+        st = self._wet_state()
+        if source == 'layer':
+            wanted = [self.active_layer]
+        elif source == 'below' and self.active_layer in self.layers:
+            wanted = self.layers[:self.layers.index(self.active_layer) + 1]
+        else:
+            wanted = list(self.layers)
+        clocks = [st['maps'][id(l)] for l in wanted if id(l) in st['maps']]
+        if not clocks:
+            return None
+        floor = st['floor']
+        t = clocks[0] if len(clocks) == 1 else np.maximum.reduce(clocks)
+        T = float(self.paint_dry_s)
+        age = (time.monotonic() - st['t0']) - t
+        wet = np.clip((T - age) / (0.5 * T), 0.0, 1.0).astype(np.float32)
+        wet[t <= 0] = 0.0 if floor is not None else 1.0       # untracked
+        if floor is not None:
+            wet[(t > 0) & (t <= floor)] = 0.0
+        return (wet, t) if clock else wet
+
+    # 👁 Show wet paint: a cool sheen over the paint still wet, fading as it
+    # dries (re-drawn every second while on). Strokes laid with drying on
+    # show clearly; older paint (no clock) counts as wet until 🌬 Dry all
+    # and shows only faintly, so the fresh strokes stand out.
+    _WET_TINT = (70, 170, 255)
+
+    @property
+    def show_wet_paint(self):
+        return bool(self.__dict__.get('_show_wet_paint', False))
+
+    def set_show_wet_paint(self, on):
+        self._show_wet_paint = bool(on)
+        timer = self.__dict__.get('_wet_view_timer')
+        if on and timer is None:
+            from PySide6.QtCore import QTimer
+            timer = self._wet_view_timer = QTimer(self)
+            timer.setInterval(1000)
+            timer.timeout.connect(self._wet_view_tick)
+        if timer is not None:
+            timer.start() if on else timer.stop()
+        self._weave_changed("👁 Wet paint shown (blue sheen: still wet)" if on else "👁 Wet paint view off")
+
+    def _wet_view_tick(self):
+        if not self.show_wet_paint or self.paint_dry_s <= 0:
+            return
+        self.image_label.update()
+        gpu = self.__dict__.get('_gpu_canvas')
+        if gpu is not None and gpu.active:
+            gpu.update()
+
+    def paint_wet_view(self, painter):
+        """👁 The wet paint tinted, over the view (label coordinates)."""
+        if self.paint_dry_s <= 0:
+            return
+        try:
+            import numpy as np
+            st = self._wet_state()
+            to_screen = self._fill_screen_mapper()
+            if to_screen is None:
+                return
+            got = self._wet_grid('all', clock=True) if st['size'] is not None else None
+            if got is None:
+                if st['floor'] is not None:
+                    return
+                # nothing has a clock: all of it (older paint) still counts as wet
+                W, H = self._sheet_unrotated()
+                s = 16.0 / max(1, W, H)
+                wet = np.ones((max(1, math.ceil(H * s)), max(1, math.ceil(W * s))), np.float32)
+                old = np.ones(wet.shape, bool)
+            else:
+                wet, clock = got
+                W, H, s = st['size']
+                old = clock <= 0
+            if wet.max() <= 0.0:
+                return
+            h, w = wet.shape
+            rgba = np.empty((h, w, 4), np.uint8)
+            # fresh paint a clear sheen; older paint that counts as wet (no
+            # clock - laid before drying was on) only faintly
+            a = (wet * np.where(old, 0.10, 0.38).astype(np.float32) * 255.0 + 0.5).astype(np.uint8)
+            r_, g_, b_ = self._WET_TINT
+            # premultiplied
+            rgba[..., 0] = (a.astype(np.uint16) * b_ // 255).astype(np.uint8)
+            rgba[..., 1] = (a.astype(np.uint16) * g_ // 255).astype(np.uint8)
+            rgba[..., 2] = (a.astype(np.uint16) * r_ // 255).astype(np.uint8)
+            rgba[..., 3] = a
+            img = QImage(rgba.data, w, h, 4 * w, QImage.Format_ARGB32_Premultiplied).copy()
+            o = QPointF(to_screen(0, 0))
+            ex = (QPointF(to_screen(W, 0)) - o) / max(1, W)
+            ey = (QPointF(to_screen(0, H)) - o) / max(1, H)
+            m = QTransform(ex.x() / s, ex.y() / s, ey.x() / s, ey.y() / s, o.x(), o.y())
+            painter.save()
+            painter.setTransform(m, True)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            painter.drawImage(0, 0, img)
+            painter.restore()
+        except Exception as e:
+            print(f"👁 wet view: {e}")
+
+    def _wet_for(self, image, to_screen, buffer):
+        """_wet_weights for *image* - a view the size of the stroke's
+        *buffer*, or a scaled copy of it."""
+        if image is None or buffer is None or buffer.width() <= 0:
+            return None
+        k = image.width() / buffer.width()
+        tf = to_screen * QTransform.fromScale(k, k) if abs(k - 1.0) > 1e-6 else to_screen
+        return self._wet_weights(tf, image.width(), image.height())
 
     def _sample_view(self, source=None):
         """What Blend and Smudge read from, by the brush's Sample setting (or
@@ -13158,7 +14094,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
     def _brush_window_textures(self):
         entries = []
-        for path in [brushes.SOFT, brushes.HAIRS, brushes.WATER, brushes.BRISTLES, brushes.RAKE, brushes.DUST,
+        for path in [brushes.SOFT, brushes.HAIRS, brushes.OIL, brushes.WATER, brushes.CHARCOAL, brushes.KNIFE,
+                     brushes.BRISTLES, brushes.RAKE, brushes.DUST,
                      brushes.SPRAY] + self.brush_textures:   # the built-in tips first
             texture = brushes.load_texture(path)
             if texture is not None:
@@ -13250,6 +14187,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.apply_tool_cursor()
         name = brushes.load_texture(path).name if path else "Round"
         self.status.showMessage(f"Brush: {name}", 2000)
+        self._sync_real_paint()
 
     def reset_brush_settings(self):
         """↺ in the Brush panel: every brush setting back to its default -
@@ -13293,6 +14231,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             # ... and its own tip: hair to Blend, a chalk to Paint, as left.
             settings[f"texture_{settings['mode']}"] = settings.get('texture', '')
             tip = settings.get(f"texture_{value}")
+            if tip is None and value == 'knife':
+                tip = brushes.KNIFE             # 🔪 first time: the blade
             if tip is not None and (not tip or brushes.load_texture(tip) is not None):
                 settings['texture'] = tip           # (a tip since deleted: the one in hand stays)
         settings[key] = value
@@ -13312,7 +14252,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if key in ('angle', 'angle_mode', 'mode', 'spray_spread', 'rake_tines', 'rake_tine',
                    'rake_wobble', 'soft_softness', 'hair_count', 'hair_vary', 'hair_ragged',
                    'hair_soft', 'hair_seed', 'hair_width', 'hair_flat', 'hair_shape',
-                   'hair_wet', 'water_tip') and self.free_draw_mode:
+                   'hair_wet', 'water_tip', 'charcoal_stick', 'oil_flat') and self.free_draw_mode:
             self.apply_tool_cursor()
 
     def _add_brush_textures(self, paths):
@@ -13413,7 +14353,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 or not hasattr(self, 'image_label')):
             return
         now = time.monotonic()
-        if now - getattr(self, '_cursor_refresh_t', 0.0) < 0.03:
+        # (while painting: a turn every 0.1 s is enough - rebuilt and set
+        # every 30 ms it was ~0.6 ms of each pen event, Windows' setCursor most of it)
+        if now - getattr(self, '_cursor_refresh_t', 0.0) < (0.1 if self.is_drawing_free_stroke else 0.03):
             return
         self._cursor_refresh_t = now
         key = self._texture_cursor_key()
@@ -13448,6 +14390,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
     def _start_stamp_trail(self, x, y):
         """A textured stroke: lay its stamps from this first point on."""
+        self._live_upload = None
+        self._live_upload_full = True       # (its texture on the card: all of it once, see _gpu_overlay)
+        self._halo_settle_finish()          # 💦 (the last stroke's bleed, still spreading: baked now)
+        self._gpu_for_real_paint()          # 🎮 (real paint on the plain canvas: the GPU one instead)
+        import random as _random
+        self._wet_seed = _random.random() * 1000.0      # 💦 the bleed's blooms: live and baked alike
         texture = self._brush_texture()
         cache = self.drawing_cache
         if texture is None or not cache:
@@ -13474,12 +14422,16 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self._blend_under = (under.toImage().convertToFormat(QImage.Format_ARGB32_Premultiplied)
                              if under is not None
                              and self.brush_settings['mode'] in brushes.PIXEL_MODES else None)
+        # 💧 Drying: how wet the paint under it is (None: all wet / drying off)
+        wet = (self._wet_for(self._blend_under, to_screen, self.__dict__.get('_stroke_image'))
+               if self._blend_under is not None and self.brush_settings['mode'] in self._WET_MODES
+               else None)
         if self.brush_settings['mode'] == 'pick':
             # 🎯 Pick blend: the eyedropper first - what is on screen under
             # the first touch becomes the brush colour, then it blends.
             self._pick_brush_colour(to_screen.map(QPointF(x, y)))
         self._stamp_trail = brushes.StampTrail(
-            self.brush_settings, texture, QColor(self.line_color), self.line_thickness,
+            self._trail_settings(), texture, QColor(self.line_color), self.line_thickness,
             to_picture, self.pen_pressure_enabled, sampler=sampler)
         live = getattr(self, '_stroke_image', None)
         # Stamps go down premultiplied, as on the layer's own image: the
@@ -13496,7 +14448,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self._stroke_image.fill(Qt.transparent)
         self._stamp_trail.add(x, y, None, self._current_tilt())
         image = getattr(self, '_stroke_image', None)
-        mode = self.brush_settings['mode']
+        mode = self._stamp_trail.settings['mode']      # (🔪 the knife lays as Paint)
         history = mode == 'history'
         picture = self._history_picture() if history else None
         source = (picture, to_screen, self.brush_settings['mix'] / 100.0) if picture is not None else None
@@ -13568,7 +14520,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             if s.get('sample', 'below') == 'layer' and self._push_paint(image.size()) is None:
                 backdrop = self._backdrop_view(image.size())
             self._flat_live = brushes.SmudgeStroke(image.rect(), self._blend_under, s['mix'] / 100.0,
-                                                   brushes.smudge_spacing(s), backdrop=backdrop)
+                                                   brushes.smudge_spacing(s), backdrop=backdrop,
+                                                   wet=wet)
         elif mode in brushes.BLENDING and self._blend_under is not None and image is not None:
             # Blend: a blender brush moving the pixels under it (see SmearStroke).
             if self.brush_settings.get('pigment', True):
@@ -13579,7 +14532,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self._flat_live = brushes.SmearStroke(image.rect(), self._blend_under,
                                                   self.brush_settings['mix'] / 100.0,
                                                   self.brush_settings['spacing'],
-                                                  self.brush_settings.get('pigment', True))
+                                                  self.brush_settings.get('pigment', True), wet=wet)
         else:
             # laid on the graphics card where it can be (see _gpu_flat_stroke) -
             # the CPU's stroke and its buffers only otherwise (made and thrown
@@ -13592,14 +14545,19 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             live_hairs = (self._flat_live if self._flat_live is not None
                           else getattr(self._gpu_flat, 'model', None))     # (🖌 on the card: its bristles)
             if (isinstance(live_hairs, brushes.BristleStroke) and mode == 'paint'
-                    and int(self.brush_settings.get('hair_wet', 0) or 0) > 0):
-                # 🖌 Wet: the hairs pick up what is under them (as Sample reads it)
-                under = self._sample_view()
+                    and int((getattr(texture, 'hair_params', None) or {}).get(
+                        'x', self.brush_settings.get('hair_wet', 0)) or 0) > 0):
+                # 🖌 Wet: the hairs pick up what is under them (as Sample reads it);
+                # 🛢 oil only the wet paint on its own layer - not the picture or
+                # the bare canvas (they turned every first stroke pale)
+                under = self._sample_view('layer' if getattr(texture, 'oil', None) else None)
                 if under is not None and not under.isNull():
                     under_img = under.toImage()
                     if under_img.size() != image.size():       # (the buffer in the screen's own px)
                         under_img = under_img.scaled(image.size(), Qt.IgnoreAspectRatio,
                                                      Qt.SmoothTransformation)
+                    # 💧 drying: the hairs take up only wet paint
+                    under_img = brushes.wet_only(under_img, self._wet_for(under_img, to_screen, image))
                     live_hairs.sample_from(under_img)
         self._flat_live_box, self._flat_live_count = None, 0
         self._flat_pending = None
@@ -13616,7 +14574,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 rect = gflat.add(self._stamp_trail.texture, stamps, self._stamp_to_screen)
             except Exception as e:
                 print(f"🎮 GPU brush failed, back to the CPU one: {e}")
-                self._gpu_flat_off()
+                self._gpu_flat_off(e)
                 return
             self._flat_live_count = getattr(self, '_flat_live_count', 0) + len(stamps)
             self._gpu_flat_dirty = True
@@ -14233,6 +15191,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     _ELLIPSE_SEGMENTS = 64
 
     _FILL_BUTTONS = ('lasso_fill_btn', 'polygon_fill_btn', 'polyline_btn', 'rect_fill_btn',
+                     'frame_fill_btn',
                      'ellipse_fill_btn', 'triangle_fill_btn', 'gradient_fill_btn')
 
     # Shapes placed corner by corner with clicks rather than dragged out. A
@@ -14248,6 +15207,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             'polygon': getattr(self, 'polygon_fill_btn', None),
             'polyline': getattr(self, 'polyline_btn', None),
             'rect': getattr(self, 'rect_fill_btn', None),
+            'frame': getattr(self, 'frame_fill_btn', None),
             'ellipse': getattr(self, 'ellipse_fill_btn', None),
             'triangle': getattr(self, 'triangle_fill_btn', None),
             'gradient': getattr(self, 'gradient_fill_btn', None),
@@ -14276,12 +15236,18 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 self.status.showMessage(
                     f"🌈 Gradient ({kind}): drag from where it starts to where it ends "
                     "- 🖌 Brush panel for radial / a second colour")
+            elif mode == 'frame':
+                self.status.showMessage(
+                    "▣ Frame: click for one of the panel's size (its top-left corner there), "
+                    "drag for any size "
+                    "(Shift: the panel's shape) - ⊞ Fill the sheet in the panel")
             else:
                 self.status.showMessage(
                     f"{mode.capitalize()} fill: drag to lay down a filled shape")
         elif self.fill_mode == mode:
             self.cancel_fill()
             self.fill_mode = None
+        self._frame_window_sync()
         self._update_cursor_and_status()
         if checked and mode != 'gradient':
             self._mode_tool_hint()
@@ -14297,6 +15263,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 btn.blockSignals(True)
                 btn.setChecked(False)
                 btn.blockSignals(False)
+        self._frame_window_sync()
 
     def start_fill(self, x, y):
         """Begin dragging out a filled shape at image coords (x, y)."""
@@ -14916,7 +15883,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     def _fill_gets_stars(self, shape):
         """True when a fill of *shape* is a starfield (✨ 'Shapes fill with
         stars'; not a polyline, not the gradient tool, the brush in Paint)."""
-        return (shape not in ('polyline', 'gradient') and bool(self.brush_settings.get('shape_stars'))
+        return (shape not in ('polyline', 'gradient', 'frame') and bool(self.brush_settings.get('shape_stars'))
                 and self._brush_mode_for_marks() is None)
 
     def _fill_texture_tip(self, shape):
@@ -15328,7 +16295,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
     def _grad_node_colour(self, colour):
         """🌈 A colour picked (picker, palette, quick colours, eyedropper,
-        ColorPenguin) while a node of the gradient just laid is selected:
+        F8) while a node of the gradient just laid is selected:
         that end takes it, laid again at once - tuned before going on."""
         record = self._grad_edit_record()
         which = self._grad_picked_node(record) if record is not None else None
@@ -15719,7 +16686,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self._rebuild_fill_screen()
         to_screen = self._fill_to_screen
         colour = self._fill_preview_color()
-        worked = fill['shape'] != 'gradient' and self._brush_mode_for_marks() is not None
+        worked = ((fill['shape'] != 'gradient' and self._brush_mode_for_marks() is not None)
+                  or (fill['shape'] == 'frame' and self._frame_brushed()))
         if worked:
             colour = self._star_band_colour()       # the brush will run over it: no colour laid
         if fill['shape'] == 'lasso':
@@ -15745,6 +16713,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             elif (fill['shape'] in ('rect', 'ellipse', 'triangle')
                     and QApplication.keyboardModifiers() & Qt.ShiftModifier):
                 x, y = self._shape_even_corner(fill['shape'], fill['anchor'], (x, y))
+            elif fill['shape'] == 'frame' and self._frame_shift():
+                x, y = self._frame_aspect_corner(fill['anchor'], (x, y))
             fill['last'] = (x, y)
             if fill['shape'] == 'gradient':
                 uw, uh = self._sheet_unrotated()        # 🌈 over the whole sheet
@@ -15768,6 +16738,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if not fill:
             self.image_label.clear_fill_overlay()
             return
+        if fill.get('shape') == 'frame' and self._frame_finish(fill):
+            return          # ▣ brushed (otherwise its points are the rings now)
         points = fill.get('points') or []
         if fill.get('shape') == 'polyline':
             if len(points) < 2 or self._polyline_length(points) < 2.0:
@@ -15865,6 +16837,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self.status.showMessage(
                 f"{'Closed' if record['closed'] else 'Open'} polyline added "
                 f"({len(points)} corners) \u2014 Ctrl+Z to undo")
+        elif fill['shape'] == 'frame':
+            self.status.showMessage(self._frame_added_message(record, fill.get('frames', 1)))
         else:
             self.status.showMessage(
                 f"{fill['shape'].capitalize()} fill added \u2014 Ctrl+Z to undo")
@@ -16086,6 +17060,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         y0, y1 = min(ay, cy_), max(ay, cy_)
         if shape == 'rect':
             return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        if shape == 'frame':
+            return self._frame_outline(anchor, corner)      # ▣ the ring
         if shape == 'triangle':
             # Apex on the edge the drag started from, base on the far edge:
             # drag down for a triangle pointing up, drag up for one pointing down.
@@ -16213,7 +17189,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         cursor can be gets a cross and a small ring instead."""
         self._cursor_key = self._texture_cursor_key()[:-2]
         spread = max(1, int(self.brush_settings.get('spray_spread', 1)))
-        d = int(self.line_thickness * spread)
+        d = int(self._cursor_size() * spread)
         big = d > self._SPRAY_CURSOR_MAX
         edge = 33 if big else max(8, d) + 3
         pix = QPixmap(edge, edge)
@@ -16236,12 +17212,101 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         p.end()
         return QCursor(pix)
 
+    # -- the cursor at the pen's pressure ---------------------------------
+    #
+    # With size by pressure on, the brush cursor is the size the pen paints
+    # at, not the brush's full size: while a stroke is under way at the
+    # pressure now (smoothed a little), between strokes at the last stroke's
+    # usual pressure (its upper quarter: a stroke's tapered ends left out).
+    # Before any stroke: the brush's set size. Sizes in 5 % steps of the
+    # brush, so the cursor is not rebuilt for every small change.
+
+    def _size_by_pressure(self):
+        if not self.__dict__.get('pen_pressure_enabled', False):
+            return False
+        if self._brush_texture() is not None:
+            return bool(self.brush_settings.get('size_pressure', True))
+        return True
+
+    def _cursor_size(self):
+        base = max(1, int(self.line_thickness))
+        if not self._size_by_pressure():
+            return base
+        p = self.__dict__.get('_stroke_cursor_p')
+        if p is None:
+            p = self.__dict__.get('_hover_cursor_p')
+        if p is None:
+            return base
+        texture = self._brush_texture()
+        if texture is not None:
+            # as the stamps take it: through the brush's Firmness first
+            firm = self.brush_settings.get('pressure_curve', 0)
+            p = max(0.0, min(1.0, p))
+            if firm:
+                p = p ** (2.0 ** (firm / 50.0))
+        k = brushes.pressure_size(p)
+        if texture is not None and brushes.is_bristles(texture):
+            k *= self._bristle_reach(texture, p)
+        k = round(k / 0.05) * 0.05
+        return max(1, int(round(base * k)))
+
+    def _bristle_reach(self, texture, p):
+        """🖌 How far the hairs that touch reach at pressure *p*, as a share
+        of the stamp size (BristleStroke): the bundle splays only to
+        0.42 + 0.58 p of it, and the outer hairs need a firmer press to touch
+        at all - a light stroke is much narrower than the brush's size. Was
+        left out: the cursor showed ~3x the painted width at a light touch."""
+        import numpy as np
+        hairs = getattr(texture, '_cursor_hairs', None)
+        if hairs is None:
+            hairs = texture._cursor_hairs = brushes.BristleStroke._make(
+                getattr(texture, 'hair_params', None) or {})
+        reach = np.hypot(hairs['u'], hairs['v'])
+        full = float(reach.max()) or 1.0
+        c = hairs['contact']
+        touch = brushes.BristleStroke._smooth(c - 0.12, c + 0.05, p)
+        on = touch > 0.4
+        share = float(reach[on].max()) / full if on.any() else 0.15
+        return (0.42 + 0.58 * p) * max(0.15, share)
+
+    def _cursor_follow_pressure(self, pressure):
+        """A stroke's point: the cursor follows its pressure."""
+        if pressure is None or pressure < 0 or not self._size_by_pressure():
+            return
+        was = self.__dict__.get('_stroke_cursor_p')
+        p = pressure if was is None else was * 0.5 + pressure * 0.5
+        self._stroke_cursor_p = p
+        self._stroke_pressures.append(pressure)
+        if self._brush_texture() is None:
+            # the round pen's ring: made again only when its size changes
+            now = time.monotonic()
+            if now - self.__dict__.get('_ring_refresh_t', 0.0) < 0.03:
+                return
+            d = max(6, min(128, self._cursor_size()))
+            if d != self.__dict__.get('_ring_shown'):
+                self._ring_refresh_t = now
+                self.image_label.setCursor(self._brush_cursor())
+
+    def _cursor_stroke_started(self):
+        self._stroke_cursor_p = None
+        self._stroke_pressures = []
+
+    def _cursor_stroke_ended(self):
+        """Between strokes the cursor is the last stroke's usual size."""
+        ps = sorted(p for p in self.__dict__.get('_stroke_pressures') or () if p > 0)
+        if len(ps) >= 3 and self._size_by_pressure() and len(set(ps)) > 1:
+            self._hover_cursor_p = ps[int(len(ps) * 0.75)]
+        self._stroke_cursor_p = None
+        self._stroke_pressures = []
+        if self._brush_texture() is None and self.free_draw_mode and self._size_by_pressure():
+            self.image_label.setCursor(self._brush_cursor())    # (a textured one: apply_tool_cursor)
+
     def _texture_cursor_key(self):
         angle, turn = self._texture_cursor_turn()
         # (the tip's own path: a procedural tip's settings are in it - the
         # 🖌 bristle cursor changes with Hairs, Flatness, Bristle ...)
         tip = self._brush_texture()
-        return (getattr(tip, 'path', None) or self.brush_settings['texture'], int(self.line_thickness),
+        return (getattr(tip, 'path', None) or self.brush_settings['texture'], self._cursor_size(),
                 round(math.degrees(angle) / 4) % 90,     # 4° steps
                 round(turn.m11()), round(turn.m12()), round(turn.m21()), round(turn.m22()),
                 angle, turn)
@@ -16279,7 +17344,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             # (the outline at the step's own angle, so a kept one is right
             # whatever angle within the step comes next)
             stepped = math.radians(key[2] * 4)
-            image = texture.outline(max(4, self.line_thickness),
+            image = texture.outline(max(4, self._cursor_size()),
                                     QTransform().rotateRadians(stepped) * key[-1], dpr)
             if image is not None:
                 ready = QCursor(QPixmap.fromImage(self._rimmed_outline(image, rim)))
@@ -16287,7 +17352,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 while len(cache) > self._CURSOR_CACHE_MAX:
                     cache.popitem(last=False)
                 return ready
-        d = max(6, min(128, int(self.line_thickness)))
+        d = max(6, min(128, self._cursor_size()))
+        self._ring_shown = d
         pix = QPixmap(d + 7, d + 7)
         pix.fill(Qt.transparent)
         p = QPainter(pix)
@@ -16311,14 +17377,14 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         path = getattr(texture, 'path', '') or ''
         hair = any(path == t or path.startswith(t + '?')
                    for t in (brushes.HAIRS, brushes.BRISTLES, brushes.RAKE))
-        return hair and self.line_thickness < self._SMALL_HAIR_CURSOR
+        return hair and self._cursor_size() < self._SMALL_HAIR_CURSOR
 
     def _small_brush_cursor(self):
         """A minimal cursor for a small brush: a thin ring the brush's size
         and four short arms outside it, black under white, the middle left
         clear so the paint under the pen stays visible."""
         dpr = self.image_label.devicePixelRatioF() if hasattr(self, 'image_label') else 1.0
-        d = max(3.0, float(self.line_thickness))
+        d = max(3.0, float(self._cursor_size()))
         gap, arm = 3.0, 6.0
         edge = int(math.ceil(d + 2 * (gap + arm) + 4)) | 1     # odd: a centre pixel
         pix = QPixmap(int(edge * dpr), int(edge * dpr))
@@ -16538,7 +17604,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     # Tools the eyedropper hands back to after a pick
     _RETURN_TOOLS = ('free_draw_tool_btn', 'eraser_tool_btn', 'line_tool_btn', 'hline_tool_btn',
                      'free_line_tool_btn', 'polyline_btn', 'lasso_fill_btn', 'polygon_fill_btn',
-                     'rect_fill_btn', 'ellipse_fill_btn', 'triangle_fill_btn', 'gradient_fill_btn')
+                     'rect_fill_btn', 'frame_fill_btn', 'ellipse_fill_btn', 'triangle_fill_btn',
+                     'gradient_fill_btn')
 
     def _shortcut_color_snap(self):
         """I: toggle the colour snap eyedropper, exactly like its button.
@@ -16550,6 +17617,20 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         btn = getattr(self, 'color_snap_btn', None)
         if btn is not None and btn.isEnabled():
             btn.toggle()
+
+    def _eyedropper_from_popup(self, on):
+        """The colour picker's eyedropper button: the eyedropper tool on / off, as its
+        own button (or I) would."""
+        btn = getattr(self, 'color_snap_btn', None)
+        if btn is not None and btn.isEnabled():
+            btn.setChecked(bool(on))
+        else:
+            self._sync_popup_eyedropper()
+
+    def _sync_popup_eyedropper(self):
+        popup = self.__dict__.get('_color_popup')
+        if popup is not None:
+            popup.set_eyedropper_on(getattr(self, 'color_snap_mode', False))
 
     def toggle_color_snap(self, checked):
         """Toggle the eyedropper color-snap tool.
@@ -16586,6 +17667,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 self._update_display_with_overlay()
             except Exception:
                 pass
+        self._sync_popup_eyedropper()
         self._update_cursor_and_status()
 
     def _disable_color_snap_silent(self):
@@ -16605,6 +17687,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self._color_snap_pending_label_pos = None
             self._color_snap_pending_global_pos = None
             # NOTE: palette panel stays open — only the ✕ close button hides it.
+        self._sync_popup_eyedropper()
 
     def _sample_color_at(self, display_x, display_y, radius=2):
         """Sample a (2*radius+1)² averaged colour from the on-screen image."""
@@ -17319,6 +18402,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             path = brushes.soft_path(settings)
         elif path == brushes.WATER:
             path = brushes.water_path(settings)
+        elif path == brushes.CHARCOAL:
+            path = brushes.charcoal_path(settings)
+        elif path == brushes.OIL:
+            path = brushes.oil_path(settings)
         texture = brushes.load_texture(path)
         if texture is None:
             return None
@@ -17487,6 +18574,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             popup.second_requested.connect(self._pick_second_from_popup)
             popup.swap_requested.connect(self.swap_colors)
             popup.second_picked.connect(self.set_second_color)
+            popup.enable_eyedropper(True)
+            popup.eyedropper_requested.connect(self._eyedropper_from_popup)
+            popup.set_eyedropper_on(getattr(self, 'color_snap_mode', False))
             popup.set_anchor(getattr(self, 'line_color_btn', None))
             popup.drag_finished.connect(lambda: self._dock_dragged('color'))
             popup.snap_hook = self._color_snap_to_paint
@@ -17602,13 +18692,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     def _show_color_box_for_painting(self, always=False):
         """Free draw picked up: open the colour picker beside it, pinned so
         the first stroke does not click it away. Left alone when already open,
-        and not while the window is hidden or minimised. *always* (a new
-        sketch, Studio on): even with ColorPenguin giving the colours."""
+        and not while the window is hidden or minimised. (*always*: kept for
+        the callers - a new sketch, Studio on.)"""
         if not self.isVisible() or self.isMinimized():
             return
-        sync = getattr(self, '_colour_sync', None)
-        if not always and sync is not None and sync.has_clients():
-            return          # 🐧 the colours come from ColorPenguin's palette
         popup = getattr(self, '_color_popup', None)
         if popup is not None and popup.isVisible():
             return
@@ -18091,61 +19178,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             if self.current_image and follows_live_color:
                 self.display_image(self.current_image)
 
-    # -- 🐧 colour sync (ColorPenguin) -----------------------------------------
-
-    def colour_sync_enabled(self):
-        # Off unless switched on in this window (right-click → 🐧), and not
-        # remembered: with several windows of this app open, only the one it
-        # was switched on in takes the colours.
-        return bool(self.__dict__.get('_colour_sync_on', False))
-
-    def _start_colour_sync(self):
-        """Answer on Rebelle's WebSocket port, so ColorPenguin (sync set to
-        Rebelle) sends its colours here. Quietly off when switched off or the
-        port is taken (Rebelle itself listening there)."""
-        if not self.colour_sync_enabled():
-            return
-        from random_image_viewer.services.color_sync import ColorSyncServer
-        if self._colour_sync is None:
-            # Started before its messages are hooked up: launching says
-            # nothing on the status bar (only in the log); later changes do.
-            self._colour_sync = ColorSyncServer(self)
-            self._colour_sync.colour_received.connect(self._on_penguin_colour)
-            self._colour_sync.second_received.connect(self._on_synced_second)
-            self._colour_sync.start()
-            self._on_colour_sync_state(self._colour_sync.state, quiet=True)
-            self._colour_sync.status_changed.connect(self._on_colour_sync_state)
-        else:
-            self._colour_sync.start()
-
-    def _on_colour_sync_state(self, state, quiet=False):
-        sync = self._colour_sync
-        port = sync.port if sync is not None else 8265
-        text = {
-            'listening': f"🐧 ColorPenguin sync on (port {port}): with its sync set to Rebelle, "
-                         f"the colours you pick there become the brush colour here",
-            'giving_way': f"🐧 Rebelle is using ColorPenguin's port {port}: colours go to Rebelle - "
-                          f"Ova Viewer takes over again once it closes",
-            'off': "🐧 ColorPenguin sync off",
-        }.get(state, "")
-        print(text)
-        if text and not quiet and hasattr(self, 'status'):
-            self.status.showMessage(text, 6000)
-
-    def toggle_colour_sync(self, on):
-        self._colour_sync_on = bool(on)
-        if on:
-            first = self._colour_sync is None
-            self._start_colour_sync()
-            if first and self._colour_sync is not None:
-                self._on_colour_sync_state(self._colour_sync.state)
-        elif self._colour_sync is not None:
-            self._colour_sync.stop()
-
     def pick_colour_under_mouse(self):
         """F8: the colour on screen under the mouse - anywhere, other windows
-        too - as the brush colour. ColorPenguin's KB sync (no Rebelle needed)
-        brings this window up and presses it over the swatch you clicked."""
+        too - as the brush colour."""
         from PySide6.QtGui import QCursor, QGuiApplication
         pos = QCursor.pos()
         screen = QGuiApplication.screenAt(pos) or QGuiApplication.primaryScreen()
@@ -18157,8 +19192,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             return
         self._on_synced_colour(QColor(grab.pixel(0, 0)), "🎨 Colour from the screen")
 
-    def _on_synced_colour(self, colour, source="🐧 Colour from ColorPenguin"):
-        """A colour from ColorPenguin (or F8): the brush colour, as a swatch
+    def _on_synced_colour(self, colour, source="🎨 Colour from the screen"):
+        """A colour from F8 (the screen): the brush colour, as a swatch
         click would make it. Mid-stroke it waits for the pen to lift (a stroke
         keeps one colour)."""
         if getattr(self, 'is_drawing_free_stroke', False) or getattr(self, 'is_drawing', False):
@@ -18171,25 +19206,6 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if getattr(self, 'free_draw_mode', False):
             self.apply_tool_cursor()        # the cursor's rim shows the new colour
         self.status.showMessage(f"{source}: {QColor(colour).name()}", 2000)
-
-    def _on_penguin_colour(self, colour):
-        """🐧 A colour from ColorPenguin: the pen colour and the second colour
-        (the 🌈 gradient's other end) both. Penguin sends one colour, the same
-        SET_BRUSH_COLOR for either of its swatches and for an Alt-click, so
-        there is no telling its second colour apart - the user's choice:
-        both follow it."""
-        self._on_synced_colour(colour)
-        self.set_second_color(QColor(colour), from_picker=True)    # (quiet: the pen's message shows)
-        gp = self.__dict__.get('_gradient_popup')
-        if gp is not None and gp.isVisible():
-            gp.set_color(QColor(colour))        # an open Second colour picker follows
-        self._sync_color_popup(force=True)
-
-    def _on_synced_second(self, colour):
-        """🐧 The second colour (the 🌈 gradient's other end) from ColorPenguin."""
-        self.set_second_color(QColor(colour))       # (the open Second colour picker follows)
-        self._sync_color_popup(force=True)
-        self.status.showMessage(f"🐧 Second colour from ColorPenguin: {QColor(colour).name()}", 2000)
 
     def _apply_waiting_synced_colour(self):
         self._synced_retry = False
@@ -18206,7 +19222,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     @line_color.setter
     def line_color(self, colour):
         # Whatever sets the brush colour (picker, palette, eyedropper,
-        # ColorPenguin, F8 ...), the floating swatch follows it.
+        # F8 ...), the floating swatch follows it.
         self._line_color = colour
         swatch = self.__dict__.get('_colour_swatch')
         if swatch is not None and swatch.isVisible():
@@ -18471,7 +19487,11 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     def start_free_draw_stroke(self, x, y, pressure=1.0):
         """⚡ PERFORMANCE: Start a new free draw stroke with aggressive caching"""
         print(f"Starting optimized free draw stroke at ({x:.1f}, {y:.1f}) with pressure {pressure:.2f}")
-        
+        # the stroke image's texture on the card: all of it at the first frame
+        # (its buffer is cleared for each stroke - see _gpu_overlay)
+        self._live_upload = None
+        self._live_upload_full = True
+
         # 🎨 PEN PRESSURE: Store initial pressure immediately
         if self.pen_pressure_enabled:
             self._current_pressure = pressure
@@ -18479,6 +19499,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         
         # Initialize stroke data with pressure information, but mark first point's pressure as pending
         self.current_stroke = [(x, y, -1)] # Use -1 to indicate pending pressure
+        self._cursor_stroke_started()
+        self._cursor_follow_pressure(pressure if self.pen_pressure_enabled else None)
         self._stamp_trail = None
         self.is_drawing_free_stroke = True
         self.last_draw_point = None # Reset last draw point
@@ -18617,6 +19639,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
 
         # Add to stroke data (store original coordinates with pressure)
         self.current_stroke.append((x, y, pressure))
+        self._cursor_follow_pressure(pressure if self.pen_pressure_enabled else None)
         if self._stamp_trail is not None:
             self._paint_live_stamps(self._stamp_trail.add(x, y, pressure, self._current_tilt()))
             self.refresh_texture_cursor()
@@ -18994,7 +20017,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         except Exception:
             return 1.0
         if (dpr <= 1.01 or self._brush_texture() is None
-                or self.brush_settings.get('mode') != 'paint' or not self._live_direct_ok()
+                or self.brush_settings.get('mode') not in ('paint', 'knife') or not self._live_direct_ok()
                 or self._brush_blend() is not None):        # (blends with the view, at its size)
             return 1.0
         return dpr
@@ -19014,7 +20037,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         mode it does not apply to)."""
         s = getattr(self, 'brush_settings', None) or {}
         name = s.get('brush_blend', 'Normal')
-        if name == 'Normal' or name not in BLEND_MODES or s.get('mode') not in ('paint', 'history'):
+        if name == 'Normal' or name not in BLEND_MODES or s.get('mode') not in ('paint', 'knife', 'history'):
             return None
         if self._brush_erasing() or getattr(self, 'eraser_mode', False):
             return None
@@ -19040,13 +20063,33 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self._bb_preview = QImage(image.size(), QImage.Format_ARGB32_Premultiplied)
         self._bb_preview.fill(Qt.transparent)
 
-    def _brush_blended(self, stroke, rect, ink=1.0):
+    _bake_gpu_failed = False
+
+    def _brush_blended(self, stroke, rect, ink=1.0, halo=None, gpu=False):
         """What the stroke makes of what is under it inside *rect* (stroke
         buffer px): blended in the brush's mode, opaque where the stroke
-        touches, see-through elsewhere (premultiplied ARGB32)."""
+        touches, see-through elsewhere (premultiplied ARGB32). *halo* (the
+        stroke buffer's size): 💦 its wet bleed, blended in the same mode and
+        laid see-through - as much as the bleed is there (opaque, a faint
+        bleed would keep a wide box of what was under it)."""
         import numpy as np
-        out = self._bb_under.copy(rect)
+        under = self._bb_under.copy(rect).convertToFormat(QImage.Format_ARGB32_Premultiplied)
         piece = stroke.copy(rect)
+        if gpu and not self._bake_gpu_failed:
+            # 🎮 on the card (drawing/gpu_wet.bake); the numpy below is the fallback.
+            # (*gpu*: the pen-up's whole stroke - the live preview's small
+            # pieces each frame cost more in buffers and a read back than this)
+            try:
+                from random_image_viewer.drawing import gpu_wet
+                from random_image_viewer.widgets.gpu_view import GpuView
+                mode = GpuView._blend_id(self._bb_mode)
+                if mode is not None:
+                    return gpu_wet.bake(under, piece.convertToFormat(QImage.Format_ARGB32_Premultiplied),
+                                        halo.copy(rect) if halo is not None else None, mode, ink)
+            except Exception as e:
+                print(f"🖍 brush blend bake on the graphics card off (on the CPU): {e!r}")
+                type(self)._bake_gpu_failed = True
+        out = under.copy()
         p = QPainter(out)
         p.setOpacity(ink)
         p.setCompositionMode(self._bb_mode)
@@ -19054,7 +20097,27 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         p.end()
         alpha = self._image_words(piece.convertToFormat(QImage.Format_ARGB32_Premultiplied)) >> 24
         words = self._image_words(out)
-        words[alpha == 0] = 0
+        if halo is not None:
+            wet = halo.copy(rect).convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            bled = under.copy()
+            p = QPainter(bled)
+            p.setOpacity(ink)
+            p.setCompositionMode(self._bb_mode)
+            p.drawImage(0, 0, wet)
+            p.end()
+            # bled = under (1 - a) + B a: B a (premultiplied, alpha a) is bled - under (1 - a)
+            a = ((self._image_words(wet) >> 24).astype(np.float32) * ink / 255.0)[..., None]
+            sh = np.array([0, 8, 16], np.uint32)
+            b = ((self._image_words(bled)[..., None] >> sh) & 0xFF).astype(np.float32)
+            u = ((self._image_words(under.convertToFormat(QImage.Format_ARGB32_Premultiplied))[..., None]
+                  >> sh) & 0xFF).astype(np.float32)
+            rgb = np.clip(b - u * (1.0 - a), 0.0, a * 255.0).astype(np.uint32)
+            only = (alpha == 0) & (a[..., 0] > 0.0)
+            soft = ((np.round(a[..., 0] * 255.0).astype(np.uint32) << 24)
+                    | (rgb[..., 2] << 16) | (rgb[..., 1] << 8) | rgb[..., 0])
+            words = np.where(only, soft, np.where(alpha == 0, 0, words)).astype(np.uint32)
+        else:
+            words[alpha == 0] = 0
         w, h = out.width(), out.height()
         data = np.ascontiguousarray(words)
         result = QImage(data.data, w, h, w * 4, QImage.Format_ARGB32_Premultiplied).copy()
@@ -19089,6 +20152,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         image = getattr(self, '_stroke_image', None)
         if image is None:
             return False
+        halo = None
         if trail is not None:
             render = (self._finished_render(trail, stamps) if stamps else None) \
                 or (self._live_stroke_render(trail, stamps) if stamps else None)
@@ -19102,6 +20166,18 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             p.end()
             box = QRect(top_left, piece.size()).intersected(buffer.rect())
             ink = 1.0
+            if self.wet_canvas and trail.settings['mode'] == 'paint':
+                # 💦 bled into the wet canvas too, in the brush's mode (see _brush_blended)
+                wet = self._wet_halo(render, self.line_thickness * self.__dict__.get('_live_scale', 1.0))
+                if wet is not None:
+                    p0 = to_screen.map(QPointF(*wet['corners'][0]))
+                    halo = QImage(image.size(), QImage.Format_ARGB32_Premultiplied)
+                    halo.fill(Qt.transparent)
+                    p = QPainter(halo)
+                    at = QPoint(round(p0.x()), round(p0.y()))
+                    p.drawImage(at, wet['image'])
+                    p.end()
+                    box = box.united(QRect(at, wet['image'].size())).intersected(buffer.rect())
         else:
             cache = self.drawing_cache
             if not cache or 'original_size' not in cache:
@@ -19118,7 +20194,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             ink = getattr(self, '_live_ink_alpha', 1.0)
         if box.isEmpty():
             return False
-        kept = self._brush_blended(buffer, box, ink)
+        kept = self._brush_blended(buffer, box, ink, halo=halo, gpu=True)
         to_picture, ok = to_screen.inverted()
         if not ok:
             return False
@@ -19128,6 +20204,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         clip = self.__dict__.get('_pending_clip')
         if clip:
             self._clip_image_mark(mark, clip)       # a shape run over: inside it only
+        elif trail is not None and stamps:
+            # ⛰ the brush it was laid with, for an impasto layer's relief: the
+            # hairs' grooves, as a stroke has (pixels alone gave a thin flat
+            # coat). Its corners now: moved later, the stamps go with them.
+            mark['relief'] = {'stamps': list(stamps), 'fill_tip': trail.texture.path,
+                              'flat': bool(trail.settings['flat']), 'corners': list(mark['corners'])}
         self.drawn_images.append(mark)
         self._undo_stack.append('image')
         return True
@@ -19163,6 +20245,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             return
         kept = getattr(self, '_live_dirty', None)
         self._live_dirty = rect if kept is None else kept.united(rect)
+        # ... and to send up to its texture on the card (see _gpu_overlay)
+        up = self.__dict__.get('_live_upload')
+        self._live_upload = rect if up is None else up.united(rect)
 
     _LIVE_FRAME_S = 0.008       # the stroke on screen at most this often (~120 a second)
 
@@ -19227,10 +20312,20 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 or not self._stamp_trail.settings['flat'] or texture is None
                 # (speckled all along: the CPU's FlatStroke lays that)
                 or self._stamp_trail.speckled
-                or getattr(texture, 'procedural', False) or self.__dict__.get('_gpu_flat_failed')
-                # (💧 the watercolour wash is worked out on the CPU: see brushes.WaterStroke)
-                or getattr(texture, 'watercolor', None)):
+                or getattr(texture, 'procedural', False) or self.__dict__.get('_gpu_flat_failed')):
             return None
+        water = getattr(texture, 'watercolor', None)
+        if water is not None:
+            # 💧 the wash on the card too (gpu_water) - unless that failed once
+            from random_image_viewer.drawing import gpu_water
+            if not gpu_water.available():
+                return None
+        charcoal = getattr(texture, 'charcoal', None)
+        if charcoal is not None:
+            # ✏ charcoal is laid only on the card (gpu_charcoal)
+            from random_image_viewer.drawing import gpu_charcoal
+            if not gpu_charcoal.available():
+                return None
         try:
             from random_image_viewer.drawing.gpu_paint import GpuLayer, GpuFlatStroke
             from random_image_viewer.drawing.gpu_flat import GpuBristleStroke
@@ -19244,12 +20339,26 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                         pass
                 layer = self._gpu_flat_layer = GpuLayer(w, h, precision='byte')
             self._gpu_flat_dirty = False
+            if water is not None:
+                from random_image_viewer.drawing.gpu_water import GpuWaterStroke
+                return GpuWaterStroke(layer, texture)
+            if charcoal is not None:
+                from random_image_viewer.drawing.gpu_charcoal import GpuCharcoalStroke
+                return GpuCharcoalStroke(layer, texture)
             if brushes.is_bristles(texture):
                 # 🖌 every hair a strip on the card, a pen event one draw: a
                 # couple of hundred hairs at ~0.5 ms (the CPU's lines: ~15 ms)
                 return GpuBristleStroke(layer, brushes.BristleStroke(QRect(0, 0, w, h), buffers=False))
             return GpuFlatStroke(layer)
         except Exception as e:
+            if water is not None:
+                from random_image_viewer.drawing import gpu_water
+                gpu_water.failed(e)
+                return None
+            if charcoal is not None:
+                from random_image_viewer.drawing import gpu_charcoal
+                gpu_charcoal.failed(e)
+                return None
             print(f"🎮 GPU brush off, the CPU one paints: {e}")
             self._gpu_flat_failed = True
             return None
@@ -19262,9 +20371,18 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 and hasattr(gpu, 'draw_brush_blend')
                 and gpu._blend_id(self._brush_blend()) is not None)
 
-    def _gpu_flat_off(self):
-        self._gpu_flat_failed = True
+    def _gpu_flat_off(self, error=None):
+        self.__dict__.pop('_halo_settle', None)
+        self._live_halo_release()
         gflat = self.__dict__.pop('_gpu_flat', None)
+        if getattr(gflat, 'is_water', False):
+            from random_image_viewer.drawing import gpu_water
+            gpu_water.failed(error)         # (💧 the wash alone: the other brushes stay on the card)
+        elif getattr(gflat, 'is_charcoal', False):
+            from random_image_viewer.drawing import gpu_charcoal
+            gpu_charcoal.failed(error)
+        else:
+            self._gpu_flat_failed = True
         if gflat is not None:
             try:
                 gflat.cancel()
@@ -19287,11 +20405,22 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 gflat.cancel()
                 return None
             image = gflat.read_overlay(box)
+            fbo = getattr(gflat, 'overlay_fbo', None)
+            if fbo is not None:
+                # (💦 the bleed goes on spreading from it after the pen-up: _halo_settle_start)
+                self._last_gpu_overlay = (fbo, QRect(box), gflat.overlay_size)
             gflat.cancel()
             return (QTransform(self._stamp_to_screen), image, box.topLeft())
         except Exception as e:
             print(f"🎮 GPU brush read back failed: {e}")
-            self._gpu_flat_failed = True
+            if getattr(gflat, 'is_water', False):
+                from random_image_viewer.drawing import gpu_water
+                gpu_water.failed(e)
+            elif getattr(gflat, 'is_charcoal', False):
+                from random_image_viewer.drawing import gpu_charcoal
+                gpu_charcoal.failed(e)
+            else:
+                self._gpu_flat_failed = True
             return None
 
     def _flush_flat_live(self):
@@ -19321,16 +20450,209 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     print(f"🎮 GPU rub read back failed: {e}")
             if rect is not None:
                 self._mark_live_dirty(rect)
+                self._live_halo_update(gflat)
         pending = self.__dict__.get('_flat_pending')
         self._flat_pending = None
         live = getattr(self, '_flat_live', None)
         image = getattr(self, '_stroke_image', None)
         if pending is None or pending.isEmpty() or live is None or image is None or image.isNull():
             return
+        if self._gl_live_shown(live):
+            # 🎮 Smear / Push on the card: composed there, into the texture the
+            # GPU canvas draws (see _gpu_overlay) - no CPU image, no upload
+            try:
+                live._gl.preview(pending)
+                return
+            except Exception as e:
+                live._gl_off(e)
         painter = QPainter(image)
         painter.setCompositionMode(QPainter.CompositionMode_Source)
         painter.drawImage(pending.topLeft(), live.compose(pending))
         painter.end()
+
+    # -- 💦 the bleed of the stroke being drawn (gpu_wet.LiveHalo) ---------------
+
+    def _wet_canvas_for(self, to_picture, x0, y0, bw, bh):
+        """gpu_wet's canvas tuple (height map, key, tX, tY) for a halo region
+        (layer px): region uv -> the canvas's tiles. None without a canvas."""
+        if not self.canvas_weave:
+            return None
+        regions = self._weave_regions()
+        if not regions:
+            return None
+        from random_image_viewer.drawing import weave
+        rx, ry, rw, rh = regions[0]
+        side = weave.tile_px(self.canvas_weave, max(rw, rh)) * self.canvas_weave_scale / 100.0
+        b = to_picture
+        tx = (b.m11() * bw / side, b.m21() * bh / side, (b.m11() * x0 + b.m21() * y0 + b.dx() - rx) / side)
+        ty = (b.m12() * bw / side, b.m22() * bh / side, (b.m12() * x0 + b.m22() * y0 + b.dy() - ry) / side)
+        return (weave.height_tile(self.canvas_weave, 1024), self.canvas_weave, tx, ty)
+
+    def _live_halo_update(self, gflat):
+        """The stroke's bleed into the wet canvas, as it is drawn: made on the
+        card from the GPU stroke's own texture, drawn under it (see _gpu_overlay).
+        Made at the pen-up alone, it popped in late - a blurred copy of the stroke."""
+        if (not self.wet_canvas or self.wet_water <= 0 or self.__dict__.get('_live_halo_failed')
+                or self._stamp_trail is None or self._stamp_trail.settings.get('mode') != 'paint'
+                or self._brush_erasing() or getattr(gflat, 'overlay_fbo', None) is None
+                or getattr(self, '_stamp_to_screen', None) is None):
+            return
+        try:
+            halo = self.__dict__.get('_live_halo')
+            if halo is None:
+                from random_image_viewer.drawing.gpu_wet import LiveHalo
+                ow, oh = gflat.overlay_size
+                halo = self._live_halo = LiveHalo(ow, oh)
+            water = self.wet_water / 100.0
+            size_px = self.line_thickness * self.__dict__.get('_live_scale', 1.0)
+            sigma = max(2.0, size_px * (0.35 + 1.1 * water))        # (as _wet_halo)
+            pad = int(math.ceil(sigma * 3)) + 2
+            to_picture, ok = self._stamp_to_screen.inverted()
+            canvas_for = (lambda x0, y0, bw, bh: self._wet_canvas_for(to_picture, x0, y0, bw, bh)) if ok else (lambda *a: None)
+            # young while the pen is down: the water has just begun to spread (it goes on
+            # to its full reach after the pen-up, see _halo_settle_start - as wet paint does)
+            box = halo.update(gflat.overlay_fbo, gflat.bounds(), pad, sigma * self._HALO_YOUNG,
+                              water * (0.55 + 0.45 * self._HALO_YOUNG),
+                              self.__dict__.get('_wet_seed') or 0.0, canvas_for)
+            if box is not None:
+                self._mark_live_dirty(box)
+        except Exception as e:
+            print(f"💦 live bleed off (the pen-up's stays): {e!r}")
+            self._live_halo_failed = True
+            self._live_halo_release()
+
+    _HALO_YOUNG = 0.45          # the bleed's reach while the pen is down, share of its full
+    _HALO_SETTLE_S = 1.2        # ... and how long it goes on spreading after the pen-up
+
+    def _halo_settle_start(self, stroke, size_px):
+        """💦 After the pen-up the water goes on working: the stroke's bleed on the
+        card (the live halo, from the finished GPU stroke's texture) spreads from
+        its young reach to the full one over _HALO_SETTLE_S, then the stroke
+        bakes its halo (_halo_settle_finish). As Rebelle's wet paint: it moves
+        after you lift the pen, it does not pop in. True when it settles so
+        (a GPU stroke on the GPU canvas, not a brush blend); else bake now."""
+        halo = self.__dict__.get('_live_halo')
+        last = self.__dict__.pop('_last_gpu_overlay', None)
+        if (halo is None or halo.box is None or last is None or self.__dict__.get('_bb_under') is not None
+                or getattr(self, '_stamp_to_screen', None) is None):
+            return False
+        to_picture, ok = self._stamp_to_screen.inverted()
+        if not ok:
+            return False
+        water = self.wet_water / 100.0
+        sigma = max(2.0, size_px * (0.35 + 1.1 * water))
+        self._halo_settle = {'stroke': stroke, 'size': size_px, 'fbo': last[0], 'bounds': last[1],
+                             'render': stroke.render,       # (the stroke may drop its render once laid)
+                             'sigma': sigma, 'pad': int(math.ceil(sigma * 3)) + 2, 'water': water,
+                             'seed': self.__dict__.get('_wet_seed') or 0.0, 'to_picture': to_picture,
+                             'opacity': self.active_layer.opacity / 100.0 if self.active_layer.visible else 0.0,
+                             'blend': getattr(self.active_layer, 'blend', 'Normal'), 't0': time.perf_counter()}
+        timer = self.__dict__.get('_halo_timer')
+        if timer is None:
+            timer = self._halo_timer = QTimer(self)
+            timer.setInterval(66)           # (15 a second: a slow spread needs no more; each tick redraws the canvas)
+            timer.timeout.connect(self._halo_settle_tick)
+        timer.start()
+        return True
+
+    def _halo_settle_tick(self):
+        s = self.__dict__.get('_halo_settle')
+        halo = self.__dict__.get('_live_halo')
+        if s is None or halo is None:
+            self._halo_timer.stop()
+            return
+        e = min(1.0, (time.perf_counter() - s['t0']) / self._HALO_SETTLE_S)
+        ease = 1.0 - (1.0 - e) ** 2
+        young = self._HALO_YOUNG
+        k = young + (1.0 - young) * ease
+        try:
+            halo.update(s['fbo'], s['bounds'], s['pad'], s['sigma'] * k, s['water'] * (0.55 + 0.45 * k),
+                        s['seed'], lambda x0, y0, bw, bh: self._wet_canvas_for(s['to_picture'], x0, y0, bw, bh))
+        except Exception as ex:
+            print(f"💦 settling bleed off: {ex!r}")
+            e = 1.0
+        gpu = self.__dict__.get('_gpu_canvas')
+        if gpu is not None and gpu.active:
+            gpu._full = True
+            gpu.update()
+        if e >= 1.0:
+            self._halo_settle_finish()
+
+    def _halo_settle_finish(self):
+        """The settling bleed baked: the stroke's halo made (the full reach) and
+        the stroke laid again with it - it is the layer's last mark, so taking it
+        off and putting it back goes through the layer's kept patches, not the
+        whole layer again."""
+        try:
+            self._halo_settle_finish_now()
+        except Exception as ex:
+            import traceback
+            print(f"💦 settle finish failed: {ex!r}\n{traceback.format_exc()}")
+            self.__dict__.pop('_halo_settle', None)
+            self._live_halo_release()
+
+    def _halo_settle_finish_now(self):
+        s = self.__dict__.pop('_halo_settle', None)
+        timer = self.__dict__.get('_halo_timer')
+        if timer is not None:
+            timer.stop()
+        if s is None:
+            return
+        self._live_halo_release()
+        stroke = s['stroke']
+        render = stroke.render if stroke.render is not None else s.get('render')
+        try:
+            halo = self._wet_halo(render, s['size']) if render is not None else None
+        except Exception as ex:
+            print(f"💦 bleed at the settle's end failed: {ex!r}")
+            halo = None
+        if halo is None:
+            print("💦 the settled bleed came back empty (no render to bleed from)")
+            return
+        marks = self.drawn_free_strokes
+        layer = next((L for L in self.layers if any(m is stroke for _k, m in self._ordered_marks(L))),
+                     self.active_layer)
+        if marks and marks[-1] is stroke and self.current_image and sum(1 for _ in self._ordered_marks(layer)) <= 1:
+            # the layer's only mark: its kept canvas dropped (one mark laid again is cheap -
+            # and an emptied list leaves the kept count as it was, so the step-back below
+            # would see nothing new when it is put back)
+            stroke.halo = halo
+            layer.raster = None
+            layer.canvas_patches = []
+            layer.height_map = None
+        elif marks and marks[-1] is stroke and self.current_image:
+            # the layer steps back one mark through its kept patches (no display: ~5 ms), the
+            # stroke gets its halo and is laid again at the next redraw - one, debounced. Two
+            # whole displays here, at every pen-down after a stroke, were a hitch each time.
+            marks.pop()
+            try:
+                self._layer_canvas(layer, list(self._ordered_marks(layer)))
+            except Exception as ex:
+                print(f"💦 the layer's step back failed, laid again whole: {ex!r}")
+                layer.raster = None
+                layer.canvas_patches = []
+                layer.height_map = None
+            stroke.halo = halo
+            marks.append(stroke)
+        else:
+            stroke.halo = halo
+            self._invalidate_line_caches()
+        self._layer_redraw_timer.start()
+
+    def _live_halo_release(self):
+        halo = self.__dict__.pop('_live_halo', None)
+        if halo is not None:
+            try:
+                halo.release()
+            except Exception:
+                pass
+
+    def _gl_live_shown(self, live):
+        """🎮 The stroke being drawn works on the card (drag_gl) and the GPU
+        canvas draws it from there (no effects over it while it is drawn)."""
+        gpu = self.__dict__.get('_gpu_canvas')
+        return (getattr(live, '_gl', None) is not None and self.__dict__.get('_gpu_display')
+                and gpu is not None and gpu.active and not self._live_with_effects())
 
     def _update_display_with_overlay(self):
         """⚡ TIMER-BASED: Update display only when timer fires for optimal performance"""
@@ -19668,6 +20990,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         """⚡ OPTIMIZED FINALIZATION: Clean finalization with single redraw"""
         print(f"Ending optimized free draw stroke")
         self._last_paint_t = time.monotonic()      # 🛟 the autosave waits for the pen to rest
+        self._cursor_stroke_ended()                 # the cursor: the stroke's usual size from now
 
         trail, self._stamp_trail = self._stamp_trail, None
         rubbing = self._brush_erasing()
@@ -19681,6 +21004,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         elif trail is not None and self.current_stroke is not None:
             # A textured stroke: a tap leaves a stamp too.
             stamps = trail.finish(self._tablet_pressure if self.pen_pressure_enabled else 1.0)
+            if stamps and trail.settings['mode'] not in self._NOT_PAINT:
+                self._wet_record((self.drawing_cache or {}).get('original_size'), stamps=stamps)  # 💧
             if self.__dict__.get('_bb_under') is not None:
                 baked = bool(stamps) and self._bake_brush_blend(trail, stamps)    # 🖍 / 🕘 brush blend
             else:
@@ -19705,6 +21030,13 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 stroke.gpu_render = self.__dict__.get('_gpu_flat') is not None
                 stroke.render = (self._finished_render(trail, stamps)
                                  or self._live_stroke_render(trail, stamps))
+                if (self.wet_canvas and stroke.render is not None
+                        and trail.settings['mode'] == 'paint'):
+                    # 💦 bled into the wet canvas (the brush size in the render's px) - after
+                    # the water has spread for a moment where the card shows it spreading
+                    size_px = self.line_thickness * self.__dict__.get('_live_scale', 1.0)
+                    if not self._halo_settle_start(stroke, size_px):
+                        stroke.halo = self._wet_halo(stroke.render, size_px)
                 if isinstance(live_hairs, brushes.BristleStroke) and live_hairs.recorded:
                     # 🖌 Wet: the colours each hair picked up, kept with the stroke
                     stroke.stamps = live_hairs.stamped(list(stroke.stamps))
@@ -19726,6 +21058,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             # Its width in picture pixels as drawn now: in the layer's image
             # it stays exactly as seen when the pen lifted, and zooms with it.
             stroke.pic_width = max(1, int(self.line_thickness)) / self._view_scale()
+            if not rubbing:
+                self._wet_record((self.drawing_cache or {}).get('original_size'),
+                                 points=self.current_stroke, width=stroke.pic_width)      # 💧
             self.drawn_free_strokes.append(stroke)
             self._undo_stack.append('free_stroke')
             print(f"Stroke completed with {len(self.current_stroke)} points, total strokes: {len(self.drawn_free_strokes)}")
@@ -19738,6 +21073,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.current_stroke = None
         self.is_drawing_free_stroke = False
         self._live_direct, self._live_dirty = False, None
+        if self.__dict__.get('_halo_settle') is None:
+            self._live_halo_release()       # 💦 (the baked halo takes over; or it settles on, see above)
+        self._bb_halo_note = None
+        self.__dict__.pop('_last_gpu_overlay', None)
         self._erase_live = None
         self._bb_under = self._bb_preview = None
         self.stroke_update_timer.stop()
@@ -20202,6 +21541,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     def paint_dot_grid(self, painter):
         """The ∴ dot grid and the ✛ cross grid, those on, onto *painter*
         (canvas / label coordinates)."""
+        if self.canvas_weave and self.current_image and not self._guides_off_for_video():
+            self.paint_canvas_weave(painter)        # 🧵 the canvas's texture, under the guides
+        if self.show_wet_paint and self.current_image and not self._guides_off_for_video():
+            self.paint_wet_view(painter)            # 👁 what is still wet
+        if self.corner_marks and self.current_image and not self._guides_off_for_video():
+            self.paint_corner_marks(painter)
         if not (getattr(self, 'lines_visible', True) and self.current_image):
             return
         if self._guides_off_for_video():
@@ -20210,9 +21555,20 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             self._paint_point_grid(painter, self.dot_grid_spacing(), self._DOT_GRID_COLOUR, 0)
         if self.cross_grid:
             self._paint_point_grid(painter, self.cross_grid_spacing(), self.cross_grid_colour(),
-                                   self.cross_grid_size())
+                                   self.cross_grid_size(), fit=self.cross_grid_fit)
 
-    def _paint_point_grid(self, painter, spacing, colour, cross_px, pixel_ratio=None):
+    @staticmethod
+    def _grid_axis(start, length, step, fit):
+        """Positions along one side: every *step* from *start*; *fit*: the
+        step nearest to it that divides *length* evenly, so the first and
+        the last land on the canvas edges (its corners)."""
+        import numpy as np
+        if fit and length > 0:
+            n = max(1, int(round(length / step)))
+            return start + np.linspace(0.0, float(length), n + 1)
+        return start + np.arange(0.0, length + 0.5, step)
+
+    def _paint_point_grid(self, painter, spacing, colour, cross_px, pixel_ratio=None, fit=False):
         """Points every *spacing* picture px over the sheet (so they stay on
         it as it zooms, pans and turns): a single screen pixel each, or a
         cross *cross_px* real screen pixels wide, 1 px thin. Every 2nd, 4th
@@ -20255,8 +21611,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                            for r in (parts['painting'], parts['picture'])]
         gxs, gys = [], []
         for rx, ry, rw, rh in regions:
-            xs = rx + np.arange(0.0, rw + 0.5, step)
-            ys = ry + np.arange(0.0, rh + 0.5, step)
+            xs = self._grid_axis(rx, rw, step, fit)
+            ys = self._grid_axis(ry, rh, step, fit)
             if len(xs) * len(ys) > 400_000:
                 return
             mx, my = np.meshgrid(xs, ys)
@@ -20302,6 +21658,576 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             rects.append(QRectF(x * u, (y + thick) * u, thick * u, arm * u))        # arm below
         return rects
 
+    # -- ⌜ corner marks ----------------------------------------------------
+    #
+    # A small cross on each corner of the canvas (in ◧ Studio on each
+    # side's corners): where the sheet starts, when it and the room around
+    # it are both dark. Light with a dark rim - seen on any colour; a fixed
+    # size on screen at any zoom. Only on screen, never saved; they show
+    # with the guides hidden too. Toggled in the ✛ button's right-click menu.
+
+    _CORNER_ARM = 10                        # screen px each way from the corner
+
+    @property
+    def corner_marks(self):
+        v = self.__dict__.get('_corner_marks')
+        if v is None:
+            if self.__dict__.get('_settings') is None:
+                return False
+            v = self._corner_marks = str(self._setting("corner_marks", "false")).lower() in ("true", "1")
+        return v
+
+    def set_corner_marks(self, on):
+        self._corner_marks = bool(on)
+        self._settings.setValue("corner_marks", "true" if on else "false")
+        self.image_label.update()
+        gpu = self.__dict__.get('_gpu_canvas')
+        if gpu is not None and gpu.active:
+            gpu._full = True
+            gpu.update()
+        self.status.showMessage(f"⌜ Corner marks {'on' if on else 'off'}", 2500)
+
+    def paint_corner_marks(self, painter):
+        to_screen = self._fill_screen_mapper()
+        if to_screen is None:
+            return
+        try:
+            uw, uh = self._sheet_unrotated()
+        except Exception:
+            return
+        regions = [(0, 0, uw, uh)]
+        if getattr(self, 'studio_mode', False):
+            parts = self._export_parts()
+            if 'painting' in parts and 'picture' in parts:
+                regions = [(r.x(), r.y(), r.width(), r.height())
+                           for r in (parts['painting'], parts['picture'])]
+        try:
+            dpr = float(self.image_label.devicePixelRatioF()) or 1.0
+        except Exception:
+            dpr = 1.0
+        u = 1.0 / dpr
+        arm = int(round(self._CORNER_ARM * dpr))
+        lines = []
+        for rx, ry, rw, rh in regions:
+            for x, y in ((rx, ry), (rx + rw, ry), (rx, ry + rh), (rx + rw, ry + rh)):
+                p = to_screen(x, y)
+                cx, cy = round(p.x() * dpr), round(p.y() * dpr)     # whole device pixels: crisp
+                lines.append((cx - arm, cy, cx + arm + 1, cy + 1))
+                lines.append((cx, cy - arm, cx + 1, cy + arm + 1))
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setPen(Qt.NoPen)
+        rim = max(1, int(round(dpr)))       # one screen px of dark around the light
+        painter.setBrush(QColor(0, 0, 0, 170))
+        painter.drawRects([QRectF((x0 - rim) * u, (y0 - rim) * u, (x1 - x0 + 2 * rim) * u,
+                                  (y1 - y0 + 2 * rim) * u) for x0, y0, x1, y1 in lines])
+        painter.setBrush(QColor(235, 235, 235, 230))
+        painter.drawRects([QRectF(x0 * u, y0 * u, (x1 - x0) * u, (y1 - y0) * u)
+                           for x0, y0, x1, y1 in lines])
+        painter.restore()
+
+    # -- 🧵 canvas weave ---------------------------------------------------
+    #
+    # The canvas's own texture - fine linen, cotton canvas or coarse jute
+    # (see drawing/weave.py) - lit from the top left and laid over the sheet
+    # as light and shade, so it shows through the paint as a real canvas
+    # does. Its threads are a set count across the sheet's long side (the
+    # painting side in ◧ Studio), so it is the same canvas at any zoom; on
+    # screen it is made at the screen's own pixels (crisp) and fades out
+    # when the threads get too fine to show. It goes into what is saved
+    # too (not into "painting only", which is on transparent).
+
+    @property
+    def canvas_weave(self):
+        v = self.__dict__.get('_canvas_weave')
+        if v is None:
+            if self.__dict__.get('_settings') is None:
+                return ''
+            from random_image_viewer.drawing import weave
+            v = str(self._setting("canvas_weave", "") or "")
+            self._canvas_weave = v = weave.canon(v)      # (an old 'jute': the rough canvas)
+        return v
+
+    @property
+    def canvas_weave_strength(self):
+        v = self.__dict__.get('_canvas_weave_strength')
+        if v is None:
+            try:
+                v = int(float(self._setting("canvas_weave_strength", 55) or 55))
+            except (TypeError, ValueError):
+                v = 55
+            self._canvas_weave_strength = v = max(5, min(100, v))
+        return v
+
+    @property
+    def canvas_weave_scale(self):
+        """🧵 How big the canvas's threads are, % of the canvas kind's own (25..400)."""
+        v = self.__dict__.get('_canvas_weave_scale')
+        if v is None:
+            try:
+                v = int(float(self._setting("canvas_weave_scale", 100) or 100))
+            except (TypeError, ValueError):
+                v = 100
+            self._canvas_weave_scale = v = max(25, min(400, v))
+        return v
+
+    def set_canvas_weave_scale(self, value):
+        self._canvas_weave_scale = max(25, min(400, int(value)))
+        self._settings.setValue("canvas_weave_scale", self._canvas_weave_scale)
+        self._weave_changed(f"🧵 Canvas scale {self._canvas_weave_scale} %")
+
+    # 💦 Wet canvas: water on the canvas - all paint stays wet (Smudge, Blend and
+    # wet hairs move all of it), and a painting stroke bleeds into the wet
+    # canvas when the pen lifts: a soft halo of its colour, further where the
+    # canvas is low (the 🧵 weave's gaps), unevenly (blooms). Water: how far.
+    @property
+    def wet_canvas(self):
+        v = self.__dict__.get('_wet_canvas_on')
+        if v is None:
+            if self.__dict__.get('_settings') is None:
+                return False
+            raw = self._setting("wet_canvas", False)
+            v = self._wet_canvas_on = raw in (True, 'true', 'True', '1', 1)
+        return v
+
+    @property
+    def wet_water(self):
+        v = self.__dict__.get('_wet_water')
+        if v is None:
+            try:
+                v = int(float(self._setting("wet_water", 50) or 50))
+            except (TypeError, ValueError):
+                v = 50
+            self._wet_water = v = max(0, min(100, v))
+        return v
+
+    def set_wet_canvas(self, on):
+        self._wet_canvas_on = bool(on)
+        self._settings.setValue("wet_canvas", self._wet_canvas_on)
+        self.status.showMessage("💦 Wet canvas: paint stays wet and bleeds into the canvas as you lift "
+                                "the pen (Water: how far)" if on else "💦 The canvas is dry again", 4000)
+        self._sync_real_paint()
+
+    def set_wet_water(self, value):
+        self._wet_water = max(0, min(100, int(value)))
+        self._settings.setValue("wet_water", self._wet_water)
+        self.status.showMessage(f"💦 Water {self._wet_water} %", 2000)
+        self._sync_real_paint()
+
+    _wet_gpu_failed = False
+
+    def _wet_halo_gpu(self, src, to_screen, top_left, pad, sigma, water):
+        """💦 _wet_halo on the graphics card (drawing/gpu_wet): the mark, or
+        None when the card cannot (then the CPU does it)."""
+        if self._wet_gpu_failed:
+            return None
+        try:
+            import random as _random
+            from random_image_viewer.drawing import gpu_wet, weave
+            to_picture, ok = to_screen.inverted()
+            if not ok:
+                return None
+            x0, y0 = top_left.x() - pad, top_left.y() - pad
+            bw, bh = src.width() + 2 * pad, src.height() + 2 * pad
+            canvas = None
+            if self.canvas_weave:
+                regions = self._weave_regions()
+                if regions:
+                    rx, ry, rw, rh = regions[0]
+                    side = weave.tile_px(self.canvas_weave, max(rw, rh)) * self.canvas_weave_scale / 100.0
+                    b = to_picture
+                    # halo uv -> its px (x0 + u bw) -> picture -> canvas tiles
+                    tx = (b.m11() * bw / side, b.m21() * bh / side,
+                          (b.m11() * x0 + b.m21() * y0 + b.dx() - rx) / side)
+                    ty = (b.m12() * bw / side, b.m22() * bh / side,
+                          (b.m12() * x0 + b.m22() * y0 + b.dy() - ry) / side)
+                    canvas = (weave.height_tile(self.canvas_weave, 1024), self.canvas_weave, tx, ty)
+            seed = self.__dict__.get('_wet_seed')
+            if seed is None:
+                seed = _random.random() * 1000.0
+            img = gpu_wet.halo(src, pad, sigma, water, seed, canvas)
+            corners = [to_picture.map(QPointF(px, py)) for px, py in ((x0, y0), (x0 + bw, y0), (x0, y0 + bh))]
+            return {'image': img, 'corners': [(c.x(), c.y()) for c in corners]}
+        except Exception as e:
+            print(f"💦 wet halo on the graphics card off (on the CPU): {e!r}")
+            self._wet_gpu_failed = True
+            return None
+
+    def _wet_halo(self, render, size_px):
+        """💦 A painting stroke bled into the wet canvas: from its *render*
+        (view transform, image, top-left - see _finished_render), a halo of
+        its colour round it, as {'image', 'corners'} in picture coordinates
+        (drawn with it, see _paint_snapshot) - or None. *size_px*: the brush
+        size in the render's pixels."""
+        try:
+            import cv2
+            import numpy as np
+            from random_image_viewer.drawing import weave
+            to_screen, image, top_left = render
+            water = self.wet_water / 100.0
+            if water <= 0.0 or image is None or image.isNull():
+                return None
+            # how far it runs: a brush width and a half at full water (was 0.6 of it: "weak,
+            # not like more water"); the GPU blurs a scaled-down copy, so a wide sigma is cheap
+            sigma = max(2.0, size_px * (0.35 + 1.1 * water))
+            pad = int(math.ceil(sigma * 3)) + 2
+            src = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            gpu = self._wet_halo_gpu(src, to_screen, top_left, pad, sigma, water)
+            if gpu is not None:
+                return gpu          # (🎮 on the card: the CPU below is the fallback)
+            w, h = src.width(), src.height()
+            a = np.frombuffer(src.constBits(), np.uint8, count=src.bytesPerLine() * h).reshape(
+                h, src.bytesPerLine())[:, :w * 4].reshape(h, w, 4).astype(np.float32)
+            big = np.zeros((h + 2 * pad, w + 2 * pad, 4), np.float32)
+            big[pad:pad + h, pad:pad + w] = a
+            blurred = cv2.GaussianBlur(big, (0, 0), sigma)
+            own = big[..., 3:4] / 255.0
+            # the colour as it spread (straight), and how far: the blurred
+            # coverage lifted (a thin stroke's blur is faint - the water
+            # carries its colour out all the same), outside the stroke only
+            spread = blurred[..., 3:4] / 255.0
+            colour = blurred[..., :3] / np.maximum(spread, 1e-4)
+            k = np.power(np.clip(spread, 0.0, 1.0), 0.45) * (0.45 + 0.75 * water) * (1.0 - own)
+            fade = np.clip((spread - 0.002) / 0.038, 0.0, 1.0)
+            k = k * fade * fade * (3.0 - 2.0 * fade)      # (as gpu_wet's: no faint edge where it runs thin)
+
+            def _sm(e0, e1, x):
+                t = np.clip((x - e0) / (e1 - e0), 0.0, 1.0)
+                return t * t * (3.0 - 2.0 * t)
+            rim = _sm(0.012, 0.06, spread) * (1.0 - _sm(0.06, 0.18, spread))     # 💦 pooled at the water's edge
+            bh, bw = big.shape[:2]
+            # blooms: the water spreads unevenly - a slow noise
+            rng = np.random.default_rng()
+            cells = rng.random((max(2, bh // 24), max(2, bw // 24))).astype(np.float32)
+            bloom = cv2.resize(cells, (bw, bh), interpolation=cv2.INTER_CUBIC)
+            k = k * (0.4 + 1.2 * bloom[..., None])
+            k = k + rim * (0.25 + 0.5 * water) * (1.0 - own) * (0.6 + 0.8 * bloom[..., None])
+            x0, y0 = top_left.x() - pad, top_left.y() - pad
+            if self.canvas_weave:
+                # further where the canvas is low: the water runs in its gaps
+                regions = self._weave_regions()
+                if regions:
+                    rx, ry, rw, rh = regions[0]
+                    side = weave.tile_px(self.canvas_weave, max(rw, rh)) * self.canvas_weave_scale / 100.0
+                    hm = weave.heights_for(self.canvas_weave, side, (rx, ry), to_screen, (x0, y0, bw, bh))
+                    if hm is not None:
+                        k = k * (0.45 + 1.1 * (1.0 - hm.astype(np.float32) / 255.0))[..., None]
+            alpha = np.clip(k, 0.0, 1.0)
+            halo = np.empty_like(blurred)
+            halo[..., :3] = np.clip(colour, 0, 255) * alpha               # premultiplied
+            halo[..., 3:4] = alpha * 255.0
+            out8 = np.ascontiguousarray(halo.astype(np.uint8))
+            img = QImage(out8.data, bw, bh, bw * 4, QImage.Format_ARGB32_Premultiplied).copy()
+            to_picture, ok = to_screen.inverted()
+            if not ok:
+                return None
+            corners = [to_picture.map(QPointF(px, py)) for px, py in ((x0, y0), (x0 + bw, y0), (x0, y0 + bh))]
+            return {'image': img, 'corners': [(c.x(), c.y()) for c in corners]}
+        except Exception as e:
+            print(f"💦 wet halo: {e!r}")
+            return None
+
+    def _weave_changed(self, message):
+        timer = self.__dict__.get('_layer_redraw_timer')
+        if timer is not None:
+            timer.start()               # 🧵 the layers again: their tooth follows the weave
+        self.image_label.update()
+        gpu = self.__dict__.get('_gpu_canvas')
+        if gpu is not None and gpu.active:
+            gpu._full = True
+            gpu.update()
+        self.status.showMessage(message, 3000)
+        self._sync_real_paint()
+
+    def set_canvas_weave(self, kind):
+        from random_image_viewer.drawing import weave
+        kind = weave.canon(kind)
+        if kind:
+            try:
+                weave._load(kind)       # (your own texture: read now, a bad one said now)
+            except Exception as e:
+                self.status.showMessage(f"🧵 Could not use that as a canvas: {e}", 5000)
+                return
+        self._canvas_weave = kind
+        self._settings.setValue("canvas_weave", kind)
+        self._weave_changed(f"🧵 Canvas: {weave.name(kind)}" if kind else "🧵 Canvas weave off")
+
+    def choose_canvas_texture(self):
+        """📁 Your own canvas: a photo or scan of one, tiled (see weave._own_maps)."""
+        from PySide6.QtWidgets import QFileDialog
+        from random_image_viewer.drawing import weave
+        path, _ = QFileDialog.getOpenFileName(self, "A photo of a canvas (it is tiled over the sheet)",
+                                              self._setting("canvas_texture_dir", "") or "",
+                                              "Pictures (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)")
+        if path:
+            self._settings.setValue("canvas_texture_dir", os.path.dirname(path))
+            self.set_canvas_weave(weave.FILE + path)
+
+    def set_canvas_weave_strength(self, value):
+        self._canvas_weave_strength = max(5, min(100, int(value)))
+        self._settings.setValue("canvas_weave_strength", self._canvas_weave_strength)
+        self._weave_changed(f"🧵 Canvas weave strength {self._canvas_weave_strength} %")
+
+    def _weave_regions(self):
+        """The parts of the sheet the weave covers, as (x, y, w, h) in picture px."""
+        uw, uh = self._sheet_unrotated()
+        if getattr(self, 'studio_mode', False):
+            part = self._export_parts().get('painting')
+            if part is not None:
+                return [(part.x(), part.y(), part.width(), part.height())]
+        return [(0, 0, uw, uh)]
+
+    # -- 🧵 tooth: thin paint breaks up on the threads (see weave.apply_tooth).
+    # Done to each layer's paint as a whole, where impasto is: the layer's
+    # picture-sized image (_canvas_tooth: the GPU canvas, _layer_image) and,
+    # for a file, the layer laid at the file's size (_tooth_device). Kept per
+    # layer until its paint or the weave changes. The stroke being drawn shows
+    # without it; it settles into the threads when the pen lifts.
+
+    @property
+    def canvas_tooth(self):
+        v = self.__dict__.get('_canvas_tooth_on')
+        if v is None:
+            if self.__dict__.get('_settings') is None:
+                return True
+            raw = self._setting("canvas_tooth", True)
+            v = self._canvas_tooth_on = raw not in (False, 'false', 'False', '0', 0)
+        return v
+
+    def set_canvas_tooth(self, on):
+        self._canvas_tooth_on = bool(on)
+        self._settings.setValue("canvas_tooth", self._canvas_tooth_on)
+        self._weave_changed("🧵 Thin paint catches on the threads" if on else
+                            "🧵 Tooth off: thin paint lies evenly over the weave")
+
+    def _tooth_on(self):
+        return bool(self.canvas_weave and self.canvas_tooth and self.current_image)
+
+    def _tooth_key(self):
+        return (self.canvas_weave, self.canvas_weave_strength, self.canvas_weave_scale,
+                tuple(self._weave_regions()))
+
+    def _tooth_device(self, image, to_device):
+        """*image* (a layer's paint, premultiplied) with 🧵 tooth: a new image,
+        or *image* itself when there is nothing to do. *to_device*: picture ->
+        the image's pixels."""
+        if not self._tooth_on() or image is None or image.isNull():
+            return image
+        try:
+            import cv2
+            import numpy as np
+            from random_image_viewer.drawing import weave
+            out = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            if out.cacheKey() == image.cacheKey():
+                out = out.copy()
+            w, h, line = out.width(), out.height(), out.bytesPerLine()
+            arr = np.frombuffer(out.bits(), np.uint8, count=line * h).reshape(h, line)[:, :w * 4]
+            arr = arr.reshape(h, w, 4)
+            px, py, pw, ph = cv2.boundingRect(np.ascontiguousarray(arr[..., 3]))   # where paint is
+            if pw == 0 or ph == 0:
+                return image
+            paint = QRect(px, py, pw, ph)
+            gain = weave.tooth_gain(self.canvas_weave_strength)
+            for rx, ry, rw, rh in self._weave_regions():
+                if rw <= 0 or rh <= 0:
+                    continue
+                box = to_device.mapRect(QRectF(rx, ry, rw, rh)).toAlignedRect().intersected(paint)
+                if box.isEmpty():
+                    continue
+                side = weave.tile_px(self.canvas_weave, max(rw, rh)) * self.canvas_weave_scale / 100.0
+                h8 = weave.heights_for(self.canvas_weave, side, (rx, ry), to_device,
+                                       (box.x(), box.y(), box.width(), box.height()))
+                if h8 is None:
+                    continue
+                part = arr[box.y():box.bottom() + 1, box.x():box.right() + 1]
+                weave.apply_tooth(part, h8, gain)
+            return out
+        except Exception as e:
+            print(f"🧵 tooth: {e!r}")
+            return image
+
+    def _tooth_spec(self, canvas, rect, k):
+        """🧵 The tooth for the GPU canvas's shader (GpuView._draw_toothed): a
+        layer's image *canvas* (*rect* of the picture, *k* px per picture px)
+        -> the canvas's height tiles, and the height map itself."""
+        from random_image_viewer.drawing import weave
+        kind = self.canvas_weave
+        rx, ry, rw, rh = (self._weave_regions() or [(0, 0, 1, 1)])[0]
+        side = weave.tile_px(kind, max(rw, rh)) * self.canvas_weave_scale / 100.0
+        kept = self.__dict__.get('_tooth_height_image')
+        if kept is None or kept[0] != kind:
+            h8 = weave.height_tile(kind, 1024)
+            n = h8.shape[0]
+            img = QImage(h8.tobytes(), n, n, n, QImage.Format_Grayscale8).copy()
+            kept = self._tooth_height_image = (kind, img)
+        span = max(1e-6, k * side)
+        # image uv -> picture (rect.x + uv W / k) -> canvas tiles, as two affine rows
+        return {'key': kind, 'height': kept[1],
+                'tX': (canvas.width() / span, 0.0, (rect.x() - rx) / side),
+                'tY': (0.0, canvas.height() / span, (rect.y() - ry) / side),
+                'limit': (rw / side, rh / side),
+                'gain': weave.tooth_gain(self.canvas_weave_strength)}
+
+    def _tooth_spec_stroke(self, w, h):
+        """🧵 The tooth for the stroke being drawn (its GPU preview, *w* x *h* of
+        the stroke buffer's px): uv -> buffer px -> picture (_stamp_to_screen
+        undone) -> canvas tiles - so it shows on the threads as it is laid,
+        not only once the pen lifts. None when it cannot."""
+        to_screen = self.__dict__.get('_stamp_to_screen')
+        if to_screen is None or not self._tooth_on():
+            return None
+        back, ok = to_screen.inverted()
+        if not ok:
+            return None
+        from random_image_viewer.drawing import weave
+        kind = self.canvas_weave
+        rx, ry, rw, rh = (self._weave_regions() or [(0, 0, 1, 1)])[0]
+        side = weave.tile_px(kind, max(rw, rh)) * self.canvas_weave_scale / 100.0
+        base = self._tooth_spec(QImage(1, 1, QImage.Format_ARGB32_Premultiplied), QRectF(0, 0, 1, 1), 1.0)
+        base['tX'] = (back.m11() * w / side, back.m21() * h / side, (back.dx() - rx) / side)
+        base['tY'] = (back.m12() * w / side, back.m22() * h / side, (back.dy() - ry) / side)
+        return base
+
+    def _canvas_tooth(self, layer, image, rect, k):
+        """_tooth_device for a layer's picture-sized image (*rect* of the
+        picture, *k* px per picture px), kept per layer."""
+        if not self._tooth_on():
+            return image
+        key = (image.cacheKey(), image.width(), image.height(), rect.x(), rect.y(), round(k, 5),
+               self._tooth_key())
+        kept = getattr(layer, '_tooth_kept', None)
+        if kept is not None and kept[0] == key:
+            return kept[1]
+        to_canvas = QTransform.fromTranslate(-rect.x(), -rect.y()) * QTransform.fromScale(k, k)
+        out = self._tooth_device(image, to_canvas)
+        layer._tooth_kept = (key, out, image)       # (the source kept too: its cacheKey stays unique)
+        return out
+
+    def _lay_weave(self, painter, regions, to_device, k_device, logical=1.0):
+        """Fill *regions* (picture px) with the weave on *painter*: *to_device*
+        maps picture px to the painter's coordinates, *k_device* device px
+        per picture px, *logical* painter units per device px."""
+        from PySide6.QtGui import QBrush, QPolygonF
+        from random_image_viewer.drawing import weave
+        kind = self.canvas_weave
+        for rx, ry, rw, rh in regions:
+            if rw <= 0 or rh <= 0:
+                continue
+            scale = self.canvas_weave_scale / 100.0          # (🧵 Scale)
+            shown = weave.thread_px(kind, max(rw, rh)) * scale * k_device
+            amount = weave.fade(shown)
+            if amount <= 0:
+                continue
+            side = weave.tile_px(kind, max(rw, rh)) * scale  # picture px a texture tile
+            img = weave.tile(kind, side * k_device, self.canvas_weave_strength * amount)
+            f = side / img.width()                          # picture px per tile px
+            # (across the whole region: the screen's mapper gives whole pixels)
+            o = QPointF(to_device(rx, ry))
+            ex = (QPointF(to_device(rx + rw, ry)) - o) / rw
+            ey = (QPointF(to_device(rx, ry + rh)) - o) / rh
+            brush = QBrush(img)
+            brush.setTransform(QTransform(ex.x() * f, ex.y() * f, ey.x() * f, ey.y() * f, o.x(), o.y()))
+            poly = QPolygonF([to_device(x, y) for x, y in
+                              ((rx, ry), (rx + rw, ry), (rx + rw, ry + rh), (rx, ry + rh))])
+            painter.save()
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(brush)
+            painter.drawPolygon(poly)
+            painter.restore()
+
+    def paint_canvas_weave(self, painter):
+        """🧵 over the view (label coordinates)."""
+        to_screen = self._fill_screen_mapper()
+        if to_screen is None:
+            return
+        try:
+            regions = self._weave_regions()
+            dpr = float(self.image_label.devicePixelRatioF()) or 1.0
+        except Exception:
+            return
+        uw, uh = self._sheet_unrotated()
+        o = QPointF(to_screen(0, 0))
+        ex, ey = (QPointF(to_screen(uw, 0)) - o) / max(1, uw), (QPointF(to_screen(0, uh)) - o) / max(1, uh)
+        scale = math.sqrt(abs(ex.x() * ey.y() - ex.y() * ey.x()))
+        self._lay_weave(painter, regions, to_screen, scale * dpr)
+
+    def _export_weave(self, image, rect, k):
+        """🧵 onto *image* (*rect* of the sheet at *k* times, see _render_sheet_part)."""
+        if not (self.canvas_weave and self.current_image) or self._guides_off_for_video():
+            return
+        regions = [r for r in self._weave_regions()
+                   if QRectF(*r).intersects(QRectF(rect))]
+        if not regions:
+            return
+        p = QPainter(image)
+        self._lay_weave(p, regions,
+                        lambda x, y: QPointF((x - rect.x()) * k, (y - rect.y()) * k), k)
+        p.end()
+
+    def add_real_paint_menu(self, menu):
+        """🎨 Real paint: 💧 drying and 🧵 canvas weave, in *menu* (the canvas's right-click menu)."""
+        from random_image_viewer.drawing import weave
+        sub = menu.addMenu("🧴 Real paint (drying, paint load, knife, mixing, weave)")
+        dry = sub.addMenu("💧 Drying time")
+        for secs, label in self.DRY_CHOICES:
+            act = dry.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(secs == self.paint_dry_s)
+            act.triggered.connect(lambda _=False, v=secs: self.set_paint_dry_s(v))
+        dry.setToolTip("Wet paint mixes and smears; dry paint stays put and new paint lies over it")
+        dry.setToolTipsVisible(True)
+        now = sub.addAction("🌬 Dry all paint now (then glaze over it)")
+        now.setEnabled(self.paint_dry_s > 0)
+        now.triggered.connect(self.dry_all_paint)
+        view = sub.addAction("👁 Show wet paint (blue sheen)")
+        view.setCheckable(True)
+        view.setChecked(self.show_wet_paint)
+        view.setEnabled(self.paint_dry_s > 0 or self.show_wet_paint)
+        view.triggered.connect(self.set_show_wet_paint)
+        sub.addSeparator()
+        load = sub.addMenu("🎨 Paint load (the brush runs out)")
+        for value, label in self.LOAD_CHOICES:
+            act = load.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(value == self.paint_load)
+            act.triggered.connect(lambda _=False, v=value: self.set_paint_load(v))
+        mixing = sub.addAction("🎨 Mixing palette… (mix colours like paint)")
+        mixing.triggered.connect(lambda: self.toggle_mixing_palette(True))
+        knife = sub.addAction("🔪 Palette knife: lay paint")
+        knife.triggered.connect(lambda: self.take_palette_knife(False))
+        scrape = sub.addAction("🔪 Palette knife: push / spread the paint (Push)")
+        scrape.triggered.connect(lambda: self.take_palette_knife(True))
+        sub.addSeparator()
+        cloth = sub.addMenu("🧵 Canvas weave")
+        off = cloth.addAction("Off")
+        off.setCheckable(True)
+        off.setChecked(not self.canvas_weave)
+        off.triggered.connect(lambda: self.set_canvas_weave(''))
+        for kind in weave.ORDER:
+            act = cloth.addAction(weave.name(kind))
+            act.setCheckable(True)
+            act.setChecked(kind == self.canvas_weave)
+            act.triggered.connect(lambda _=False, v=kind: self.set_canvas_weave(v))
+        own = cloth.addAction("📁 Your own canvas texture…")
+        own.setCheckable(True)
+        own.setChecked(self.canvas_weave.startswith(weave.FILE))
+        own.triggered.connect(lambda: self.choose_canvas_texture())
+        cloth.addSeparator()
+        for value, label in weave.STRENGTHS:
+            act = cloth.addAction(f"Strength: {label}")
+            act.setCheckable(True)
+            act.setChecked(value == self.canvas_weave_strength)
+            act.triggered.connect(lambda _=False, v=value: self.set_canvas_weave_strength(v))
+        cloth.addSeparator()
+        tooth = cloth.addAction("Thin paint catches on the threads (tooth)")
+        tooth.setCheckable(True)
+        tooth.setChecked(self.canvas_tooth)
+        tooth.setEnabled(bool(self.canvas_weave))
+        tooth.triggered.connect(self.set_canvas_tooth)
+        return sub
+
     def _crosses_exported(self):
         """✛ shows, so what is saved or copied has it too."""
         return bool(self.current_image and self.cross_grid and getattr(self, 'lines_visible', True)
@@ -20326,8 +22252,8 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         for r in regions:
             if not r.intersects(rect):
                 continue
-            mx, my = np.meshgrid(r.x() + np.arange(0.0, r.width() + 0.5, step),
-                                 r.y() + np.arange(0.0, r.height() + 0.5, step))
+            mx, my = np.meshgrid(self._grid_axis(r.x(), r.width(), step, self.cross_grid_fit),
+                                 self._grid_axis(r.y(), r.height(), step, self.cross_grid_fit))
             xs += (np.round((mx.ravel() - rect.x()) * k).astype(np.int64) - thick // 2).tolist()
             ys += (np.round((my.ravel() - rect.y()) * k).astype(np.int64) - thick // 2).tolist()
         if not xs:
@@ -20350,7 +22276,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         p.translate(-max(0, (label.width() - out.width()) // 2),
                     -max(0, (label.height() - out.height()) // 2))
         self._paint_point_grid(p, self.cross_grid_spacing(), self.cross_grid_colour(),
-                               self.cross_grid_size(), pixel_ratio=ratio)
+                               self.cross_grid_size(), pixel_ratio=ratio, fit=self.cross_grid_fit)
         p.end()
         return out
 
@@ -20378,6 +22304,16 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 return False
             v = self._cross_grid = str(self._setting("cross_grid", "false")).lower() in ("true", "1")
         return v
+
+    @property
+    def cross_grid_fit(self):
+        """✛ Fit to the canvas: the spacing evened out per side so the
+        crosses start and end on the canvas corners."""
+        return str(self._setting("cross_grid_fit", "false")).lower() in ("true", "1")
+
+    def set_cross_grid_fit(self, on):
+        self._settings.setValue("cross_grid_fit", "true" if on else "false")
+        self.set_cross_grid(on=True)
 
     def cross_grid_spacing(self):
         try:
@@ -20461,6 +22397,14 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         on.setCheckable(True)
         on.setChecked(self.cross_grid)
         on.toggled.connect(lambda v: self.set_cross_grid(on=v))
+        corners = menu.addAction("⌜ Corner marks (where the canvas starts)")
+        corners.setCheckable(True)
+        corners.setChecked(self.corner_marks)
+        corners.toggled.connect(self.set_corner_marks)
+        fit = menu.addAction("⊞ Fit to the canvas (start and end on its corners)")
+        fit.setCheckable(True)
+        fit.setChecked(self.cross_grid_fit)
+        fit.toggled.connect(self.set_cross_grid_fit)
         dens = menu.addMenu("Density (a cross every …)")
         now = self.cross_grid_spacing()
         for s in self._CROSS_GRID_SPACINGS:
@@ -20551,13 +22495,18 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if self.current_image:
             self.display_image(self.current_image)
 
+    def _grids_on(self):
+        """▦ on: the grids shown (the chosen ones drawn), or the palette open
+        to choose them - what ▦ turns off."""
+        win = self.__dict__.get('_grids_window')
+        return bool(self._comp_grids_shown and (self._comp_grids or (win is not None and win.isVisible())))
+
     def _sync_grid_button(self):
-        """The ▦ button lit while the palette is open or a grid is on."""
+        """The ▦ button lit while the grids are on (see _grids_on)."""
         btn = getattr(self, 'grid_tool_btn', None)
         if btn is None:
             return
-        win = self.__dict__.get('_grids_window')
-        on = (bool(self._comp_grids) and self._comp_grids_shown) or (win is not None and win.isVisible())
+        on = self._grids_on()
         if btn.isChecked() != on:
             btn.blockSignals(True)
             btn.setChecked(on)
@@ -20591,8 +22540,13 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self._comp_grids_changed()
 
     def set_comp_grids_shown(self, on):
-        """▦ On / Off: the chosen grids shown or hidden - kept chosen either way."""
+        """▦ On / Off: the chosen grids shown or hidden - kept chosen either way.
+        Off puts the palette away too, as ▦ does."""
         self._comp_grids_shown = bool(on)
+        win = self.__dict__.get('_grids_window')
+        if not on and win is not None and win.isVisible():
+            win.hide()
+            self._refresh_grid_view()       # (its ▦ handles go)
         self._comp_grids_changed()
 
     def _ensure_grids_window(self):
@@ -20611,12 +22565,14 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         return win
 
     def toggle_grid_overlay(self, _checked=None):
-        """▦ clicked: the grids palette opens, or closes when open (the
-        grids chosen in it stay on when it closes; None in it or right-click
-        on ▦ turns them off). The first time ever, the rule of thirds is put
-        on - what the button used to show."""
+        """▦ clicked - an on / off switch (the user's ask, 2026-12-10):
+        on: the grids chosen before shown again and the palette opened to
+        pick them; off: the grids hidden (kept chosen for next time) and the
+        palette put away. Its ✕ closes only the palette, the grids stay on.
+        The first time ever, the rule of thirds is put on."""
         win = self._ensure_grids_window()
-        if not win.isVisible():
+        if not self._grids_on():
+            self._comp_grids_shown = True
             btn = getattr(self, 'grid_tool_btn', None)
             win.adjustSize()
             if btn is not None and not getattr(self, '_grids_window_placed', False):
@@ -20627,8 +22583,12 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             win.raise_()
             if not self._comp_grids and not self._settings.contains("comp_grids"):
                 self.set_comp_grid('thirds', True)
+            else:
+                self._comp_grids_changed()
         else:
+            self._comp_grids_shown = False
             win.hide()
+            self._comp_grids_changed()
         self._sync_grid_button()
         self._refresh_grid_view()       # ▦ the vanishing points' handles come / go with it
 
@@ -20638,6 +22598,91 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
     # and neutral greys apart. Studio's canvas, a new sketch, the canvas
     # under a picture and a new Canvas layer all start on it.
     _CANVAS_FILL = (150, 160, 175)
+
+    def sheet_color(self):
+        return QColor(*self._CANVAS_FILL)
+
+    def set_sheet_color(self, color):
+        """🎨 The canvas sheet's colour: the grey under the 🧵 weave - Studio's
+        canvas, the canvas under a hidden picture, Canvas layers (the ones still
+        in the old colour follow) and every new sketch from now. Not the
+        background (that is the layer window's swatch)."""
+        color = QColor(color)
+        if not color.isValid():
+            return
+        old = QColor(*self._CANVAS_FILL)
+        self._CANVAS_FILL = (color.red(), color.green(), color.blue())
+        self._settings.setValue("sheet_color", color.name())
+        if getattr(self, 'under_canvas', None) is not None:
+            self.under_canvas = QColor(color)
+        for layer in getattr(self, 'layers', []):
+            fill = getattr(layer, 'fill', None)
+            if fill is not None and QColor(fill).rgb() == old.rgb():
+                layer.fill = QColor(color)
+        if not self._recolour_sketch(old, color):
+            self._layer_redraw_timer.start()
+        self._sync_real_paint()
+
+    def _recolour_sketch(self, old, color):
+        """The sketch being painted on (a flat PNG in the sheet colour) takes the
+        new sheet colour at once - its picture in memory now (the picker's
+        drags follow live), the file a moment later. True when it did."""
+        path = self.current_image
+        if not path or not os.path.basename(path).startswith('sketch_'):
+            return False
+        pm = self.pixmap_cache.get(path)
+        img = pm.toImage() if pm is not None else QImage(path)
+        if img.isNull():
+            return False
+        w, h = img.width(), img.height()
+        seen = {img.pixelColor(0, 0).rgb(), img.pixelColor(w - 1, h - 1).rgb(), img.pixelColor(w // 2, h // 2).rgb(),
+                img.pixelColor(w - 1, 0).rgb(), img.pixelColor(0, h - 1).rgb()}
+        if seen != {old.rgb()} and seen != {QColor(color).rgb()}:
+            return False            # (not a flat sheet any more: a picture loaded onto it)
+        filled = QImage(w, h, QImage.Format_RGB32)
+        filled.fill(QColor(color))
+        self.pixmap_cache[path] = QPixmap.fromImage(filled)
+        self._invalidate_line_caches()
+        self._sketch_save = (path, filled)
+        timer = self.__dict__.get('_sketch_save_timer')
+        if timer is None:
+            timer = self._sketch_save_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(600)
+            timer.timeout.connect(self._sketch_save_now)
+        timer.start()                   # (the file: once the picker rests)
+        self.display_image(path)
+        return True
+
+    def _sketch_save_now(self):
+        got = self.__dict__.pop('_sketch_save', None)
+        if got is None:
+            return
+        path, image = got
+        try:
+            image.save(path, 'PNG')
+        except Exception as e:
+            print(f"sketch recolour not saved: {e!r}")
+
+    def choose_sheet_color(self, anchor):
+        """The sheet colour's picker (the Ova palette in it) under *anchor*."""
+        popup = self.__dict__.get('_sheet_popup')
+        if popup is None:
+            popup = self._sheet_popup = ColorPickerPopup(self)
+            popup.set_title("Canvas sheet")
+            popup.color_picked.connect(self.set_sheet_color)
+        popup.set_anchor(anchor)
+        if popup.isVisible():
+            if popup.is_pinned():
+                self._sheet_popup_pos = popup.pos()
+            popup.hide()
+            return
+        popup.set_color(self.sheet_color())
+        popup.set_palette_colors(self._snapped_colors())
+        popup.adjustSize()
+        self._place_color_popup(popup, anchor, self.__dict__.get('_sheet_popup_pos'))
+        popup.show()
+        popup.raise_()
 
     def _insert_canvas_into_playlist(self, path):
         """Show a new canvas without replacing what you were browsing.
@@ -20748,7 +22793,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         """📝 New sketch: the panels for painting - 🖌 Brush snapped to the
         top left with 📚 Layers under it (the left dock; one that does not
         fit below starts the next column), and the 🎨 colour box open with
-        them - even with ColorPenguin connected. Docked, they follow the
+        them. Docked, they follow the
         window; dragged away, one stays where it is dropped."""
         self._show_color_box_for_painting(always=True)
         state = self._dock_state()
@@ -21094,6 +23139,39 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         self.status.showMessage(f"💼 Opened {os.path.basename(path)}", 4000)
         return True
 
+    def _apply_project_real_paint(self, real):
+        """🧴 The real paint canvas a project was painted on, brought back with it:
+        weave, strength, scale, tooth, the sheet colour, wet canvas and water,
+        drying and paint load. None (an older project): the app's own stay."""
+        if not real:
+            return
+        try:
+            weave = real.get('weave')
+            if weave is not None and weave != self.canvas_weave:
+                if weave.startswith('file:') and not os.path.isfile(weave[5:]):
+                    weave = 'canvas'                # (your own texture, not on this machine)
+                self.set_canvas_weave(weave)
+            if 'strength' in real and int(real['strength']) != self.canvas_weave_strength:
+                self.set_canvas_weave_strength(int(real['strength']))
+            if 'scale' in real and int(real['scale']) != self.canvas_weave_scale:
+                self.set_canvas_weave_scale(int(real['scale']))
+            if 'tooth' in real and bool(real['tooth']) != bool(self.canvas_tooth):
+                self.set_canvas_tooth(bool(real['tooth']))
+            if real.get('sheet_color'):
+                colour = QColor(real['sheet_color'])
+                if colour.isValid() and colour.rgb() != self.sheet_color().rgb():
+                    self.set_sheet_color(colour)
+            if 'wet_canvas' in real and bool(real['wet_canvas']) != bool(self.wet_canvas):
+                self.set_wet_canvas(bool(real['wet_canvas']))
+            if 'water' in real and int(real['water']) != self.wet_water:
+                self.set_wet_water(int(real['water']))
+            if 'dry' in real and int(real['dry']) != self.paint_dry_s:
+                self.set_paint_dry_s(int(real['dry']))
+            if 'load' in real and int(real['load']) != self.paint_load:
+                self.set_paint_load(int(real['load']))
+        except Exception as e:
+            print(f"\U0001f9f4 the project's real paint canvas not restored: {e!r}")
+
     def apply_project(self, picture, manifest, layers, progress=None):
         """From project_file.load_project: the picture opened, the mode, the
         layers with their marks and the view put back as they were saved."""
@@ -21128,6 +23206,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             except Exception:
                 self.lines_visible = bool(mode['lines_visible'])
         self.guides_opacity = min(1.0, max(0.0, float(mode.get('guides_opacity', 1.0))))
+        self._apply_project_real_paint(manifest.get('real_paint'))
         if getattr(self, 'toggle_lines_btn', None) is not None:
             self.toggle_lines_btn.setToolTip(self._guides_tip())
         self.rotation_angle = int(view.get('rotation', 0)) % 360
@@ -21256,9 +23335,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         if base is None or base.isNull():
             return {}
         if not self.studio_mode:
-            # (the painting lies on the picture: the same piece, without it)
+            # (the painting lies on the picture: the same piece, without it - and on the
+            # 🧴 real paint canvas: the sheet colour and the weave under it, no picture)
             whole = QRect(0, 0, base.width(), base.height())
-            return {'picture': whole, 'painting': QRect(whole)}
+            return {'picture': whole, 'painting': QRect(whole), 'canvas': QRect(whole)}
         off = self._studio_offset(base)
         # 'canvas': the painting on its canvas (grey and paper), not transparent
         return {'canvas': QRect(0, 0, base.width(), base.height()),
@@ -21297,7 +23377,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         ox, oy = -rect.x() * k, -rect.y() * k
-        if self.studio_mode and grey:
+        if (self.studio_mode or self.__dict__.get('_export_sheet_fill')) and grey:
+            # (Studio's sheet; or 🧴 "Painting on the real paint canvas": the sheet colour
+            # under the painting, the picture left out)
             painter.fillRect(QRectF(ox, oy, base.width() * k, base.height() * k),
                              QColor(*self._CANVAS_FILL))
         target = QRectF(ox + off * k, oy, base.width() * k, base.height() * k)
@@ -21381,6 +23463,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             # 🎨 Painting only: just the strokes, on transparent - no grey.
             self._export_tick = tick
             self._export_picture_done = lambda: progress(0.15, "painting")
+            self._export_sheet_fill = part == 'canvas'
             try:
                 image = self._render_sheet_part(
                     rect, k, paper=not (part == 'picture' and not self.image_visible),
@@ -21388,6 +23471,9 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     sheet=part != 'painting')
             finally:
                 self._export_tick = self._export_picture_done = None
+                self._export_sheet_fill = False
+            if part != 'painting':
+                self._export_weave(image, rect, k)      # 🧵 the canvas's texture
             self._export_crosses(image, rect, k)        # ✛ while they show
             stem = os.path.splitext(os.path.basename(self.current_image))[0]
             name = {'painting': 'painting', 'canvas': 'painting_canvas',
@@ -21568,6 +23654,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
             first = ('picture', "🖼 Picture with its drawing")
         labels = (first, ('painting', "🎨 Painting only, transparent"),
                   ('both', "◧ Both side by side"))
+        if not self.studio_mode:
+            # 🧴 the painting on the real paint canvas: its sheet colour and weave, the picture left out
+            labels = (first, ('canvas', "🧴 Painting on the real paint canvas (sheet colour + texture)"),
+                      ('painting', "🎨 Painting only, transparent"))
         for part, label in labels:
             rect = parts.get(part)
             if rect is None:
@@ -24710,6 +26800,15 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                           and hm['canvas'] == (canvas.cacheKey() >> 32)
                           and not (window is not None and window.__dict__.get('_impasto_failed')))
                 source = self._canvas_lit(layer, canvas, k) if (layer.impasto and not on_gpu) else canvas
+                # 🧵 thin paint on the threads: on the graphics card as the layer
+                # is drawn - its own texture (kept, sent up only where it
+                # changed): Normal, a blend mode, impasto lit there. The CPU
+                # (_canvas_tooth, the whole image at every change) only when
+                # the card cannot.
+                tooth_gpu = (self._tooth_on() and source is canvas and window is not None
+                             and not getattr(window, '_tooth_failed', False))
+                if self._tooth_on() and not tooth_gpu:
+                    source = self._canvas_tooth(layer, source, rect, k)
                 to_picture = QTransform()
                 to_picture.translate(rect.x(), rect.y())
                 to_picture.scale(1.0 / k, 1.0 / k)
@@ -24728,6 +26827,10 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                                                                               k * self._HEIGHT_SCALE)}
                     else:
                         note.pop('impasto', None)
+                    if tooth_gpu:
+                        note['tooth'] = self._tooth_spec(canvas, rect, k)
+                    else:
+                        note.pop('tooth', None)
                 shown = self._pixel_exact(to_picture * to_view, canvas.width(), canvas.height())
                 items.append((source, shown, layer.opacity / 100.0, mode, note))
         if self._fx_layers_on():
@@ -25083,6 +27186,29 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         live = self.live_stroke_overlay()
         gflat = self.__dict__.get('_gpu_flat')
         gpu = self.__dict__.get('_gpu_canvas')
+        flat_live = self.__dict__.get('_flat_live')
+        settle = self.__dict__.get('_halo_settle')
+        shalo = self.__dict__.get('_live_halo')
+        if settle is not None and shalo is not None and shalo.box is not None and gpu is not None and live is None:
+            # 💦 the last stroke's bleed still spreading (see _halo_settle_start): over the
+            # layers - it is nothing where the stroke's paint is opaque, so the same as under
+            pm = label.pixmap()
+            if pm is not None and not pm.isNull():
+                dpr = pm.devicePixelRatio() or 1.0
+                sw, sh = pm.width() / dpr, pm.height() / dpr
+                sx0, sy0 = (label.width() - sw) // 2, (label.height() - sh) // 2
+                k = shalo.w / max(1.0, sw)
+                to_canvas = QTransform(1.0 / k, 0, 0, 1.0 / k, sx0, sy0)
+                shalo.wait()
+                hspec = self._tooth_spec_stroke(shalo.w, shalo.h) if settle['blend'] == 'Normal' else None
+                if not (hspec is not None and gpu.draw_texture_toothed(
+                        p, shalo.texture_id, shalo.w, shalo.h, to_canvas, settle['opacity'], area, hspec)):
+                    gpu.draw_texture_id(p, shalo.texture_id, shalo.w, shalo.h, to_canvas, settle['opacity'], area)
+        if live is not None and gflat is None and self._gl_live_shown(flat_live):
+            # 🎮 Smear / Push on the card: drawn from their own texture
+            gflat = flat_live._gl
+        if gflat is not None and hasattr(gflat, 'wait'):
+            gflat.wait()        # (on the card: the brush's last draws before this context samples them)
         if live is not None and gpu is not None and gpu.__dict__.get('_live_merged'):
             live = None         # laid into its blended layer already (see _live_merge)
         if (live is not None and gflat is not None and gpu is not None
@@ -25097,6 +27223,25 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 ow, oh = gflat.overlay_size
                 to_canvas = QTransform(1.0 / k, 0, 0, 1.0 / k, x0, y0)
                 under = self.__dict__.get('_bb_under')
+                halo = self.__dict__.get('_live_halo')
+                if halo is not None and halo.box is not None:
+                    # 💦 the stroke's bleed into the wet canvas, under it (as the baked one is laid)
+                    halo.wait()
+                    drawn = False
+                    if under is not None:
+                        # 🖍 a brush blend stroke's bleed is blended too (as _brush_blended bakes it)
+                        hnote = self.__dict__.get('_bb_halo_note')
+                        if hnote is None:
+                            hnote = self._bb_halo_note = {'key': None, 'rects': [], 'all': True, 'mip': False}
+                        drawn = gpu.draw_brush_blend(p, halo.texture_id, (halo.w, halo.h),
+                                                     (under.width(), under.height()), under, hnote, to_canvas,
+                                                     opacity, getattr(self, '_live_ink_alpha', 1.0), self._bb_mode, area)
+                    if not drawn:
+                        hspec = (self._tooth_spec_stroke(halo.w, halo.h)
+                                 if under is None and getattr(self.active_layer, 'blend', 'Normal') == 'Normal' else None)
+                        if not (hspec is not None and gpu.draw_texture_toothed(
+                                p, halo.texture_id, halo.w, halo.h, to_canvas, opacity, area, hspec)):
+                            gpu.draw_texture_id(p, halo.texture_id, halo.w, halo.h, to_canvas, opacity, area)
                 if under is not None:
                     # 🖍 brush blend: blended with what was under it, on the card
                     note = self.__dict__.get('_bb_note')
@@ -25109,8 +27254,16 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                         live = None
                     elif gpu.draw_texture_id(p, gflat.overlay_texture_id, ow, oh, to_canvas, opacity, area):
                         live = None     # (the shader would not: the stroke as it is, blended at pen-up)
-                elif gpu.draw_texture_id(p, gflat.overlay_texture_id, ow, oh, to_canvas, opacity, area):
-                    live = None
+                else:
+                    # 🧵 on the canvas's threads as it is laid (the layer is
+                    # toothed on the card too: no change when the pen lifts)
+                    spec = (self._tooth_spec_stroke(ow, oh)
+                            if getattr(self.active_layer, 'blend', 'Normal') == 'Normal' else None)
+                    if spec is not None and gpu.draw_texture_toothed(
+                            p, gflat.overlay_texture_id, ow, oh, to_canvas, opacity, area, spec):
+                        live = None
+                    elif gpu.draw_texture_id(p, gflat.overlay_texture_id, ow, oh, to_canvas, opacity, area):
+                        live = None
         if live is not None:
             pm = label.pixmap()
             if pm is not None and not pm.isNull():
@@ -25129,7 +27282,20 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                     # card: only the piece that changed goes up each frame
                     # (QPainter took every piece for a new texture: ~4.7 ms).
                     if area is None:
-                        note = {'key': None, 'rects': [], 'all': True, 'mip': False}
+                        # A whole frame: still only what changed since the last
+                        # upload goes up (_live_upload, see _mark_live_dirty) -
+                        # sent whole every frame, the screen-sized stroke image
+                        # cost ~2 ms a frame (Smudge, Blend, Smear ...). All of
+                        # it once at a stroke's start (its buffer was cleared).
+                        up = self.__dict__.pop('_live_upload', None)
+                        full = self.__dict__.get('_live_upload_full', True)
+                        self._live_upload_full = False
+                        if full:
+                            note = {'key': None, 'rects': [], 'all': True, 'mip': False}
+                        else:
+                            rects = ([up.adjusted(-2, -2, 2, 2).intersected(image.rect())]
+                                     if up is not None else [])
+                            note = {'key': image.cacheKey(), 'rects': rects, 'all': False, 'mip': False}
                     else:
                         src = QRectF((target.x() - x0) * k, (target.y() - y0) * k,
                                      target.width() * k, target.height() * k).toAlignedRect().adjusted(
@@ -26232,8 +28398,6 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
                 pass
         if getattr(self, '_touch_pan', None) is not None:
             self._touch_pan.stop()
-        if getattr(self, '_colour_sync', None) is not None:
-            self._colour_sync.stop()
         self._close_pdf()
         self._close_epub()
         self._close_cbr()
@@ -27903,7 +30067,7 @@ class RandomImageViewer(MaskToolMixin, QMainWindow):
         for name in (
             "line_tool_btn", "hline_tool_btn", "free_line_tool_btn",
             "free_draw_tool_btn", "lasso_fill_btn", "polygon_fill_btn", "polyline_btn",
-            "rect_fill_btn", "ellipse_fill_btn",
+            "rect_fill_btn", "frame_fill_btn", "ellipse_fill_btn",
             "triangle_fill_btn", "gradient_fill_btn",
             "antialiasing_btn", "pen_pressure_btn",
             "brush_size_widget", "line_opacity_widget",

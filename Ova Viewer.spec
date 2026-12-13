@@ -38,8 +38,9 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('icon.png', '.'), ('icon.ico', '.'), ('ova_viewer.png', '.')],
-    hiddenimports=['random_image_viewer._version', 'PySide6.QtWebSockets',
+    datas=[('icon.png', '.'), ('icon.ico', '.'), ('ova_viewer.png', '.'),
+           ('random_image_viewer/drawing/canvas_textures', 'random_image_viewer/drawing/canvas_textures')],
+    hiddenimports=['random_image_viewer._version',
                    # JPEG XL: imagecodecs loads its codec modules by name
                    # (and _jpegxl needs the Cython runtime they share - left
                    # out, the exe said "could not import name 'jpegxl_decode'")

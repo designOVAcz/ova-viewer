@@ -22,19 +22,75 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
 
-enum class BrushTip(val label: String) { BRISTLES("Bristles"), ROUND("Round"), TEXTURE("Texture"), SPRAY("Spray") }
+enum class BrushTip(val label: String) { BRISTLES("Bristles"), ROUND("Round"), TEXTURE("Texture"), SPRAY("Spray"), WATER("Watercolor") }
 enum class BrushMode(val label: String) {
-    PAINT("Paint"), SMUDGE("Smudge"), BLEND("Blend"), SMEAR("Smear"), PUSH("Push"), ERASE("Erase");
+    PAINT("Paint"), KNIFE("Knife"), SMUDGE("Smudge"), BLEND("Blend"), SMEAR("Smear"), PUSH("Push"), ERASE("Erase"),
+    NOISE("Noise"), DISTORT("Distort"), FAN("Fan");
 
     /** Moves the paint already there (no colour of its own). */
-    val movesPaint get() = this == SMUDGE || this == BLEND || this == SMEAR || this == PUSH
+    val movesPaint get() = this == SMUDGE || this == BLEND || this == SMEAR || this == PUSH || worksPixels
+
+    /** 🌫 / ⚡ Works on the pixels under it (what shows, picture and paint), its Strength as "Amount". */
+    val worksPixels get() = this == NOISE || this == DISTORT
 }
+
+/** 🌫 Noise brush: which grain (the desktop's noise.py kinds). */
+enum class NoiseKind(val label: String) { FILM("Film"), EVEN("Even"), SPECKS("Specks") }
+
+/** ⚡ Distort brush: how the pixels are displaced (the desktop's distort.py KINDS). */
+enum class DistortKind(val label: String) {
+    SLICES("Slices"), BLOCKS("Blocks"), STRETCH("Stretch"), MIXED("Mixed"), PARTICLES("Particles")
+}
+
+/** 🪭 Fan brush: what is laid between where the stroke started and the finger. */
+enum class FanKind(val label: String) { RAYS("Rays"), SPECKS("Specks"), ARCS("Arcs"), SWEEP("Sweep") }
 
 /** How a painted stroke mixes with what is under it (the desktop's layers.BLEND_MODES). */
 enum class PaintBlend(val label: String, val short: String) {
     NORMAL("Normal", "Norm"), MULTIPLY("Multiply", "Mult"), SCREEN("Screen", "Scrn"), OVERLAY("Overlay", "Ovly"),
     SOFT_LIGHT("Soft light", "Soft"), HARD_LIGHT("Hard light", "Hard"), DARKEN("Darken", "Dark"), LIGHTEN("Lighten", "Light"),
-    DODGE("Dodge", "Dodge"), BURN("Burn", "Burn"), DIFFERENCE("Difference", "Diff"),
+    DODGE("Dodge", "Dodge"), BURN("Burn", "Burn"), DIFFERENCE("Difference", "Diff");
+
+    /** The desktop's name for it (layers.BLEND_MODES): a layer's blend in an .ova project. */
+    val desktop: String get() = when (this) {
+        SOFT_LIGHT -> "Soft Light"; HARD_LIGHT -> "Hard Light"; DODGE -> "Color Dodge"; BURN -> "Color Burn"
+        else -> label
+    }
+
+    /** As Android draws it (a layer over what is under it, on screen and when saved). */
+    val platform: android.graphics.BlendMode get() = when (this) {
+        NORMAL -> android.graphics.BlendMode.SRC_OVER
+        MULTIPLY -> android.graphics.BlendMode.MULTIPLY
+        SCREEN -> android.graphics.BlendMode.SCREEN
+        OVERLAY -> android.graphics.BlendMode.OVERLAY
+        SOFT_LIGHT -> android.graphics.BlendMode.SOFT_LIGHT
+        HARD_LIGHT -> android.graphics.BlendMode.HARD_LIGHT
+        DARKEN -> android.graphics.BlendMode.DARKEN
+        LIGHTEN -> android.graphics.BlendMode.LIGHTEN
+        DODGE -> android.graphics.BlendMode.COLOR_DODGE
+        BURN -> android.graphics.BlendMode.COLOR_BURN
+        DIFFERENCE -> android.graphics.BlendMode.DIFFERENCE
+    }
+
+    /** ... and as Compose draws it (the painting on screen). */
+    val compose: androidx.compose.ui.graphics.BlendMode get() = when (this) {
+        NORMAL -> androidx.compose.ui.graphics.BlendMode.SrcOver
+        MULTIPLY -> androidx.compose.ui.graphics.BlendMode.Multiply
+        SCREEN -> androidx.compose.ui.graphics.BlendMode.Screen
+        OVERLAY -> androidx.compose.ui.graphics.BlendMode.Overlay
+        SOFT_LIGHT -> androidx.compose.ui.graphics.BlendMode.Softlight
+        HARD_LIGHT -> androidx.compose.ui.graphics.BlendMode.Hardlight
+        DARKEN -> androidx.compose.ui.graphics.BlendMode.Darken
+        LIGHTEN -> androidx.compose.ui.graphics.BlendMode.Lighten
+        DODGE -> androidx.compose.ui.graphics.BlendMode.ColorDodge
+        BURN -> androidx.compose.ui.graphics.BlendMode.ColorBurn
+        DIFFERENCE -> androidx.compose.ui.graphics.BlendMode.Difference
+    }
+
+    companion object {
+        /** From the desktop's name (an older or unknown one: Normal). */
+        fun ofDesktop(name: String?): PaintBlend = entries.firstOrNull { it.desktop.equals(name, true) } ?: NORMAL
+    }
 }
 
 data class BrushSettings(
@@ -48,6 +104,9 @@ data class BrushSettings(
     val strength: Float = 0.7f,   // smudge / blend: how strongly it moves or mixes the paint
     val blend: PaintBlend = PaintBlend.NORMAL,
     val texture: String? = null,  // texture tip: the PNG in the library (TipLibrary)
+    // 💧👆🌊🧊🌫⚡ the effect brushes (Watercolor, Smudge, Smear, Push, Noise, Distort) shaped by
+    // the library tip [texture] instead of their round one (see ShapeTip)
+    val shaped: Boolean = false,
     val hueJitter: Float = 0f,    // colour jitter, 0..1 (as the desktop's %, in OKLCH - see ColourJitter)
     val satJitter: Float = 0f,
     val valJitter: Float = 0f,
@@ -62,47 +121,120 @@ data class BrushSettings(
     val smearEdge: Float = 0.25f, // smear: how much it must stand out to be grabbed
     val ice: Float = 0.4f,        // push: neighbouring pixels lag unevenly (cracks like ice)
     val pigment: Boolean = true,  // smudge / mix: colours mix like paint (blue + yellow = green), not like light
-    val smoothing: Float = 0f,    // 0..1: the finger's line steadied (1€ filter, as the desktop's Smoothing)
+    val smoothing: Float = 0.25f,    // 0..1: the finger's line steadied (1€ filter, as the desktop's Smoothing)
     val firmness: Int = 0,        // -50..50: the pressure curve (a stylus): below 0 soft, above 0 it takes a firmer press
     val spacing: Float = 0.12f,   // texture / round / spray: the gap between stamps, a share of their size
+    // 🌫 Noise (Strength = Amount)
+    val noiseKind: NoiseKind = NoiseKind.FILM,
+    val noiseSize: Int = 1,        // the grain, picture px
+    val noiseColour: Float = 0f,   // 0 grey .. 1 every channel its own
+    // ⚡ Distort (Strength = Amount)
+    val distortKind: DistortKind = DistortKind.SLICES,
+    val distortSize: Int = 14,     // bands / blocks, picture px (particles: a seventh of it)
+    val distortShift: Int = 40,    // how far at most they move, picture px
+    val distortSplit: Int = 0,     // red and blue pulled apart, picture px
+    // 🪭 Fan
+    val fanKind: FanKind = FanKind.RAYS,
+    val fanHairs: Int = 40,        // arcs: hairs; specks: specks a step
+    val fanWidth: Float = 0.08f,   // a hair's thickness, share of the size
+    val fanInner: Float = 0f,      // where the hairs start, share of the way out (a hole)
+    val fanVary: Float = 0.3f,     // each hair's colour strays from the brush's
+    // 💧 Watercolor (the desktop's defaults)
+    val waterWet: Float = 0.55f,   // wet: soft, blooming edge; dry: crisp, broken by the paper
+    val waterEdge: Float = 0.6f,   // pigment pooled at the rim
+    val waterGrain: Float = 0.45f, // pigment settled in the paper's tooth
+    val waterBleed: Float = 0.4f,  // the edge wanders
+    val waterPaper: Float = 0.4f,  // the paper's tooth: fine .. rough
+    val waterBody: Float = 0.35f,  // the pigment also covers (gouache); 0: a pure glaze, white lays nothing
 )
 
 /** How far the brush reaches (picture px): its size, or for the Spray its cloud (size times Spread). */
-fun BrushSettings.reach(): Float = if (tip == BrushTip.SPRAY) size * spraySpread.coerceIn(1, SPRAY_SPREAD_MAX) else size
+fun BrushSettings.reach(): Float = when {
+    tip == BrushTip.SPRAY -> size * spraySpread.coerceIn(1, SPRAY_SPREAD_MAX)
+    // a shape tip turned: as far as its diagonal (a long tip reaches past its width)
+    shapeTipOn -> size * hypot(1f, texture?.let { TipLibrary.load(java.io.File(it))?.aspect } ?: 1f)
+    else -> size
+}
+
+/** The effect brushes that can take a library tip as their shape (see ShapeTip). */
+val BrushSettings.takesShapeTip: Boolean get() =
+    tip == BrushTip.WATER || mode == BrushMode.SMUDGE || mode == BrushMode.SMEAR || mode == BrushMode.PUSH ||
+        mode == BrushMode.NOISE || mode == BrushMode.DISTORT
+// (Mix has its own: Texture mix, the tip stamped in the mixed colour)
+
+/** ... and one is chosen. */
+val BrushSettings.shapeTipOn: Boolean get() = shaped && texture != null && takesShapeTip
 
 const val SPRAY_SPREAD_MAX = 60
 
 /** One stroke from finger down to up, on the active layer, in picture pixels. */
 interface Stroke {
     fun moveTo(x: Float, y: Float, pressure: Float)
+    /**
+     * The moves so far shown (once a batch of touch points - a frame - not at each): the
+     * strokes that lay a whole piece again at a time (💧 Watercolor, a blend mode's mix) do it
+     * here. A touch event comes as several small moves (the steadying's curve pieces); laid
+     * again at each, Watercolor took ~50 ms an event on a phone.
+     */
+    fun flush() {}
     fun end() {}
+    /** The next point's touch time (ms) and picture px per screen px - for the steadying. */
+    fun at(ms: Long, unit: Float) {}
 }
 
-fun startStroke(doc: PaintDoc, layer: PaintLayer, s: BrushSettings, colour: Int, x: Float, y: Float, pressure: Float): Stroke {
+fun startStroke(
+    doc: PaintDoc, layer: PaintLayer, s: BrushSettings, colour: Int, x: Float, y: Float, pressure: Float,
+    // the finger's: picture px per screen px and the touch time (ms); null: an exact path (a
+    // shape's outline - its corners where they are, as the desktop's)
+    unit: Float? = null, timeMs: Long = -1,
+): Stroke {
     // the stroke laid on [target]: the layer itself, or (blended) a buffer composited onto it
     // the colours the stroke picks from (the colour, jittered - see JitterPalette)
     val pal = JitterPalette(colour, s)
+    // 🎨 paint load: this stroke's brush, dipped once (null: it never runs out)
+    val res = Reservoir.of(s)
     fun paintOn(target: PaintLayer): Stroke {
         val erase = s.mode == BrushMode.ERASE
         val tip = if (s.tip == BrushTip.TEXTURE) s.texture?.let { TipLibrary.load(java.io.File(it)) } else null
         return when {
-            s.tip == BrushTip.BRISTLES -> BristleStroke(doc, target, s, pal, erase)
+            s.tip == BrushTip.BRISTLES -> BristleStroke(doc, target, s, pal, erase, res = res)
             s.tip == BrushTip.SPRAY -> SprayStroke(doc, target, s, pal, erase)
-            tip != null -> TextureStroke(doc, target, s, pal, erase, tip)
-            else -> RoundStroke(doc, target, s, pal, erase)
+            // (in a blend mode: into BlendStroke's buffer, not a layer of the picture)
+            s.tip == BrushTip.WATER && !erase -> WaterStroke(doc, target, s, pal.next(), buffered = target !== layer)
+            tip != null -> TextureStroke(doc, target, s, pal, erase, tip, res = res)
+            else -> RoundStroke(doc, target, s, pal, erase, res)
         }
     }
-    val stroke: Stroke = when {
+    val made: Stroke = when {
+        s.mode == BrushMode.NOISE -> NoiseStroke(doc, layer, s)
+        s.mode == BrushMode.DISTORT -> DistortStroke(doc, layer, s)
+        s.mode == BrushMode.FAN -> FanStroke(doc, layer, s, pal)
         s.mode == BrushMode.SMUDGE -> SmudgeStroke(doc, layer, s, blend = false)
+        // Mix by its tip: bristles drag the colours they pass hair by hair; a texture stamps
+        // its shape in the colour mixed from under it; round (and the rest): the soft blender
+        s.mode == BrushMode.BLEND && s.tip == BrushTip.BRISTLES -> BristleStroke(doc, layer, s, pal, erase = false, blender = true)
+        s.mode == BrushMode.BLEND && s.tip == BrushTip.TEXTURE && s.texture != null ->
+            s.texture.let { TipLibrary.load(java.io.File(it)) }?.let { TextureStroke(doc, layer, s, pal, false, it, blender = true) }
+                ?: SmudgeStroke(doc, layer, s, blend = true)
         s.mode == BrushMode.BLEND -> SmudgeStroke(doc, layer, s, blend = true)
         s.mode == BrushMode.SMEAR -> SmearStroke(doc, layer, s)
         s.mode == BrushMode.PUSH -> PushStroke(doc, layer, s)
+        // 🔪 the palette knife: a blade swept flat (see KnifeStroke)
+        s.mode == BrushMode.KNIFE -> KnifeStroke(doc, layer, s, colour, res)
         s.mode == BrushMode.PAINT && s.blend != PaintBlend.NORMAL -> BlendStroke(doc, layer, s, ::paintOn)
         else -> paintOn(layer)
     }
+    // 💧 where paint goes down is wet from now (drying on): painting brushes and the knife
+    val stroke: Stroke = if (s.mode == BrushMode.PAINT || s.mode == BrushMode.KNIFE || s.mode == BrushMode.FAN)
+        WetRecord(made, doc, s) else made
     // Smoothing and Firmness, as the desktop's: the points and the pressure on their way in
-    val steadied: Stroke = if (s.smoothing > 0f || s.firmness != 0) Steadied(stroke, s) else stroke
+    // (always: the curve through the touch points is laid even with Smoothing 0)
+    if (unit == null) { stroke.moveTo(x, y, pressure); stroke.flush(); return stroke }
+    // (where it paints told to the layer's screen tiles; Fan sweeps round its pivot: all of it)
+    val steadied: Stroke = Steadied(if (s.mode == BrushMode.FAN) stroke else Damaging(stroke, layer, s), s)
+    steadied.at(timeMs, unit)       // (before the first point: its filter state in screen px too)
     steadied.moveTo(x, y, pressure)
+    steadied.flush()
     return steadied
 }
 
@@ -117,6 +249,16 @@ private class Steadied(private val inner: Stroke, private val s: BrushSettings) 
     private var t = 0L
     private var started = false
     private var lastX = 0f; private var lastY = 0f; private var lastP = 1f
+    // the event's own time (ms; -1: none given) and picture px per screen px, from [at]
+    private var timeMs = -1L
+    private var unit = 1f
+    // the last four steadied points (x, y, pressure) and how many came: the curve runs through them
+    private val pts = ArrayList<FloatArray>(4)
+    private var n = 0
+
+    override fun at(ms: Long, unit: Float) { timeMs = ms; this.unit = if (unit > 0f) unit else 1f }
+
+    override fun flush() = inner.flush()
 
     private fun curve(p: Float): Float {
         val c = p.coerceIn(0f, 1f)
@@ -126,14 +268,28 @@ private class Steadied(private val inner: Stroke, private val s: BrushSettings) 
     override fun moveTo(x: Float, y: Float, pressure: Float) {
         val p = curve(pressure)
         lastX = x; lastY = y; lastP = p
+        val (sx, sy) = smoothed(x, y)
+        pts.add(floatArrayOf(sx, sy, p)); while (pts.size > 4) pts.removeAt(0)
+        n++
+        when {
+            n == 1 -> inner.moveTo(sx, sy, p)
+            n == 2 -> {}                    // (the curve to it needs the point after)
+            else -> spline(if (pts.size >= 4) pts[pts.size - 4] else pts[pts.size - 3], pts[pts.size - 3], pts[pts.size - 2], pts[pts.size - 1])
+        }
+    }
+
+    /** (x, y) through the 1€ filter, in screen px and the events' own seconds (the desktop's _smoothed). */
+    private fun smoothed(x: Float, y: Float): Pair<Float, Float> {
         val sm = s.smoothing.coerceIn(0f, 1f)
-        if (sm <= 0f) { inner.moveTo(x, y, p); return }
-        val now = System.nanoTime()
+        if (sm <= 0f) return x to y
+        // touch points come in bursts (several a frame): timed by when they were made, not
+        // when they are handled - handled-now gave the last of each burst a 4x step, a bump
+        val now = if (timeMs >= 0) timeMs * 1_000_000L else System.nanoTime()
+        val px = x / unit; val py = y / unit
         if (!started) {
             started = true
-            fx = x; fy = y; t = now
-            inner.moveTo(x, y, p)
-            return
+            fx = px; fy = py; t = now
+            return x to y
         }
         val dt = max(1f / 240f, (now - t) / 1e9f)
         t = now
@@ -144,18 +300,47 @@ private class Steadied(private val inner: Stroke, private val s: BrushSettings) 
             return 1f / (1f + tau / dt)
         }
         val aD = alpha(15f)
-        dx += ((x - fx) / dt - dx) * aD
-        dy += ((y - fy) / dt - dy) * aD
-        // (speed in picture px: about the desktop's screen px at the usual fit)
+        dx += ((px - fx) / dt - dx) * aD
+        dy += ((py - fy) / dt - dy) * aD
         val a = alpha(minCutoff + beta * hypot(dx, dy))
-        fx += (x - fx) * a
-        fy += (y - fy) * a
-        inner.moveTo(fx, fy, p)
+        fx += (px - fx) * a
+        fy += (py - fy) * a
+        return fx * unit to fy * unit
+    }
+
+    /**
+     * The centripetal Catmull-Rom curve from [b] to [c] ([a], [d] its neighbours) handed on in
+     * pieces of ~3 screen px - the desktop's _spline: round where the finger went, not a chain
+     * of straight bits with a corner at every touch point.
+     */
+    private fun spline(a: FloatArray, b: FloatArray, c: FloatArray, d: FloatArray) {
+        val length = hypot(c[0] - b[0], c[1] - b[1]) / unit
+        val k = kotlin.math.ceil(length / 3f).toInt().coerceIn(1, 32)
+        if (k > 1) {
+            fun knot(t: Float, p: FloatArray, q: FloatArray) = t + kotlin.math.sqrt(max(hypot(q[0] - p[0], q[1] - p[1]), 1e-4f))
+            val t0 = 0f; val t1 = knot(t0, a, b); val t2 = knot(t1, b, c); val t3 = knot(t2, c, d)
+            fun lerp(p0: Float, q0: Float, ta: Float, tb: Float, tt: Float) = p0 + (q0 - p0) * (tt - ta) / (tb - ta)
+            for (i in 1 until k) {
+                val tt = t1 + (t2 - t1) * i / k
+                val o = FloatArray(2)
+                for (ax in 0..1) {
+                    val a1 = lerp(a[ax], b[ax], t0, t1, tt); val a2 = lerp(b[ax], c[ax], t1, t2, tt); val a3 = lerp(c[ax], d[ax], t2, t3, tt)
+                    val b1 = lerp(a1, a2, t0, t2, tt); val b2 = lerp(a2, a3, t1, t3, tt)
+                    o[ax] = lerp(b1, b2, t1, t2, tt)
+                }
+                inner.moveTo(o[0], o[1], b[2] + (c[2] - b[2]) * i / k)
+            }
+        }
+        inner.moveTo(c[0], c[1], c[2])
     }
 
     override fun end() {
-        // the smoothed line catches up with where the finger lifted
-        if (started && s.smoothing > 0f) inner.moveTo(lastX, lastY, lastP)
+        if (n >= 2) {
+            // the curve's last piece, then on to where the finger lifted (smoothing lags)
+            val l = pts[pts.size - 1]
+            spline(if (pts.size >= 3) pts[pts.size - 3] else pts[pts.size - 2], pts[pts.size - 2], l, l)
+            if (hypot(lastX - l[0], lastY - l[1]) > 0.5f * unit) inner.moveTo(lastX, lastY, lastP)
+        }
         inner.end()
     }
 }
@@ -169,8 +354,28 @@ private class Steadied(private val inner: Stroke, private val s: BrushSettings) 
 private class TextureStroke(
     private val doc: PaintDoc, layer: PaintLayer, private val s: BrushSettings, private val pal: JitterPalette, erase: Boolean,
     private val tip: TipTexture,
+    // 🌀 Mix: no paint of its own - each stamp in the colour picked up from under the brush,
+    // mixed into what it carries (as the round Mix), in the texture's shape
+    private val blender: Boolean = false,
+    private val res: Reservoir? = null,
 ) : Stroke {
     private val canvas = Canvas(layer.bitmap)
+    private var carried = 0
+    private var loaded = false
+
+    /** The colour under (cx, cy) - a 5 × 5 grid over the middle of the stamp, averaged. */
+    private fun under(cx: Float, cy: Float, w: Float): Int {
+        var r = 0; var g = 0; var b = 0; var n = 0
+        val step = w * 0.15f
+        for (j in -2..2) for (i in -2..2) {
+            val x = (cx + i * step).roundToInt(); val y = (cy + j * step).roundToInt()
+            if (x < 0 || y < 0 || x >= doc.width || y >= doc.height) continue
+            val c = doc.readComposite(x, y, 1, 1)[0]
+            r += (c shr 16) and 255; g += (c shr 8) and 255; b += c and 255; n++
+        }
+        if (n == 0) return carried
+        return (0xFF shl 24) or ((r / n) shl 16) or ((g / n) shl 8) or (b / n)
+    }
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply {
         colorFilter = pal.nextFilter()
         if (erase) xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
@@ -191,10 +396,14 @@ private class TextureStroke(
         // a flow that builds up to the opacity where the stamps overlap (about 1 / spacing deep);
         // spaced apart, each stamp has the opacity itself
         val flowExp = s.spacing.coerceIn(0.01f, 1f).toDouble()
-        paint.alpha = (255 * (1f - Math.pow((1f - s.opacity).toDouble(), flowExp).toFloat())).roundToInt().coerceIn(1, 255)
+        val strengthNow = if (blender) s.strength * pressure.coerceIn(0.3f, 1f)
+            else s.opacity * (res?.factor(x, y, w, s.opacity) ?: 1f)
+        paint.alpha = (255 * (1f - Math.pow((1f - strengthNow).toDouble(), flowExp).toFloat())).roundToInt().coerceIn(1, 255)
         spacer.walk(x, y) { dx, dy ->
+            var moved = 0f
             if (!atX.isNaN()) {
                 val step = hypot(dx - atX, dy - atY)
+                moved = step
                 if (step > 0f) {
                     dirX += ((dx - atX) / step - dirX) * 0.3f
                     dirY += ((dy - atY) / step - dirY) * 0.3f
@@ -204,7 +413,16 @@ private class TextureStroke(
             val deg = Math.toDegrees(atan2(dirY, dirX).toDouble()).toFloat()
             val k = jit.size()
             val cx = dx + jit.offX(w); val cy = dy + jit.offY
-            if (pal.particles) {
+            if (blender) {
+                val u = under(cx, cy, w * k)
+                // takes up what it passes by the way gone (Pick-up, as the bristle mix: low - a long drag)
+                // (💧 only wet paint is taken up)
+                val take = (1f - exp(-(0.15f + 0.85f * s.wet) * moved / (0.5f * max(1f, s.size)))) *
+                    doc.wet.wet(cx.roundToInt(), cy.roundToInt())
+                carried = if (!loaded) u else if (s.pigment) Pigment.mix(carried, u, take) else lerpRgb(carried, u, take)
+                loaded = true
+                paint.colorFilter = PorterDuffColorFilter(carried, PorterDuff.Mode.SRC_IN)
+            } else if (pal.particles) {
                 // every speck of the tip its own colour, fixed to the picture
                 paint.colorFilter = null
                 drawSpeckled(canvas, bmp, cx, cy, w * k, h * k, deg, paint, speck ?: pal.speckShader(1f).also { speck = it })
@@ -252,6 +470,8 @@ private class BlendStroke(
     private var lastY = 0f
     private var px = IntArray(0)
     private var out = IntArray(0)
+    // what the moves since the last flush reached (mixed in at the flush, once)
+    private var px0 = Int.MAX_VALUE; private var py0 = Int.MAX_VALUE; private var px1 = -1; private var py1 = -1
 
     override fun moveTo(x: Float, y: Float, pressure: Float) {
         engine.moveTo(x, y, pressure)
@@ -261,12 +481,20 @@ private class BlendStroke(
         val x1 = ((if (lastX.isNaN()) x else max(x, lastX)) + m).toInt().coerceIn(0, doc.width - 1)
         val y1 = ((if (lastX.isNaN()) y else max(y, lastY)) + m).toInt().coerceIn(0, doc.height - 1)
         lastX = x; lastY = y
-        tiles.ensure(x0, y0, x1, y1)
-        composite(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+        px0 = min(px0, x0); py0 = min(py0, y0); px1 = max(px1, x1); py1 = max(py1, y1)
+    }
+
+    override fun flush() {
+        engine.flush()
+        if (px1 < px0) return
+        tiles.ensure(px0, py0, px1, py1)
+        composite(px0, py0, px1 - px0 + 1, py1 - py0 + 1)
+        px0 = Int.MAX_VALUE; py0 = Int.MAX_VALUE; px1 = -1; py1 = -1
         doc.touched()
     }
 
     override fun end() {
+        flush()
         engine.end()
     }
 
@@ -300,7 +528,7 @@ private class BlendStroke(
 }
 
 /** The blended stroke's buffer: one whole-picture bitmap kept from stroke to stroke, cleared for each. */
-private object StrokeBuffer {
+internal object StrokeBuffer {
     private var bmp: Bitmap? = null
     fun get(w: Int, h: Int): Bitmap {
         val b = bmp
@@ -344,6 +572,23 @@ internal fun blendBufferOnto(
         out[i] = (0xFF shl 24) or (ch(r) shl 16) or (ch(g) shl 8) or ch(bl)
     }
     layer.bitmap.setPixels(out, 0, w, x0, y0, w, h)
+}
+
+/** The channel function of [mode] (0..1 in, 0..1 out). (Picked once for a box it was slower
+ *  in the release build than [blendChannel]'s `when` - a lambda call per channel; kept for callers that want one.) */
+internal fun blendFn(mode: PaintBlend): (Float, Float) -> Float = when (mode) {
+    PaintBlend.NORMAL -> { _, s -> s }
+    PaintBlend.MULTIPLY -> { b, s -> b * s }
+    PaintBlend.SCREEN -> { b, s -> 1f - (1f - b) * (1f - s) }
+    PaintBlend.OVERLAY -> { b, s -> if (b < 0.5f) 2f * b * s else 1f - 2f * (1f - b) * (1f - s) }
+    PaintBlend.HARD_LIGHT -> { b, s -> if (s < 0.5f) 2f * b * s else 1f - 2f * (1f - b) * (1f - s) }
+    PaintBlend.SOFT_LIGHT -> { b, s -> if (s <= 0.5f) b - (1f - 2f * s) * b * (1f - b)
+        else b + (2f * s - 1f) * ((if (b <= 0.25f) ((16f * b - 12f) * b + 4f) * b else sqrt(b)) - b) }
+    PaintBlend.DARKEN -> { b, s -> min(b, s) }
+    PaintBlend.LIGHTEN -> { b, s -> max(b, s) }
+    PaintBlend.DODGE -> { b, s -> if (s >= 1f) 1f else min(1f, b / (1f - s)) }
+    PaintBlend.BURN -> { b, s -> if (s <= 0f) 0f else 1f - min(1f, (1f - b) / s) }
+    PaintBlend.DIFFERENCE -> { b, s -> kotlin.math.abs(b - s) }
 }
 
 /** One channel (0..1): backdrop [b] with the paint [s] by [mode]. */
@@ -407,6 +652,7 @@ private object SoftDab {
 
 private class RoundStroke(
     private val doc: PaintDoc, layer: PaintLayer, private val s: BrushSettings, private val pal: JitterPalette, erase: Boolean,
+    private val res: Reservoir? = null,
 ) : Stroke {
     private val canvas = Canvas(layer.bitmap)
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply {
@@ -423,7 +669,8 @@ private class RoundStroke(
         // Dabs overlap ~10 deep: a flow that builds up to the chosen opacity.
         // dabs overlap ~1 / spacing deep: a flow that builds up to the chosen opacity
         val flowExp = (s.spacing * 0.85f).coerceIn(0.01f, 1f).toDouble()
-        paint.alpha = (255 * (1f - Math.pow((1f - s.opacity).toDouble(), flowExp).toFloat())).roundToInt().coerceIn(1, 255)
+        val op = s.opacity * (res?.factor(x, y, 2 * r, s.opacity) ?: 1f)       // 🎨 paint load
+        paint.alpha = (255 * (1f - Math.pow((1f - op).toDouble(), flowExp).toFloat())).roundToInt().coerceIn(1, 255)
         spacer.walk(x, y) { dx, dy ->
             val rr = r * jit.size()
             val cx = dx + jit.offX(2 * r); val cy = dy + jit.offY
@@ -550,6 +797,11 @@ private const val SPACING = 0.07f      // spray: dabs this share of the cloud ap
  */
 private class BristleStroke(
     private val doc: PaintDoc, layer: PaintLayer, private val s: BrushSettings, pal: JitterPalette, erase: Boolean,
+    // 🌀 Mix: no paint of its own - each hair starts with the colour under it and drags what it
+    // passes on (Wet: how fast it takes up new colour), so the colours streak into each other
+    // hair by hair as a dry blender brush does, not blurred
+    private val blender: Boolean = false,
+    private val res: Reservoir? = null,
 ) : Stroke {
     private val n = s.hairs.coerceIn(4, 200)
     private val u = FloatArray(n); private val v = FloatArray(n)
@@ -599,7 +851,7 @@ private class BristleStroke(
             start[i] = ragged * 0.6f * rng.nextFloat()
             dry[i] = (10f + 45f * rng.nextFloat()) * (1.7f - ragged)
             lag[i] = 0.35f + 0.45f * rng.nextFloat()
-            wet[i] = s.wet * (0.45f + 0.55f * rng.nextFloat())
+            wet[i] = (if (blender) 0.15f + 0.85f * s.wet else s.wet) * (0.45f + 0.55f * rng.nextFloat())
         }
         dryFloor = 1f - 0.85f * ragged
     }
@@ -631,6 +883,7 @@ private class BristleStroke(
         val ax = -sin(ang); val ay = cos(ang)      // across the brush
         val fx = ay; val fy = -ax                  // along it
         val spread = size * (0.42f + 0.58f * pressure.coerceIn(0f, 1f))
+        val loaded = if (blender) 1f else res?.factor(x, y, size, s.opacity) ?: 1f      // 🎨 paint load
 
         if (!placed) {
             for (i in 0 until n) {
@@ -638,9 +891,17 @@ private class BristleStroke(
                 posY[i] = y + (ay * u[i] + fy * v[i]) * spread
             }
             placed = true
+            if (blender) {
+                // loaded with what is under each hair
+                val at = sampleUnder()
+                for (i in 0 until n) {
+                    val c = at(posX[i], posY[i])
+                    carryR[i] = ((c shr 16) and 255).toFloat(); carryG[i] = ((c shr 8) and 255).toFloat(); carryB[i] = (c and 255).toFloat()
+                }
+            }
             return
         }
-        val under = if (s.wet > 0f) sampleUnder() else null
+        val under = if (s.wet > 0f || blender) sampleUnder() else null
         for (i in 0 until n) {
             val tx = x + (ax * u[i] + fx * v[i]) * spread
             val ty = y + (ay * u[i] + fy * v[i]) * spread
@@ -653,7 +914,7 @@ private class BristleStroke(
             val st = start[i] * size
             val started = smooth(st, st + 0.15f * size, travel)
             val ink = max(dryFloor, 1f - ((travel - dry[i] * size) / (3f * size)).coerceIn(0f, 1f))
-            var alpha = (s.opacity * strength[i] * touch * started * ink).coerceIn(0f, 1f)
+            var alpha = ((if (blender) s.strength else s.opacity) * strength[i] * touch * started * ink * loaded).coerceIn(0f, 1f)
             var width = thick[i] * size
             if (width < 0.8f) { alpha *= width / 0.8f; width = 0.8f }   // thinner than a pixel: fainter
             if (alpha <= 0.004f) continue
@@ -661,11 +922,12 @@ private class BristleStroke(
             if (under != null) {
                 // Wet: the hair takes up what it passes, and is topped up with the brush colour
                 val c = under(nx, ny)
-                val kk = 1f - exp(-wet[i] * step / (0.5f * size))
+                // (💧 only wet paint is taken up)
+                val kk = (1f - exp(-wet[i] * step / (0.5f * size))) * doc.wet.wet(nx.roundToInt(), ny.roundToInt())
                 carryR[i] += (((c shr 16) and 255) - carryR[i]) * kk
                 carryG[i] += (((c shr 8) and 255) - carryG[i]) * kk
                 carryB[i] += ((c and 255) - carryB[i]) * kk
-                val reload = (1f - wet[i]) * (1f - exp(-step / (0.8f * size)))
+                val reload = if (blender) 0f else (1f - wet[i]) * (1f - exp(-step / (0.8f * size)))
                 carryR[i] += (baseR[i] - carryR[i]) * reload
                 carryG[i] += (baseG[i] - carryG[i]) * reload
                 carryB[i] += (baseB[i] - carryB[i]) * reload
@@ -711,15 +973,30 @@ private class BristleStroke(
 private class SmudgeStroke(
     private val doc: PaintDoc, layer: PaintLayer, private val s: BrushSettings, private val blend: Boolean,
 ) : Stroke {
-    private val r = (s.size * 0.5f).roundToInt().coerceIn(2, 150)
+    // a library tip as its shape (ShapeTip), turned with the stroke - else its own soft round one
+    private val shapeTip = ShapeTip.of(s)
+    private val heading = Heading()
+    private var maskTurn = -1
+    // (the patch arrays grow with r²: ~14 MB at 300)
+    private val r = (shapeTip?.reach ?: (s.size * 0.5f)).roundToInt().coerceIn(2, 300)
     private val d = 2 * r + 1
     private val carR = FloatArray(d * d); private val carG = FloatArray(d * d); private val carB = FloatArray(d * d)
     private var loaded = false
     private val mask = FloatArray(d * d).also { m ->
-        for (j in 0 until d) for (i in 0 until d) {
+        if (shapeTip == null) for (j in 0 until d) for (i in 0 until d) {
             val dist = hypot((i - r).toFloat(), (j - r).toFloat()) / r
             m[j * d + i] = if (dist >= 1f) 0f else (1f - dist * dist).let { it * it }
         }
+    }
+
+    /** The shape tip's mask turned to the heading (made again only when it turns a step on). */
+    private fun turnMask() {
+        val tip = shapeTip ?: return
+        val b = heading.bucket(TURNS)
+        if (b == maskTurn) return
+        maskTurn = b
+        val (c, sn) = heading.angleOf(b, TURNS)
+        for (j in 0 until d) for (i in 0 until d) mask[j * d + i] = tip.at((i - r).toFloat(), (j - r).toFloat(), c, sn)
     }
     private val tiles = DragTiles(doc, layer, disp = false)
     private val W = tiles.w
@@ -738,7 +1015,10 @@ private class SmudgeStroke(
         val m = r + 3f
         tiles.ensure((min(fx, x) - m).toInt(), (min(fy, y) - m).toInt(), (max(fx, x) + m).toInt(), (max(fy, y) + m).toInt())
         segX = x; segY = y
-        spacer.walk(x, y) { cx, cy -> dab(cx.roundToInt(), cy.roundToInt(), pressure) }
+        spacer.walk(x, y) { cx, cy ->
+            heading.update(cx, cy); turnMask()
+            dab(cx.roundToInt(), cy.roundToInt(), pressure)
+        }
         dirty.flush()
     }
 
@@ -748,6 +1028,8 @@ private class SmudgeStroke(
         if (x1 < x0 || y1 < y0) return
         val w = x1 - x0 + 1; val h = y1 - y0 + 1
         val k0 = s.strength * pressure.coerceIn(0.3f, 1f)
+        // 💧 drying: dry paint is neither moved nor taken up (null: all of it wet)
+        val wetMap = if (RealPaint.dryS > 0) doc.wet else null
 
         if (blend) {
             // Mix, as a blender brush: it carries a colour - what it passes, mixed in a little
@@ -774,7 +1056,7 @@ private class SmudgeStroke(
                 val mrow = (y0 + j - (cy - r)) * d + (x0 - (cx - r))
                 val prow = (y0 + j) * W + x0
                 for (i in 0 until w) {
-                    val m = mask[mrow + i] * kk
+                    val m = mask[mrow + i] * kk * (wetMap?.wet(x0 + i, y0 + j) ?: 1f)
                     if (m <= 0.003f) continue
                     val idx = prow + i
                     val out = mixColour(work[idx], carried, m)
@@ -797,7 +1079,7 @@ private class SmudgeStroke(
                 val prow = (y0 + j) * W + x0
                 for (i in 0 until w) {
                     val mi = mrow + i
-                    val m = mask[mi]
+                    val m = mask[mi] * (wetMap?.wet(x0 + i, y0 + j) ?: 1f)
                     if (m <= 0.003f) continue
                     val idx = prow + i
                     val c = work[idx]
@@ -871,4 +1153,41 @@ private class SmudgeStroke(
             }
         }
     }
+}
+
+/** [a] towards [b] by [t], channel by channel (opaque). */
+private fun lerpRgb(a: Int, b: Int, t: Float): Int {
+    fun ch(sh: Int): Int { val x = (a shr sh) and 255; val y = (b shr sh) and 255; return (x + (y - x) * t + 0.5f).toInt().coerceIn(0, 255) }
+    return (0xFF shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+}
+
+/**
+ * 💧 Where a painting stroke goes, wet from now (drying on): its way, the brush's reach round
+ * it. 💦 On a wet canvas the stroke then bleeds into it when the finger lifts (see Bleed).
+ */
+private class WetRecord(private val inner: Stroke, private val doc: PaintDoc, private val s: BrushSettings) : Stroke {
+    private val r = s.reach() * 0.55f
+    private var x0 = Float.MAX_VALUE; private var y0 = Float.MAX_VALUE
+    private var x1 = -Float.MAX_VALUE; private var y1 = -Float.MAX_VALUE
+    // its way (picture px), for 💦 the bleed: only this stroke's paint spreads
+    private var path = FloatArray(256)
+    private var pathN = 0
+    override fun moveTo(x: Float, y: Float, pressure: Float) {
+        inner.moveTo(x, y, pressure)
+        if (RealPaint.dryS > 0) doc.wet.record(x, y, r)
+        x0 = min(x0, x - r); y0 = min(y0, y - r); x1 = max(x1, x + r); y1 = max(y1, y + r)
+        if (RealPaint.wetCanvas) {
+            if (2 * pathN + 2 > path.size) path = path.copyOf(path.size * 2)
+            path[2 * pathN] = x; path[2 * pathN + 1] = y; pathN++
+        }
+    }
+    override fun end() {
+        inner.end()
+        if (RealPaint.wetCanvas && s.mode != BrushMode.FAN && x1 >= x0) doc.activeLayer?.let { l ->
+            Bleed.apply(l, x0, y0, x1, y1, s.size, path, pathN, r * 1.15f)
+            doc.touched()
+        }
+    }
+    override fun at(ms: Long, unit: Float) = inner.at(ms, unit)
+    override fun flush() = inner.flush()
 }

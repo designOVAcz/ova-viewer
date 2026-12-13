@@ -218,6 +218,59 @@ class GpuPainter:
         self.current()
         self.f.glFinish()
 
+    # -- sync objects ---------------------------------------------------------
+    #
+    # The GPU canvas (another, shared context) draws a stroke's texture the
+    # moment it is previewed. With glFlush alone it sampled the texture half
+    # written (a ladder of bare rows through the stroke); glFinish made the
+    # CPU wait for the card every frame - ~3 ms of each pen event with the
+    # hair brush. A fence: the brush context puts a sync object after its
+    # draws, the canvas context waits on it *on the card* (glWaitSync) - the
+    # CPU never stops. Qt's function objects have no sync calls: the context's
+    # own pointers through ctypes.
+
+    def _sync_api(self):
+        api = self.__dict__.get('_sync_fns')
+        if api is None:
+            import ctypes
+            import sys
+            self.current()
+            try:
+                call = ctypes.WINFUNCTYPE if sys.platform == 'win32' else ctypes.CFUNCTYPE
+
+                def fn(name, restype, *args):
+                    addr = int(self.context.getProcAddress(name))
+                    if not addr:
+                        raise RuntimeError(f"no {name.decode()}")
+                    return call(restype, *args)(addr)
+                api = (fn(b"glFenceSync", ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint),
+                       fn(b"glWaitSync", None, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint64),
+                       fn(b"glDeleteSync", None, ctypes.c_void_p))
+            except Exception as e:
+                print(f"🎮 GL sync objects unavailable (glFinish instead): {e!r}")
+                api = False
+            self._sync_fns = api
+        return api
+
+    def fence(self):
+        """A sync object after the draws so far (None: not available - glFinish then)."""
+        api = self._sync_api()
+        if not api:
+            return None
+        return api[0](0x9117, 0) or None          # GL_SYNC_GPU_COMMANDS_COMPLETE
+
+    def wait_gpu(self, sync):
+        """In the context current now: its next commands wait on the card for *sync*; freed."""
+        api = self._sync_api()
+        if api and sync:
+            api[1](sync, 0, 0xFFFFFFFFFFFFFFFF)     # GL_TIMEOUT_IGNORED
+            api[2](sync)
+
+    def delete_sync(self, sync):
+        api = self._sync_api()
+        if api and sync:
+            api[2](sync)
+
     # -- tips ---------------------------------------------------------------
 
     def tip(self, texture):

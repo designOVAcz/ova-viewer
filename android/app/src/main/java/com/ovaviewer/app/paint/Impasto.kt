@@ -30,24 +30,51 @@ object Impasto {
     private const val EDGE_WIDTH = 6f       // picture px
     private const val LIGHT_DEG = 225f      // from the top left
     private const val SHINE = 40f
+    /** How far the lighting of a pixel reads round it (blurs 2 × 7 + 2 × 3, smoothing, slope) - with room. */
+    private const val HALO = 40
+    /** How far a changed pixel changes the lighting round it (a region relit is grown by this). */
+    const val REACH = 24
+
+    /** The box (x0, y0, x1, y1) where [a] and [b] differ, grown by [REACH], or null if they don't. */
+    fun changed(a: IntArray, b: IntArray, w: Int, h: Int): IntArray? {
+        var x0 = w; var y0 = h; var x1 = -1; var y1 = -1
+        for (y in 0 until h) {
+            val row = y * w
+            var first = -1; var last = -1
+            for (x in 0 until w) if (a[row + x] != b[row + x]) { if (first < 0) first = x; last = x }
+            if (first >= 0) {
+                if (first < x0) x0 = first; if (last > x1) x1 = last
+                if (y < y0) y0 = y; y1 = y
+            }
+        }
+        if (x1 < 0) return null
+        return intArrayOf(max(0, x0 - REACH), max(0, y0 - REACH), min(w - 1, x1 + REACH), min(h - 1, y1 + REACH))
+    }
 
     /**
      * [px] (the layer's straight ARGB pixels, w × h) lit as impasto into [out] (same size).
      * [depth], [gloss]: 0..1.
      */
-    fun light(px: IntArray, w: Int, h: Int, depth: Float, gloss: Float, out: IntArray) {
-        System.arraycopy(px, 0, out, 0, w * h)
+    fun light(px: IntArray, w: Int, h: Int, depth: Float, gloss: Float, out: IntArray, region: IntArray? = null) {
+        // [region] (x0, y0, x1, y1): only that part of [out] is made again (the rest kept) - a
+        // stroke relights its own neighbourhood, not the whole layer (0.5 s on 2048 × 1536)
+        val rx0 = region?.get(0) ?: 0; val ry0 = region?.get(1) ?: 0
+        val rx1 = region?.get(2) ?: (w - 1); val ry1 = region?.get(3) ?: (h - 1)
+        for (y in ry0..ry1) System.arraycopy(px, y * w + rx0, out, y * w + rx0, rx1 - rx0 + 1)
+        // what the lighting there reads: the region and a margin round it (the blurs' reach)
+        val wx0 = max(0, rx0 - HALO); val wy0 = max(0, ry0 - HALO)
+        val wx1 = min(w - 1, rx1 + HALO); val wy1 = min(h - 1, ry1 + HALO)
         // the part with paint, and a margin for the blurs
         var x0 = w; var y0 = h; var x1 = -1; var y1 = -1
-        for (y in 0 until h) {
+        for (y in wy0..wy1) {
             val row = y * w
-            for (x in 0 until w) if (px[row + x] ushr 24 != 0) {
+            for (x in wx0..wx1) if (px[row + x] ushr 24 != 0) {
                 if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y
             }
         }
         if (x1 < 0) return
         val pad = (EDGE_WIDTH * 3).toInt() + 2
-        x0 = max(0, x0 - pad); y0 = max(0, y0 - pad); x1 = min(w - 1, x1 + pad); y1 = min(h - 1, y1 + pad)
+        x0 = max(wx0, x0 - pad); y0 = max(wy0, y0 - pad); x1 = min(wx1, x1 + pad); y1 = min(wy1, y1 + pad)
         val cw = x1 - x0 + 1; val ch = y1 - y0 + 1
         val n = cw * ch
         val a = Scratch.f(0, n); val g = Scratch.f(1, n); val ab = Scratch.f(2, n); val gb = Scratch.f(3, n)
@@ -77,9 +104,9 @@ object Impasto {
         val hn = sqrt(hx * hx + hy * hy + hz * hz); hx /= hn; hy /= hn; hz /= hn
         val gl = 1.6f * gloss
         val flat = hz.pow(SHINE)
-        for (y in 0 until ch) {
+        for (y in max(0, ry0 - y0)..min(ch - 1, ry1 - y0)) {
             val ym = max(y - 1, 0) * cw; val yy = y * cw; val yp = min(y + 1, ch - 1) * cw
-            for (x in 0 until cw) {
+            for (x in max(0, rx0 - x0)..min(cw - 1, rx1 - x0)) {
                 val idx = (y0 + y) * w + x0 + x
                 val c = px[idx]
                 val al8 = c ushr 24
@@ -108,6 +135,7 @@ object Impasto {
         val b = layer.bitmap
         val w = b.width; val h = b.height
         val px = IntArray(w * h).also { b.getPixels(it, 0, w, 0, 0, w, h) }
+        RealPaint.applyTooth(px, w, h, 0, 0, w, h)        // 🧵 (as on screen)
         val out = IntArray(w * h)
         light(px, w, h, layer.impastoDepth, layer.impastoGloss, out)
         return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
