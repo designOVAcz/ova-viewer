@@ -26,6 +26,35 @@ TEXT_ON = QColor(228, 231, 234)
 TEXT_OFF = QColor(125, 130, 136)
 ROW_SELECTED = QColor(58, 96, 150)
 ROW_HOVER = QColor(255, 255, 255, 16)
+LOCK_ON = QColor(240, 186, 80)
+LOCK_OFF = QColor(255, 255, 255, 46)
+LOCK_ROLE = Qt.UserRole + 1     # 🔒 a row's lock (bool)
+
+
+def draw_lock(p, rect, locked):
+    """🔒 A padlock in *rect* (QRectF): closed and amber when *locked*,
+    else open and faint."""
+    p.save()
+    p.setRenderHint(QPainter.Antialiasing, True)
+    colour = LOCK_ON if locked else LOCK_OFF
+    c = rect.center()
+    bw, bh = 10.0, 7.5
+    body = QRectF(c.x() - bw / 2, c.y() - 0.5, bw, bh)
+    pen = QPen(colour, 1.5)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    shackle = QPainterPath()
+    left = c.x() - 3.0 if locked else c.x() - 3.0
+    shackle.moveTo(left, body.top())
+    shackle.lineTo(left, body.top() - 2.5)
+    shackle.arcTo(QRectF(left, body.top() - 6.0, 6.0, 7.0), 180, -180)
+    shackle.lineTo(left + 6.0, body.top() - (0.0 if locked else 2.0))
+    p.drawPath(shackle)
+    p.setPen(Qt.NoPen)
+    p.setBrush(colour)
+    p.drawRoundedRect(body, 1.5, 1.5)
+    p.restore()
 
 
 def draw_eye(p, rect, shown):
@@ -59,6 +88,7 @@ class _LayerRowDelegate(QStyledItemDelegate):
     its name - taller than a plain list row, a rounded highlight when chosen."""
 
     EYE_W = 26          # the eye's column (clicks there toggle, never select)
+    LOCK_W = 24         # 🔒 the lock's column, at the right
 
     def __init__(self, row_h, parent=None):
         super().__init__(parent)
@@ -77,6 +107,9 @@ class _LayerRowDelegate(QStyledItemDelegate):
 
     def _eye_rect(self, rect):
         return QRectF(rect.x() + 4, rect.y(), self.EYE_W - 4, rect.height())
+
+    def _lock_rect(self, rect):
+        return QRectF(rect.right() - self.LOCK_W - 2, rect.y(), self.LOCK_W, rect.height())
 
     def paint(self, p, option, index):
         p.save()
@@ -105,7 +138,9 @@ class _LayerRowDelegate(QStyledItemDelegate):
         p.setPen(TEXT_ON if shown else TEXT_OFF)
         font = option.font
         p.setFont(font)
-        text_rect = option.rect.adjusted(x - option.rect.x(), 0, -6, 0)
+        locked = bool(index.data(LOCK_ROLE))
+        draw_lock(p, self._lock_rect(QRectF(option.rect)), locked)
+        text_rect = option.rect.adjusted(x - option.rect.x(), 0, -(self.LOCK_W + 6), 0)
         name = option.fontMetrics.elidedText(index.data(Qt.DisplayRole) or "", Qt.ElideRight,
                                              text_rect.width())
         p.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, name)
@@ -121,11 +156,16 @@ class _LayerRowDelegate(QStyledItemDelegate):
                     model.setData(index, Qt.Unchecked if self._shown(index) else Qt.Checked,
                                   Qt.CheckStateRole)
                 return True
+            if (event.button() == Qt.LeftButton
+                    and self._lock_rect(QRectF(option.rect)).contains(event.position())):
+                if kind == QEvent.MouseButtonRelease:     # 🔒 locked / unlocked, not chosen
+                    model.setData(index, not bool(index.data(LOCK_ROLE)), LOCK_ROLE)
+                return True
         return super().editorEvent(event, model, option, index)
 
     def updateEditorGeometry(self, editor, option, index):
         # renaming: the name's own place, the eye and dot left as they are
-        editor.setGeometry(option.rect.adjusted(self.EYE_W + 20, 3, -4, -3))
+        editor.setGeometry(option.rect.adjusted(self.EYE_W + 20, 3, -(self.LOCK_W + 4), -3))
 
 
 class EyeCheck(QCheckBox):
@@ -168,6 +208,7 @@ def _checker_icon(w, h, cell):
 class LayerWindow(QWidget):
     layer_selected = Signal(object)
     visibility_changed = Signal(object, bool)
+    lock_changed = Signal(object, bool)     # 🔒 a layer locked: no drawing on it
     name_changed = Signal(object, str)
     opacity_changed = Signal(int)
     blend_changed = Signal(str)
@@ -311,8 +352,8 @@ class LayerWindow(QWidget):
         self._list = QListWidget()
         self._list.setSelectionMode(QAbstractItemView.SingleSelection)
         self._list.setEditTriggers(QAbstractItemView.DoubleClicked)
-        self._list.setToolTip("👁 Click the eye to show or hide, the row to draw on it, "
-                              "double-click to rename")
+        self._list.setToolTip("👁 Click the eye to show or hide, 🔒 the lock to keep it from "
+                              "being drawn on, the row to draw on it, double-click to rename")
         self._list.setItemDelegate(_LayerRowDelegate(self.ROW_H, self._list))
         self._list.setUniformItemSizes(True)
         self._list.setMouseTracking(True)
@@ -472,6 +513,7 @@ class LayerWindow(QWidget):
                 item.setIcon(self._dot(tag))     # the same dot as on the ✎ badge
             item.setFlags(item.flags() | Qt.ItemIsEditable | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if layer.visible else Qt.Unchecked)
+            item.setData(LOCK_ROLE, bool(getattr(layer, 'locked', False)))
             self._list.addItem(item)
         position = self._layers.index(active)
         self._list.setCurrentRow(len(self._layers) - 1 - position)
@@ -562,6 +604,9 @@ class LayerWindow(QWidget):
         visible = item.checkState() == Qt.Checked
         if visible != layer.visible:
             self.visibility_changed.emit(layer, visible)
+        locked = bool(item.data(LOCK_ROLE))
+        if locked != bool(getattr(layer, 'locked', False)):
+            self.lock_changed.emit(layer, locked)
         name = item.text().strip()
         if name and name != layer.name:
             self.name_changed.emit(layer, name)

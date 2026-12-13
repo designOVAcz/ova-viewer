@@ -1333,6 +1333,10 @@ class ImageLabel(QLabel):
                 # Also allow this click to pass through so buttons can toggle modes
                 super().mousePressEvent(event)
                 return
+            if self.parent_viewer.active_layer_locked():
+                # 🔒 a locked layer: the click draws nothing there
+                event.accept()
+                return
 
             # PEN PRESSURE: Capture pressure information from the event
             pressure = 1.0  # Default pressure

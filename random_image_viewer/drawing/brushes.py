@@ -104,6 +104,12 @@ DEFAULT_SETTINGS = {
     'charcoal_grain': 60,       # ✏ Charcoal: % how much of the paper's grain shows through
     'charcoal_stick': 30,       # ✏ ... 0 the point of the stick, 100 its side dragged flat (a wide bar)
     'charcoal_paper': 45,       # ✏ ... the paper's tooth: % fine to coarse (the watercolour's paper)
+    'pencil_hard': 40,          # ✎ Pencil: % 0 a soft, dark lead (8B), 100 a hard, pale one (4H)
+    'pencil_grain': 45,         # ✎ ... % how much of the paper's grain shows through
+    'pencil_tilt': 0,           # ✎ ... 0 the point, 100 the lead's side laid flat (shading)
+    'ink_bleed': 20,            # ✒ Ink: % the edge creeps into the paper's fibres
+    'ink_rim': 30,              # ✒ ... % ink pooled where it dried at the edge, the middle paler
+    'ink_dry': 0,               # ✒ ... % a light touch skips the paper's valleys (dry pen / brush)
     'oil_wet': 35,              # 🛢 Oil: % the brush picks up the wet paint it passes and mixes it in
     'oil_streaks': 35,          # 🛢 ... % the hairs differ - bristle streaks in the paint
     'oil_flat': 70,             # 🛢 ... 0 a round brush, 100 a flat one (a thin line edgeways)
@@ -167,6 +173,8 @@ KNIFE = ':knife'        # 🔪 a palette knife: a hard, flat blade (see _knife_i
 KNIFE_RELIEF = ':knife_relief'  # 🔪 ⛰ its paint as thickness: ridges at the sides (impasto)
 WATER = ':water'        # 💧 a procedural watercolour wash: wet edges, granulation (see WaterStroke)
 CHARCOAL = ':charcoal'  # ✏ charcoal: a stick catching on the paper's grain (laid on the GPU: gpu_charcoal)
+PENCIL = ':pencil'      # ✎ graphite pencil: fine grain, hard to soft lead (the card: gpu_charcoal)
+INK = ':ink'            # ✒ ink: a crisp, opaque line, its rim, bleed and dry skips (the card: gpu_charcoal)
 OIL = ':oil'            # 🛢 oil paint: a dense, soft, wet-into-wet hair brush (the bristles, see oil_path)
 SPRAY_SPREAD_MAX = 60      # (20 was too little to cover a large canvas)
 PARTICLE_COLOURS = 16   # 'particles' jitter: colours a stamp's specks are spread over
@@ -1365,7 +1373,7 @@ def water_path(settings):
 def water_shape_ok(path):
     """💧 Whether the tip at *path* can shape a wash: a picture tip (a PNG,
     bristles, dust, soft) - not another procedural brush."""
-    return bool(path) and not path.startswith((WATER, SPRAY, RAKE, HAIRS, CHARCOAL, OIL))
+    return bool(path) and not path.startswith((WATER, SPRAY, RAKE, HAIRS, CHARCOAL, OIL, PENCIL, INK))
 
 
 # -- ✏ Charcoal -------------------------------------------------------------------
@@ -1381,25 +1389,28 @@ def charcoal_path(settings):
         for k, name in _CHARCOAL_KEYS)
 
 
-def _charcoal_image(edge=128):
+def _charcoal_image(edge=128, squash=1.6, rough=0.25, holes=0.35):
     """✏ The tip's picture (the list's thumbnail, the cursor's outline): a
-    grainy smudge of charcoal, its edge crumbling."""
+    grainy smudge of charcoal, its edge crumbling (pencil: finer; ink: solid)."""
     c = (edge - 1) / 2.0
     yy, xx = np.mgrid[0:edge, 0:edge].astype(np.float32)
-    r = np.sqrt((xx - c) ** 2 + ((yy - c) * 1.6) ** 2) / (edge / 2.0)
+    r = np.sqrt((xx - c) ** 2 + ((yy - c) * squash) ** 2) / (edge / 2.0)
     rng = np.random.default_rng(29)
     grain = rng.random((edge, edge), dtype=np.float32)
-    inside = np.clip((1.0 - r - 0.25 * (grain - 0.5)) * 4.0, 0.0, 1.0)
-    alpha = inside * (grain > 0.35)
+    inside = np.clip((1.0 - r - rough * (grain - 0.5)) * 4.0, 0.0, 1.0)
+    alpha = inside * (grain > holes)
     bgra = np.empty((edge, edge, 4), np.uint8)
     bgra[..., :3] = 255
     bgra[..., 3] = (alpha * 255.0 + 0.5).astype(np.uint8)
     return QImage(bgra.data, edge, edge, edge * 4, QImage.Format_ARGB32).copy()
 
 
-def _charcoal_tip(path):
-    """✏ A Charcoal tip for *path* (see charcoal_path, or CHARCOAL for the defaults)."""
-    values = {k: DEFAULT_SETTINGS[name] for k, name in _CHARCOAL_KEYS}
+def _dry_tip(path, keys, kind, name, image, extra=None):
+    """✏ ✎ ✒ A tip laid by gpu_charcoal for *path*: its settings (*keys*:
+    (letter, setting) pairs) read from the path, as 0..1 under the
+    setting's name without its prefix, in .charcoal with the *kind*
+    (0 charcoal, 1 pencil, 2 ink) and *extra* fixed values."""
+    values = {k: DEFAULT_SETTINGS[setting] for k, setting in keys}
     if '?' in path:
         for part in path.split('?', 1)[1].split('&'):
             try:
@@ -1407,10 +1418,54 @@ def _charcoal_tip(path):
                 values[key] = max(0, min(100, int(value)))
             except ValueError:
                 pass
-    tip = BrushTexture(path, _charcoal_image(), "Charcoal")
-    tip.charcoal = {name[9:]: values[k] / 100.0 for k, name in _CHARCOAL_KEYS}     # grain, stick, paper
+    tip = BrushTexture(path, image, name)
+    tip.charcoal = dict(extra or {}, kind=kind,
+                        **{setting.split('_', 1)[1]: values[k] / 100.0 for k, setting in keys})
     tip.stamp_max = True        # (a stamp laid as it is: never speckled - see StampTrail)
     return tip
+
+
+def _charcoal_tip(path):
+    """✏ A Charcoal tip for *path* (see charcoal_path, or CHARCOAL for the defaults)."""
+    return _dry_tip(path, _CHARCOAL_KEYS, 0, "Charcoal", _charcoal_image())     # grain, stick, paper
+
+
+# -- ✎ Pencil, ✒ Ink -----------------------------------------------------------------
+#
+# Both laid by gpu_charcoal like charcoal (the same paper, the same GL_MAX
+# dabs, only on the card): the pencil a fine, light graphite catching on the
+# paper's grain - its lead hard (pale, grainy) to soft (dark), its point or
+# its side; ink a crisp opaque line - the edge creeping into the fibres
+# (Bleed), pooled darker where it dried (Rim), a light touch skipping the
+# paper's valleys (Dry).
+
+_PENCIL_KEYS = (('h', 'pencil_hard'), ('g', 'pencil_grain'), ('t', 'pencil_tilt'))
+_INK_KEYS = (('b', 'ink_bleed'), ('r', 'ink_rim'), ('d', 'ink_dry'))
+
+
+def _dry_path(prefix, keys, settings):
+    return prefix + "?" + "&".join(
+        f"{k}={max(0, min(100, int(settings.get(name, DEFAULT_SETTINGS[name]))))}" for k, name in keys)
+
+
+def pencil_path(settings):
+    """✎ The Pencil tip with its settings: ':pencil?h=<hard>&g=<grain>&t=<tilt>', all %."""
+    return _dry_path(PENCIL, _PENCIL_KEYS, settings)
+
+
+def ink_path(settings):
+    """✒ The Ink tip with its settings: ':ink?b=<bleed>&r=<rim>&d=<dry>', all %."""
+    return _dry_path(INK, _INK_KEYS, settings)
+
+
+def _pencil_tip(path):
+    return _dry_tip(path, _PENCIL_KEYS, 1, "Pencil", _charcoal_image(squash=1.0, rough=0.1, holes=0.2),
+                    extra={'paper': 0.3})
+
+
+def _ink_tip(path):
+    return _dry_tip(path, _INK_KEYS, 2, "Ink", _charcoal_image(squash=1.0, rough=0.04, holes=-1.0),
+                    extra={'paper': 0.4})
 
 
 def _charcoal_on_gpu(texture, stamps, view, box):
@@ -1576,6 +1631,14 @@ def load_texture(path):
     if path and (path == CHARCOAL or path.startswith(CHARCOAL + '?')):
         if path not in _textures:
             _textures[path] = _charcoal_tip(path)
+        return _textures[path]
+    if path and (path == PENCIL or path.startswith(PENCIL + '?')):
+        if path not in _textures:
+            _textures[path] = _pencil_tip(path)
+        return _textures[path]
+    if path and (path == INK or path.startswith(INK + '?')):
+        if path not in _textures:
+            _textures[path] = _ink_tip(path)
         return _textures[path]
     if path and (path == OIL or path.startswith(OIL + '?')):
         if path not in _textures:

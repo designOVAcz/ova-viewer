@@ -390,7 +390,14 @@ class GpuView(QOpenGLWidget):
                 if mode is not None:
                     p.setCompositionMode(mode)
                 if image is None:
-                    if fill is not None:
+                    if isinstance(fill, dict):
+                        if 'draw' in fill:
+                            fill['draw'](p, area)           # (the stroke being drawn, under the effects)
+                        elif 'fx' in fill:
+                            # ✨ the effects over what is drawn so far (see draw_fx)
+                            if not self.draw_fx(p, fill['fx'], fill['rect'], area):
+                                self._fx_missed = True
+                    elif fill is not None:
                         rect, colour = fill
                         p.fillRect(QRectF(rect), colour)
                 elif (mode is not None and mode != QPainter.CompositionMode_SourceOver
@@ -1343,17 +1350,7 @@ class GpuView(QOpenGLWidget):
                 W, H = self.width(), self.height()
                 dw, dh = self._device_size(W, H, dpr)
                 # What is drawn so far, as a texture (the part being drawn).
-                dst = getattr(self, '_blend_dst', None)
-                if dst is None or (dst.width(), dst.height()) != (dw, dh):
-                    if dst is not None:
-                        dst.destroy()
-                    dst = self._blend_dst = QOpenGLTexture(QOpenGLTexture.Target2D)
-                    dst.setFormat(QOpenGLTexture.RGBA8_UNorm)
-                    dst.setSize(dw, dh)
-                    dst.setMipLevels(1)
-                    dst.allocateStorage(QOpenGLTexture.RGBA, QOpenGLTexture.UInt8)
-                    dst.setMinMagFilters(QOpenGLTexture.Nearest, QOpenGLTexture.Nearest)
-                    dst.setWrapMode(QOpenGLTexture.ClampToEdge)
+                dst = self._dst_texture(dw, dh)
                 dev = getattr(self, '_area_dev', None) if area is not None else None
                 box = dev if dev is not None else QRect(0, 0, dw, dh)
                 gx, gy = box.x(), dh - box.y() - box.height()       # GL: from the bottom
@@ -1414,6 +1411,214 @@ class GpuView(QOpenGLWidget):
         except Exception as e:
             print(f"\U0001F3AE Layer blend modes off on the GPU: {e}")
             self._blend_failed = True
+            return False
+
+
+    # -- ✨ the view's point-wise effects, on the graphics card -----------------
+    #
+    # Grey, contrast + gamma and curves each only map a pixel's value to
+    # another (a lookup), the same on the picture and on the paint under the
+    # effects. So instead of the CPU running them over the whole picture at
+    # every slider step and every pen-up (~70 ms at 6 MP, the paint under
+    # them put together on the CPU too), the picture goes up plain and this
+    # pass runs them over what is drawn so far (the picture, the layers with
+    # ✨ on, the stroke being drawn), where the picture lies - a fraction of a
+    # ms, the same numbers as the CPU's tables (see
+    # RandomImageViewer._gpu_fx_spec). The other effects (a LUT, groups,
+    # edges ...) still go the plain way.
+
+    _FX_FRAG = """
+uniform sampler2D dst;          // what is drawn so far (the framebuffer copied)
+uniform sampler2D tables;       // 256 x 2: row 0 contrast + gamma (r = g = b), row 1 curves r, g, b
+uniform vec2 dstSize;
+uniform float gray;             // 0..1 grey mixed in
+uniform int hasTable;
+uniform int hasCurves;
+uniform float curvesOpacity;
+vec3 lookup(vec3 v, float row) {
+    float y = (row + 0.5) / 2.0;
+    return vec3(TEX(tables, vec2((v.r + 0.5) / 256.0, y)).r,
+                TEX(tables, vec2((v.g + 0.5) / 256.0, y)).g,
+                TEX(tables, vec2((v.b + 0.5) / 256.0, y)).b) * 255.0;
+}
+void main() {
+    vec4 c = TEX(dst, gl_FragCoord.xy / dstSize);
+    vec3 v = floor(c.rgb * 255.0 + 0.5);
+    if (gray > 0.0) {
+        // Qt's grey (qGray), mixed in as cv2.addWeighted does
+        float g = floor((v.r * 11.0 + v.g * 16.0 + v.b * 5.0) / 32.0);
+        v = gray >= 1.0 ? vec3(g) : floor(v * (1.0 - gray) + g * gray + 0.5);
+    }
+    if (hasTable == 1) v = lookup(v, 0.0);
+    if (hasCurves == 1) {
+        vec3 cv = lookup(v, 1.0);
+        v = curvesOpacity >= 1.0 ? cv : floor(v * (1.0 - curvesOpacity) + cv * curvesOpacity + 0.5);
+    }
+    OUT = vec4(v / 255.0, 1.0);
+}
+"""
+    _fx_failed = False
+
+    def _shader_heads(self):
+        """(vertex head, fragment head, texture fn, output name, output decl)
+        for this context's GLSL."""
+        from PySide6.QtGui import QSurfaceFormat
+        ctx = self.context()
+        fmt = ctx.format()
+        if ctx.isOpenGLES():
+            return ("#version 100\nprecision highp float;\n", "attribute", "varying", "varying",
+                    "texture2D", "gl_FragColor", "")
+        if fmt.profile() == QSurfaceFormat.CoreProfile:
+            return ("#version 330 core\n", "in", "out", "in", "texture", "fragColour", "out vec4 fragColour;\n")
+        return ("#version 120\n", "attribute", "varying", "varying", "texture2D", "gl_FragColor", "")
+
+    def _quad_program(self, name, frag_body):
+        """A program drawing the unit quad (attribute pos, uniform matrix)
+        with *frag_body* (TEX / OUT defined), and its VAO: (program, vao, buffer)."""
+        from PySide6.QtOpenGL import QOpenGLShaderProgram, QOpenGLShader, QOpenGLBuffer, QOpenGLVertexArrayObject
+        import struct
+        head, vin, vout, fin, tex, outv, decl = self._shader_heads()
+        vert = (head + f"{vin} vec2 pos;\nuniform mat4 matrix;\n{vout} vec2 tc;\n"
+                "void main() { tc = pos; gl_Position = matrix * vec4(pos, 0.0, 1.0); }\n")
+        frag = head + f"#define TEX {tex}\n#define OUT {outv}\n{fin} vec2 tc;\n{decl}" + frag_body
+        prog = QOpenGLShaderProgram()
+        if not (prog.addShaderFromSourceCode(QOpenGLShader.Vertex, vert)
+                and prog.addShaderFromSourceCode(QOpenGLShader.Fragment, frag)
+                and prog.link()):
+            raise RuntimeError(f"{name} shader: " + prog.log())
+        vao = QOpenGLVertexArrayObject()
+        vao.create()
+        vao.bind()
+        buf = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
+        buf.create()
+        buf.bind()
+        data = struct.pack('8f', 0, 0, 1, 0, 0, 1, 1, 1)
+        buf.allocate(data, len(data))
+        prog.bind()
+        loc = prog.attributeLocation("pos")
+        prog.enableAttributeArray(loc)
+        prog.setAttributeBuffer(loc, 0x1406, 0, 2)          # GL_FLOAT
+        prog.release()
+        buf.release()
+        vao.release()
+        return prog, vao, buf
+
+    def _dst_texture(self, dw, dh):
+        """A texture the size of the canvas (device px) to copy the
+        framebuffer into - kept, made again when the canvas changes size."""
+        from PySide6.QtOpenGL import QOpenGLTexture
+        dst = getattr(self, '_blend_dst', None)
+        if dst is None or (dst.width(), dst.height()) != (dw, dh):
+            if dst is not None:
+                dst.destroy()
+            dst = self._blend_dst = QOpenGLTexture(QOpenGLTexture.Target2D)
+            dst.setFormat(QOpenGLTexture.RGBA8_UNorm)
+            dst.setSize(dw, dh)
+            dst.setMipLevels(1)
+            dst.allocateStorage(QOpenGLTexture.RGBA, QOpenGLTexture.UInt8)
+            dst.setMinMagFilters(QOpenGLTexture.Nearest, QOpenGLTexture.Nearest)
+            dst.setWrapMode(QOpenGLTexture.ClampToEdge)
+        return dst
+
+    def _fx_tables(self, spec):
+        """The 256 x 2 lookup texture for *spec* (see draw_fx), kept by its key."""
+        from PySide6.QtOpenGL import QOpenGLTexture
+        kept = getattr(self, '_fx_tab', None)
+        if kept is not None and kept[0] == spec['key']:
+            return kept[1]
+        identity = bytes(range(256))
+        table = spec.get('table') or identity
+        curves = spec.get('curves')
+        row0 = bytearray()
+        row1 = bytearray()
+        for i in range(256):
+            t = table[i]
+            row0 += bytes((t, t, t, 255))
+            if curves is not None:
+                row1 += bytes((curves[3 * i], curves[3 * i + 1], curves[3 * i + 2], 255))
+            else:
+                row1 += bytes((i, i, i, 255))
+        tex = kept[1] if kept is not None else None
+        if tex is None:
+            tex = QOpenGLTexture(QOpenGLTexture.Target2D)
+            tex.setFormat(QOpenGLTexture.RGBA8_UNorm)
+            tex.setSize(256, 2)
+            tex.setMipLevels(1)
+            tex.allocateStorage(QOpenGLTexture.RGBA, QOpenGLTexture.UInt8)
+            tex.setMinMagFilters(QOpenGLTexture.Nearest, QOpenGLTexture.Nearest)
+            tex.setWrapMode(QOpenGLTexture.ClampToEdge)
+        tex.setData(QOpenGLTexture.RGBA, QOpenGLTexture.UInt8, bytes(row0 + row1))
+        self._fx_tab = (spec['key'], tex)
+        return tex
+
+    def draw_fx(self, p, spec, rect, area):
+        """✨ The point-wise effects of *spec* (gray, table, curves,
+        curves_opacity - see RandomImageViewer._gpu_fx_spec) run over what is
+        drawn so far inside *rect* (canvas coords, the picture): that part of
+        the framebuffer copied to a texture and written back through the
+        shader. False when the card cannot (then the plain way)."""
+        if self._fx_failed:
+            return False
+        from PySide6.QtGui import QMatrix4x4, QTransform
+        GL_TEXTURE_2D, GL_TEXTURE0, GL_BLEND, GL_SCISSOR_TEST = 0x0DE1, 0x84C0, 0x0BE2, 0x0C11
+        GL_TRIANGLE_STRIP = 0x0005
+        try:
+            p.beginNativePainting()
+            try:
+                prog = getattr(self, '_fx_prog', None)
+                if prog is None:
+                    prog, self._fx_vao, self._fx_buf = self._quad_program('effects', self._FX_FRAG)
+                    self._fx_prog = prog
+                f = self.context().functions()
+                dpr = self.devicePixelRatioF()
+                W, H = self.width(), self.height()
+                dw, dh = self._device_size(W, H, dpr)
+                box = QRect(math.floor(rect.x() * dpr), math.floor(rect.y() * dpr),
+                            math.ceil(rect.width() * dpr) + 1, math.ceil(rect.height() * dpr) + 1)
+                box = box.intersected(QRect(0, 0, dw, dh))
+                dev = getattr(self, '_area_dev', None) if area is not None else None
+                if dev is not None:
+                    box = box.intersected(dev)
+                if box.isEmpty():
+                    return True
+                dst = self._dst_texture(dw, dh)
+                gx, gy = box.x(), dh - box.y() - box.height()       # GL: from the bottom
+                f.glViewport(0, 0, dw, dh)
+                f.glActiveTexture(GL_TEXTURE0)
+                f.glBindTexture(GL_TEXTURE_2D, dst.textureId())
+                f.glCopyTexSubImage2D(GL_TEXTURE_2D, 0, gx, gy, gx, gy, box.width(), box.height())
+                tables = self._fx_tables(spec)
+                f.glActiveTexture(GL_TEXTURE0 + 1)
+                f.glBindTexture(GL_TEXTURE_2D, tables.textureId())
+                f.glActiveTexture(GL_TEXTURE0)
+                f.glEnable(GL_SCISSOR_TEST)
+                f.glScissor(gx, gy, box.width(), box.height())
+                f.glDisable(GL_BLEND)           # the shader writes the result itself
+                quad = QTransform(W, 0, 0, H, 0, 0)
+                prog.bind()
+                prog.setUniformValue("matrix", QMatrix4x4(quad * self._clip_space(W, H, dpr)))
+                prog.setUniformValue1i("dst", 0)
+                prog.setUniformValue1i("tables", 1)
+                prog.setUniformValue("dstSize", float(dw), float(dh))
+                prog.setUniformValue1f("gray", float(spec.get('gray') or 0.0))
+                prog.setUniformValue1i("hasTable", 1 if spec.get('table') is not None else 0)
+                prog.setUniformValue1i("hasCurves", 1 if spec.get('curves') is not None else 0)
+                prog.setUniformValue1f("curvesOpacity", float(spec.get('curves_opacity', 1.0)))
+                self._fx_vao.bind()
+                f.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
+                self._fx_vao.release()
+                prog.release()
+                f.glDisable(GL_SCISSOR_TEST)
+                f.glActiveTexture(GL_TEXTURE0 + 1)
+                f.glBindTexture(GL_TEXTURE_2D, 0)
+                f.glActiveTexture(GL_TEXTURE0)
+                f.glBindTexture(GL_TEXTURE_2D, 0)
+                return True
+            finally:
+                p.endNativePainting()
+        except Exception as e:
+            print(f"\U0001F3AE Effects on the GPU off: {e}")
+            self._fx_failed = True
             return False
 
     def _drop_unused_textures(self):
@@ -1509,6 +1714,13 @@ class GpuCanvasWindow(QOpenGLWindow):
     _draw_impasto = GpuView._draw_impasto
     _impasto_lit = GpuView._impasto_lit
     _sharp_filter = GpuView._sharp_filter
+    _FX_FRAG = GpuView._FX_FRAG
+    _shader_heads = GpuView._shader_heads
+    _quad_program = GpuView._quad_program
+    _dst_texture = GpuView._dst_texture
+    _fx_tables = GpuView._fx_tables
+    draw_fx = GpuView.draw_fx
+    _fx_failed = False
     _clip_space = staticmethod(GpuView._clip_space)
     _device_size = staticmethod(GpuView._device_size)
     _MIP_BELOW = GpuView._MIP_BELOW

@@ -4151,7 +4151,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         except (TypeError, ValueError):
             self.brush_textures = []
         if (self.brush_settings['texture'] and self.brush_settings['texture'] not in (brushes.BRISTLES, brushes.DUST, brushes.SPRAY, brushes.RAKE, brushes.SOFT, brushes.HAIRS, brushes.WATER,
-                                                                                   brushes.KNIFE, brushes.CHARCOAL, brushes.OIL)
+                                                                                   brushes.KNIFE, brushes.CHARCOAL, brushes.OIL,
+                                                                                   brushes.PENCIL, brushes.INK)
                 and not os.path.isfile(self.brush_settings['texture'])):
             self.brush_settings['texture'] = ''
         self._brush_window = None
@@ -7792,6 +7793,11 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         # picture before marks go on, so a new mark leaves it good.
         cache_key = f"{img_path}_{self.grayscale_value}_{self.contrast_value}_{self.gamma_value}_{self.rotation_angle}_{self.flipped_h}_{self.flipped_v}_{self.current_lut_name}_{self.lut_strength}_v{int(self.value_filter_enabled)}-{self.value_levels}-{self.value_filter_opacity}{self._value_filter_sig()}{self._numbers_sig()}_c{int(self.color_groups_enabled)}-{self.color_groups_count}-{self.color_groups_field}-{self.color_groups_opacity}_o{int(self.object_groups_enabled)}-{self.object_groups_mode}-{self.object_groups_detail}-{self.object_groups_min_size}-{self.object_groups_opacity}-k{self.object_groups_colors}_e{int(self.edge_detection_enabled)}-{self.edge_mode}-{self.edge_sensitivity}-{self.edge_opacity}-{self.edge_color.name() if self.edge_color else 'def'}_f{int(self.form_lines_enabled)}-{self.form_lines_mode}-{self.form_lines_density}-{self.form_lines_smooth}-{self.form_lines_opacity}-{int(self.form_lines_over_image)}{self._iris_sig()}{self._toon_sig()}{self._grain_sig()}_cv{self._curves_signature()}-{self.line_color.name()}_s{int(self.studio_mode)}{int(self.studio_fx_canvas)}{int(self.studio_fx_left)}"
 
+        # ✨ The GPU canvas runs the effects itself: the picture goes up plain
+        # (see _gpu_fx_spec), cached as such.
+        gpu_fx = bool(not self._force_cpu_frame and self._gpu_fx_ok() and self._gpu_display_ok())
+        if gpu_fx:
+            cache_key += "_gpufx"
         # Check enhanced cache first
         if cache_key in self.enhancement_cache:
             pixmap = self.enhancement_cache[cache_key]
@@ -7813,6 +7819,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 # ◧ The effects on the picture alone (their palettes and edges
                 # read only it), the canvas put beside it as it is.
                 pixmap = self._studio_sheet(self._effect_chain(base_pixmap))
+            elif gpu_fx:
+                pixmap = self._studio_sheet(base_pixmap)
             else:
                 pixmap = self._effect_chain(self._studio_sheet(base_pixmap))
 
@@ -7842,10 +7850,18 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         # Kept for line drawing reference - shared with the cache, not
         # copied (nothing paints into it; a copy every redraw cost ms).
         self.original_pixmap = pixmap
+        self._pic_nofx = gpu_fx         # ✨ (the effects are the GPU canvas's pass: see _gpu_scene)
         self._update_layer_chip()       # ✨ there follows the effects being on
         self._update_zoom_readout()
         if not self._force_cpu_frame and self._gpu_display_ok() and self._gpu_display_frame(img_path):
             return          # 🎮 drawn on the graphics card (see _gpu_display_frame)
+        if gpu_fx:
+            # ✨ the GPU canvas did not take this view: the plain way, effects and all
+            self._gpu_fx_blocked = True
+            try:
+                return self._display_image_now(img_path)
+            finally:
+                self._gpu_fx_blocked = False
         
         # Scale FIRST, then draw lines on the scaled version
         scaled_pixmap = self._scale_pixmap(pixmap, img_path)
@@ -8261,6 +8277,78 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                     and self._layer_reaches(layer, picture)):
                 return False
         return self._studio_fx_patch() is not None
+
+
+    # -- ✨ the point-wise effects on the graphics card ---------------------------
+    #
+    # Grey, contrast + gamma and curves are lookups per pixel. While the GPU
+    # canvas is the display they run there (GpuView.draw_fx): the picture
+    # goes up plain, the layers with ✨ on and the stroke being drawn go over
+    # it, then one shader pass runs the lookups over all of that where the
+    # picture lies, and the layers with ✨ off go on top - the order the plain
+    # way paints (_fx_composite). So a slider step costs a frame, not the
+    # effects over the whole picture (~70 ms at 6 MP), and painting under
+    # them stays on the card instead of every pen move going through
+    # _show_live_with_effects on the CPU. The frame for the CPU (a colour
+    # pick, saving) is made the plain way as before, the same numbers.
+
+    def _gpu_fx_spec(self):
+        """✨ The effects on, as the GPU canvas's pass takes them: {'key',
+        'gray' 0..1, 'table' (256 bytes, contrast + gamma) or None, 'curves'
+        (256 x rgb bytes) or None, 'curves_opacity'}, 'noop' when all of them
+        change nothing. None when an effect the pass cannot do is on (a LUT,
+        the value filter, groups, edges, form lines, iris, rules, grain)."""
+        if not self._any_effect_on():
+            return None
+        if ((self.lut_enabled and self.current_lut and self.lut_strength > 0)
+                or self.value_filter_enabled or self.color_groups_enabled or self.object_groups_enabled
+                or self.form_lines_enabled or self.edge_detection_enabled or self.iris_enabled
+                or self.toon_enabled or self.grain_enabled):
+            return None
+        curves = bool(self.curves_enabled) and int(self.curves_opacity) > 0
+        key = (int(self.grayscale_value), self.contrast_value, self.gamma_value,
+               self._curves_signature() if curves else None, int(self.curves_opacity) if curves else None)
+        kept = self.__dict__.get('_gpu_fx_kept')
+        if kept is not None and kept[0] == key:
+            return kept[1]
+        import numpy as np
+        spec = {'key': key, 'gray': max(0.0, min(1.0, self.grayscale_value / 100.0)),
+                'table': None, 'curves': None, 'curves_opacity': 1.0}
+        if self.contrast_value != 50 or self.gamma_value != 0:
+            spec['table'] = bytes(np.ascontiguousarray(self._contrast_gamma_table(), dtype=np.uint8))
+        if curves:
+            master = self._build_channel_lut(np, self.curves_black["master"], self.curves_white["master"],
+                                             self.curves_gamma["master"])
+            rows = [self._build_channel_lut(np, self.curves_black[ch], self.curves_white[ch],
+                                            self.curves_gamma[ch])[master] for ch in ("r", "g", "b")]
+            identity = np.arange(256, dtype=np.uint8)
+            if not all(np.array_equal(row, identity) for row in rows):
+                spec['curves'] = bytes(np.stack(rows, axis=1).astype(np.uint8).tobytes())
+                spec['curves_opacity'] = max(0, min(100, int(self.curves_opacity))) / 100.0
+        if spec['gray'] <= 0.0 and spec['table'] is None and spec['curves'] is None:
+            spec['noop'] = True
+        self._gpu_fx_kept = (key, spec)
+        return spec
+
+    def _gpu_fx_ok(self):
+        """✨ Whether the GPU canvas runs the view's effects itself (see
+        _gpu_fx_spec): not for the frame the CPU reads, not in ◧ Studio (its
+        patch, _studio_fx_patch), not with the picture hidden."""
+        if (self.__dict__.get('_gpu_fx_blocked') or self._force_cpu_frame or self.studio_mode
+                or not self.image_visible or self._fx_projected() or os.environ.get('OVA_NO_GPU_FX')):
+            return False
+        gpu = self.__dict__.get('_gpu_canvas')
+        if gpu is not None and (getattr(gpu, '_fx_failed', False) or gpu.__dict__.get('_fx_missed')):
+            return False
+        return self._gpu_fx_spec() is not None
+
+    def _gpu_stroke_under_fx(self, p, area):
+        """The stroke being drawn, under the effects pass (see _gpu_scene) -
+        when its layer is one the effects reach (✨ on); else it is drawn over
+        the pass with the rest of the overlay."""
+        layer = self.active_layer
+        if layer is not None and layer.effects and layer.visible:
+            self._gpu_overlay(p, area, stroke_only=True)
 
     def _studio_fx_patch(self):
         """◧ Studio, effects on the picture only: the picture's part of the
@@ -8825,10 +8913,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             
             # GPU ACCELERATION: Try GPU processing first
             if self.gpu_processor.is_available():
-                print(f"Applying LUT using GPU acceleration ({width}x{height}) - LUT size: {lut_size}³, strength: {strength_factor:.2f}")
                 gpu_result = self.gpu_processor.apply_lut_gpu(image, lut_data, lut_size, strength_factor)
                 if gpu_result is not None:
-                    print("✓ GPU LUT processing successful - colors should now be correct")
                     # GPU processing successful
                     if is_scaled:
                         # 🎨 QUALITY: Use high-quality scaling when upscaling back to original size
@@ -12705,6 +12791,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             win.drag_finished.connect(lambda: self._dock_dragged('layers'))
             win.layer_selected.connect(self.select_layer)
             win.visibility_changed.connect(self.set_layer_visible)
+            win.lock_changed.connect(self.set_layer_locked)
             win.name_changed.connect(self.rename_layer)
             win.opacity_changed.connect(self.set_layer_opacity)
             win.blend_changed.connect(self.set_layer_blend)
@@ -12980,6 +13067,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         coordinates, zooms and turns with the view, erases, undoes - placed
         in the middle of the canvas (◧ Studio) or the picture, shrunk to fit
         if bigger, and handed to ⬚ select to move, scale and turn."""
+        if self.active_layer_locked():
+            return
         if not self.current_image:
             self.status.showMessage("Open a picture first - the import goes onto its layer", 3000)
             return False
@@ -13141,6 +13230,25 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         self._update_layer_badge()
         self._redraw_layers()
 
+    def set_layer_locked(self, layer, locked):
+        """🔒 A locked layer takes no new marks (drawing, fills, the eraser,
+        an import) until it is unlocked; undo still works on it."""
+        layer.locked = bool(locked)
+        self._refresh_layer_window()
+        self.status.showMessage(
+            f"🔒 {layer.name} locked: nothing is drawn on it until you unlock it in 📚 Layers"
+            if layer.locked else f"🔓 {layer.name} unlocked", 4000)
+
+    def active_layer_locked(self):
+        """🔒 True (and says so) when the selected layer is locked."""
+        layer = self.active_layer
+        if layer is None or not getattr(layer, 'locked', False):
+            return False
+        self.status.showMessage(
+            f"🔒 {layer.name} is locked - choose another layer, or click its lock in "
+            "📚 Layers to draw on it", 4000)
+        return True
+
     def toggle_active_layer_visible(self):
         """👁 H: the selected layer hidden, or shown again - its eye in 📚
         Layers follows."""
@@ -13201,7 +13309,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
 
     def reveal_active_layer(self):
         """Marks made on a hidden layer would vanish, so drawing shows it."""
-        if not self.active_layer.visible:
+        if not self.active_layer.visible and not getattr(self.active_layer, 'locked', False):
             self.active_layer.visible = True
             self._refresh_layer_window()
             self._redraw_layers()
@@ -13243,6 +13351,10 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             path = brushes.water_path(settings)                 # 💧 ... and its water
         elif path == brushes.CHARCOAL:
             path = brushes.charcoal_path(self.brush_settings)   # ✏ ... its grain and stick
+        elif path == brushes.PENCIL:
+            path = brushes.pencil_path(self.brush_settings)     # ✎ ... its lead
+        elif path == brushes.INK:
+            path = brushes.ink_path(self.brush_settings)        # ✒ ... its rim and bleed
         elif path == brushes.OIL:
             path = brushes.oil_path(self.brush_settings)        # 🛢 ... its wetness and hairs
         return brushes.load_texture(path) if path else None
@@ -13577,11 +13689,13 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         version: seconds-long stalls (the user's stall log: apply_tooth,
         WaterStroke.compose, _finished_render). So real paint switches the GPU
         canvas on, and says so; the right-click menu still turns it off."""
-        charcoal = str(self.brush_settings.get('texture') or '').startswith(brushes.CHARCOAL)
+        tip = str(self.brush_settings.get('texture') or '')
+        dry = {brushes.CHARCOAL: "charcoal", brushes.PENCIL: "the pencil", brushes.INK: "ink"}
+        charcoal = next((what for prefix, what in dry.items() if tip.startswith(prefix)), None)
         if (self.current_image and (self._real_paint_wanted() or charcoal) and not self.gpu_canvas_enabled()
                 and not os.environ.get('OVA_NO_GPU_CANVAS')):
             self.toggle_gpu_canvas(True)
-            what = "charcoal" if charcoal and not self._real_paint_wanted() else "real paint"
+            what = charcoal if charcoal and not self._real_paint_wanted() else "real paint"
             self.status.showMessage(f"\U0001f3ae GPU canvas switched on: {what} runs on the graphics card "
                                     "(right-click the canvas to change)", 8000)
 
@@ -14094,8 +14208,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
 
     def _brush_window_textures(self):
         entries = []
-        for path in [brushes.SOFT, brushes.HAIRS, brushes.OIL, brushes.WATER, brushes.CHARCOAL, brushes.KNIFE,
-                     brushes.BRISTLES, brushes.RAKE, brushes.DUST,
+        for path in [brushes.SOFT, brushes.HAIRS, brushes.OIL, brushes.WATER, brushes.CHARCOAL, brushes.PENCIL,
+                     brushes.INK, brushes.KNIFE, brushes.BRISTLES, brushes.RAKE, brushes.DUST,
                      brushes.SPRAY] + self.brush_textures:   # the built-in tips first
             texture = brushes.load_texture(path)
             if texture is not None:
@@ -14252,7 +14366,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         if key in ('angle', 'angle_mode', 'mode', 'spray_spread', 'rake_tines', 'rake_tine',
                    'rake_wobble', 'soft_softness', 'hair_count', 'hair_vary', 'hair_ragged',
                    'hair_soft', 'hair_seed', 'hair_width', 'hair_flat', 'hair_shape',
-                   'hair_wet', 'water_tip', 'charcoal_stick', 'oil_flat') and self.free_draw_mode:
+                   'hair_wet', 'water_tip', 'charcoal_stick', 'oil_flat', 'pencil_tilt') and self.free_draw_mode:
             self.apply_tool_cursor()
 
     def _add_brush_textures(self, paths):
@@ -18404,6 +18518,10 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             path = brushes.water_path(settings)
         elif path == brushes.CHARCOAL:
             path = brushes.charcoal_path(settings)
+        elif path == brushes.PENCIL:
+            path = brushes.pencil_path(settings)
+        elif path == brushes.INK:
+            path = brushes.ink_path(settings)
         elif path == brushes.OIL:
             path = brushes.oil_path(settings)
         texture = brushes.load_texture(path)
@@ -19486,7 +19604,6 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
 
     def start_free_draw_stroke(self, x, y, pressure=1.0):
         """⚡ PERFORMANCE: Start a new free draw stroke with aggressive caching"""
-        print(f"Starting optimized free draw stroke at ({x:.1f}, {y:.1f}) with pressure {pressure:.2f}")
         # the stroke image's texture on the card: all of it at the first frame
         # (its buffer is cleared for each stroke - see _gpu_overlay)
         self._live_upload = None
@@ -19495,7 +19612,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         # 🎨 PEN PRESSURE: Store initial pressure immediately
         if self.pen_pressure_enabled:
             self._current_pressure = pressure
-            print(f"🎨 INITIAL PRESSURE: Set to {pressure:.3f}")
+            pass
         
         # Initialize stroke data with pressure information, but mark first point's pressure as pending
         self.current_stroke = [(x, y, -1)] # Use -1 to indicate pending pressure
@@ -19595,7 +19712,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                                     else self.line_transparency / 255.0)
             self._brush_blend_start()       # 🖍 / 🕘 in a blend mode: what is under it, kept
 
-            print(f"Optimized drawing cache initialized - ready for true real-time performance")
+            pass
             self.status.showMessage("Ultra-fast real-time free drawing active")
             
         except Exception as e:
@@ -20840,6 +20957,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         there stall - a stroke over the picture gets them when the pen lifts."""
         if self._studio_fx_picture_only() or self._fx_projected():
             return False
+        if self.__dict__.get('_pic_nofx') and self.__dict__.get('_gpu_display'):
+            return False        # ✨ the effects are the GPU canvas's pass: the stroke goes under it there
         return (self.active_layer.effects and self._any_effect_on()
                 and self.lines_visible and self.image_visible and self.current_image
                 and not is_video_file(self.current_image)
@@ -20988,7 +21107,6 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
 
     def end_free_draw_stroke(self):
         """⚡ OPTIMIZED FINALIZATION: Clean finalization with single redraw"""
-        print(f"Ending optimized free draw stroke")
         self._last_paint_t = time.monotonic()      # 🛟 the autosave waits for the pen to rest
         self._cursor_stroke_ended()                 # the cursor: the stroke's usual size from now
 
@@ -21063,7 +21181,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                                  points=self.current_stroke, width=stroke.pic_width)      # 💧
             self.drawn_free_strokes.append(stroke)
             self._undo_stack.append('free_stroke')
-            print(f"Stroke completed with {len(self.current_stroke)} points, total strokes: {len(self.drawn_free_strokes)}")
+            pass
             
             self.status.showMessage(f"Stroke finalized ({len(self.current_stroke)} points)")
         else:
@@ -21094,7 +21212,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         
         # ⚡ SINGLE FINAL REDRAW: "Bake" the stroke into the image with full processing
         if self.current_image:
-            print(f"DEBUG: Performing final optimized redraw")
+            pass
             self.display_image(self.current_image)
 
     def has_marks(self):
@@ -21227,6 +21345,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             new = Layer(layer.name)
             new.tag, new.visible, new.opacity = layer.tag, layer.visible, layer.opacity
             new.blend, new.effects, new.impasto = layer.blend, layer.effects, layer.impasto
+            new.locked = getattr(layer, 'locked', False)
             fresh.append(new)
         self.layers = fresh
         self._bind_layer(fresh[kept[path]['active']])
@@ -26774,6 +26893,11 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             items.append((solid[1], sheet_tf, 1.0, None, None))
         if self.image_visible:
             items.append((pic, pic_tf, 1.0, None, None))
+        # ✨ the effects as the canvas's own pass (see _gpu_fx_spec): the
+        # layers with ✨ on go under it, the others over it
+        fx = self._gpu_fx_spec() if self.__dict__.get('_pic_nofx') else None
+        fx_pass = bool(fx is not None and not fx.get('noop') and self.image_visible)
+        under, over = [], []
         guides_all = []
         seen = set()
         if self.lines_visible:
@@ -26832,8 +26956,17 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                     else:
                         note.pop('tooth', None)
                 shown = self._pixel_exact(to_picture * to_view, canvas.width(), canvas.height())
-                items.append((source, shown, layer.opacity / 100.0, mode, note))
-        if self._fx_layers_on():
+                (under if fx_pass and layer.effects else over).append(
+                    (source, shown, layer.opacity / 100.0, mode, note))
+        if fx_pass:
+            items += under
+            # (the stroke being drawn, when its layer is under the effects -
+            # decided as each frame is drawn: the scene outlives the pen-down)
+            items.append((None, QTransform(), 1.0, None, {'draw': self._gpu_stroke_under_fx}))
+            items.append((None, QTransform(), 1.0, None,
+                          {'fx': fx, 'rect': pic_tf.mapRect(QRectF(0, 0, pic.width(), pic.height()))}))
+        items += over
+        if self._fx_layers_on() and not fx_pass:
             # ◧ the picture with its paint through the effects, over it all
             # but the guides (see _studio_fx_patch)
             patch = self._studio_fx_patch() if self._gpu_fx_patch_ok() else None
@@ -26991,7 +27124,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         # (paint under the effects: the plain way - but in ◧ Studio with the
         # effects on the picture only, the picture's part laid over as one
         # patch, see _studio_fx_patch)
-        if ((self._fx_layers_on() and not self._gpu_fx_patch_ok())
+        if ((self._fx_layers_on() and not self._gpu_fx_patch_ok() and not self._gpu_fx_ok())
                 or getattr(self, 'crop_mode', False) or getattr(self, 'select_mode', False)
                 or getattr(self, 'eraser_mode', False)
                 or getattr(self, 'color_snap_mode', False) or self._sel is not None
@@ -27177,12 +27310,17 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             return None
         return (tex.textureId(), mirror.width(), mirror.height(), k, x0, y0, ink)
 
-    def _gpu_overlay(self, p, area=None):
+    def _gpu_overlay(self, p, area=None, stroke_only=False):
         """Drawn over the GPU canvas each frame: the stroke being drawn (or
         the eraser's frame) and the grid / crosshair - what the label paints
         over its frame. *area* (canvas coords): only that piece is redrawn,
-        so only that piece of the stroke goes to the graphics card."""
+        so only that piece of the stroke goes to the graphics card.
+        *stroke_only*: the stroke alone, drawn under the ✨ effects pass (see
+        _gpu_scene) - the call over it all then leaves the stroke out."""
         label = self.image_label
+        if not stroke_only and self.__dict__.pop('_stroke_under_fx_drawn', False):
+            self._gpu_overlay_rest(p, area)
+            return
         live = self.live_stroke_overlay()
         gflat = self.__dict__.get('_gpu_flat')
         gpu = self.__dict__.get('_gpu_canvas')
@@ -27328,6 +27466,14 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                         p.drawImage(QRectF(src.x() / k + x0, src.y() / k + y0,
                                            src.width() / k, src.height() / k), piece)
                 p.restore()
+        if stroke_only:
+            self._stroke_under_fx_drawn = True
+            return
+        self._gpu_overlay_rest(p, area)
+
+    def _gpu_overlay_rest(self, p, area):
+        """What _gpu_overlay draws over the stroke: the clean reference, the
+        grid / crosshair, the dot grid, a tool's preview."""
         if self._clean_reference_on():
             self._draw_clean_reference(p)       # ◧🔒 the picture as it is
         if (self.crosshair_overlay or self.grid_overlay) and self.lines_visible:

@@ -29,7 +29,7 @@ _SLIDER_SECTION = {'smoothing': 'stroke', 'pressure_curve': 'stroke',
                    'spacing': 'stamps', 'angle': 'stamps', 'angle_jitter': 'stamps',
                    'scatter': 'stamps', 'size_jitter': 'stamps',
                    'hue_jitter': 'jitter', 'sat_jitter': 'jitter', 'val_jitter': 'jitter'}
-_TIP_PREFIXES = ('water_', 'soft_', 'spray_', 'hair_', 'rake_', 'charcoal_', 'oil_')
+_TIP_PREFIXES = ('water_', 'soft_', 'spray_', 'hair_', 'rake_', 'charcoal_', 'oil_', 'pencil_', 'ink_')
 _MODE_PREFIXES = ('smear_', 'push_', 'noise_', 'distort_', 'fan_')
 
 
@@ -181,6 +181,21 @@ class BrushWindow(QWidget):
         ('charcoal_paper', 'Paper', (0, 100), '%',
          "Charcoal: the paper's tooth, fine to coarse. The paper is fixed to the picture, the "
          "same sheet as Watercolor's - every stroke catches on the same peaks"),
+        ('pencil_hard', 'Hard', (0, 100), '%',
+         "Pencil: the lead - 0 a soft, dark one (8B) that fills the paper when pressed, "
+         "100 a hard, pale one (4H) that stays grey and grainy"),
+        ('pencil_grain', 'Grain', (0, 100), '%',
+         "Pencil: how much of the paper's grain shows through the graphite"),
+        ('pencil_tilt', 'Tilt', (0, 100), '%',
+         "Pencil: 0 the point (a line), 100 the lead's side laid flat - a broad band "
+         "for shading, turned by the Angle"),
+        ('ink_bleed', 'Bleed', (0, 100), '%',
+         "Ink: how far the edge creeps into the paper's fibres - 0 a clean, crisp edge"),
+        ('ink_rim', 'Rim', (0, 100), '%',
+         "Ink: ink pooled at the edge where it dried, the middle a little paler"),
+        ('ink_dry', 'Dry', (0, 100), '%',
+         "Ink: a light touch skips the paper's valleys - a dry pen or brush. "
+         "Press harder for a solid line"),
         ('oil_wet', 'Wet', (0, 100), '%',
          "Oil: how much the brush picks up the wet paint it crosses and carries it on - "
          "wet into wet, colours mixing on the canvas. 0: clean paint each stroke"),
@@ -956,6 +971,8 @@ class BrushWindow(QWidget):
                                   ('water_', bool(path) and path.startswith(':water')),
                                   ('charcoal_', bool(path) and path.startswith(':charcoal')),
                                   ('oil_', bool(path) and path.startswith(':oil')),
+                                  ('pencil_', bool(path) and path.startswith(':pencil')),
+                                  ('ink_', bool(path) and path.startswith(':ink')),
                                   ('smear_', self._mode_value == 'smear'),
                                   ('push_', self._mode_value == 'push'),
                                   ('noise_', self._mode_value == 'noise'),

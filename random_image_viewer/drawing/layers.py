@@ -49,6 +49,7 @@ class Layer:
         self.name = name
         self.tag = _next_tag()      # its colour dot in 📚 Layers and on the ✎ badge
         self.visible = True
+        self.locked = False     # 🔒 no drawing on it (see ImageLabel.mousePressEvent)
         self.opacity = 100      # percent
         self.blend = 'Normal'
         self.effects = True     # the view's effects (LUT, curves ...) apply to it too

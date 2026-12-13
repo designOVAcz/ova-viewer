@@ -10,6 +10,7 @@ import collections
 import datetime
 import os
 import sys
+import time
 import threading
 import traceback
 
@@ -19,6 +20,7 @@ LEVEL_INFO = 0
 LEVEL_WARNING = 1
 LEVEL_ERROR = 2
 
+_last_flush = 0.0
 _lock = threading.RLock()
 _lines = collections.deque(maxlen=MAX_LINES)  # (text, level)
 _listeners = []
@@ -90,10 +92,17 @@ def log(text, level=None):
                 except Exception:
                     pass
         if _log_file is not None:
-            try:
-                _log_file.flush()
-            except Exception:
-                pass
+            # Flushed at once for a warning or error; the rest at most once a
+            # second (a flush per line was a disk write on the pen's thread
+            # for every print while painting).
+            global _last_flush
+            now = time.monotonic()
+            if level >= LEVEL_WARNING or now - _last_flush > 1.0:
+                _last_flush = now
+                try:
+                    _log_file.flush()
+                except Exception:
+                    pass
     full = "\n".join(
         (f"{stamp}  {p}" if i == 0 else f"              {p}")
         for i, p in enumerate(text.split("\n")))
