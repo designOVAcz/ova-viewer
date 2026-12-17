@@ -63,6 +63,7 @@ GL_RGBA = 0x1908
 GL_NEAREST = 0x2600
 GL_READ_FRAMEBUFFER = 0x8CA8
 GL_DRAW_FRAMEBUFFER = 0x8CA9
+GL_RGBA16F = 0x881A
 
 ATLAS_SIZE = 4096       # the R8 atlas of tip / motion-frame masks and index maps
 PALETTE_W = 64          # colours a palette row holds (STREAKS is 32)
@@ -82,6 +83,7 @@ layout(location = 7) in vec4 taper;     // body piece: width at its start, end (
 uniform vec2 target;
 uniform vec2 origin;
 flat out vec2 vTaper;
+flat out float vFine;
 flat out vec4 vInv;
 flat out vec4 vAnchor;
 flat out ivec4 vSrc;
@@ -92,6 +94,7 @@ void main() {
     gl_Position = vec4((p - origin) / target * 2.0 - 1.0, 0.0, 1.0);
     vInv = inv;
     vTaper = taper.xy;
+    vFine = taper.z;
     vAnchor = anchor;
     vSrc = ivec4(src + 0.5);
     vIdx = ivec4(idx + 0.5);
@@ -102,6 +105,7 @@ void main() {
 _FLAT_FRAG = """
 #version 330 core
 flat in vec2 vTaper;
+flat in float vFine;
 flat in vec4 vInv;
 flat in vec4 vAnchor;
 flat in ivec4 vSrc;
@@ -168,6 +172,8 @@ void main() {
     if (ca < 255)
         v = ivec4(bmul(v.r, ca), bmul(v.g, ca), bmul(v.b, ca), bmul(v.a, ca));
     frag = vec4(v) / 255.0;
+    if (vFine > 0.0)
+        frag *= vFine;      // (a build-up stamp's own opacity, unrounded: GpuBuildStroke)
 }
 """
 
@@ -562,6 +568,46 @@ class _FlatKit:
         f.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
         f.glEnable(GL_BLEND)
         self.empty_vao.release()
+
+
+def keep_overlay(gpu, overlay_fbo, rect):
+    """*rect* of a finished stroke's overlay kept as a framebuffer of its own
+    (the overlay is the next stroke's): (fbo, fence). For a stroke laid into
+    its layer on the card (GpuView.lay_on_card) and read back only when the
+    layer's image in memory catches up (read_kept)."""
+    gpu.current()
+    f = gpu.f
+    fmt = QOpenGLFramebufferObjectFormat()
+    fmt.setInternalTextureFormat(GL_RGBA8)
+    fbo = QOpenGLFramebufferObject(rect.width(), rect.height(), fmt)
+    if not fbo.isValid():
+        raise RuntimeError(f"No {rect.width()}x{rect.height()} framebuffer")
+    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+    f.glBindFramebuffer(GL_READ_FRAMEBUFFER, overlay_fbo.handle())
+    f.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo.handle())
+    f.glDisable(GL_SCISSOR_TEST)
+    f.glBlitFramebuffer(x, y, x + w, y + h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST)
+    f.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0)
+    f.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0)
+    sync = gpu.fence()
+    f.glFlush()
+    if sync is None:
+        f.glFinish()
+    return fbo, sync
+
+
+def read_kept(gpu, fbo):
+    """A kept stroke (keep_overlay) as a premultiplied ARGB32 QImage."""
+    gpu.current()
+    f = gpu.f
+    out = QImage(fbo.width(), fbo.height(), QImage.Format_ARGB32_Premultiplied)
+    fbo.bind()
+    f.glPixelStorei(GL_PACK_ALIGNMENT, 4)
+    f.glPixelStorei(GL_PACK_ROW_LENGTH, out.bytesPerLine() // 4)
+    f.glReadPixels(0, 0, fbo.width(), fbo.height(), GL_BGRA, GL_UNSIGNED_BYTE, out.bits())
+    f.glPixelStorei(GL_PACK_ROW_LENGTH, 0)
+    fbo.release()
+    return out
 
 
 def flat_kit(gpu=None):
@@ -1087,7 +1133,7 @@ class GpuFlatStroke:
                              sx, sy, w, h, ix, iy, iw, ih,
                              step[1] if isinstance(step, tuple) else _GREY_ALPHA[step],
                              colour_alpha, row, bits,
-                             taper[0], taper[1], 0.0, 0.0))
+                             taper[0], taper[1], taper[2] if len(taper) > 2 else 0.0, 0.0))
         return np.array(rows, np.float32).reshape(-1, STRIDE)
 
     def _resolve(self, records):
@@ -1293,3 +1339,218 @@ class GpuBristleStroke(GpuFlatStroke):
         x0, y0 = math.floor(float(xs.min())) - 1, math.floor(float(ys.min())) - 1
         box = QRect(x0, y0, math.ceil(float(xs.max())) + 2 - x0, math.ceil(float(ys.max())) + 2 - y0)
         return rows, box
+
+
+# -- build-up and spray on the card -------------------------------------------
+#
+# A tip not dragged flat builds up: every stamp laid over the ones before it,
+# each at its own opacity (brushes.paint_stamps). Here: one instance a stamp,
+# the colour pass alone (the tip's mask x its colour, SourceOver) into a
+# buffer of 16-bit floats - laid on 8 bits, faint stamps were rounded and a
+# soft build-up came out in bands (as paint_stamps says of its own buffer) -
+# and that copied into the overlay the canvas shows.
+
+
+class GpuBuildStroke(GpuFlatStroke):
+    """A build-up stroke (brushes.paint_stamps, not flat) laid on the card.
+    add / preview / bounds / read_overlay / cancel as GpuFlatStroke."""
+
+    def __init__(self, layer):
+        super().__init__(layer)
+        k = self.kit
+        b = k.__dict__.get('build')
+        if b is None or b.width() < k.overlay.width() or b.height() < k.overlay.height():
+            b = k.build = k._fbo(k.overlay.width(), k.overlay.height(), GL_RGBA16F)
+            k.clear(b, None)
+            k.build_bounds = None
+        if k.__dict__.get('build_bounds') is not None:
+            k.clear(b, k.build_bounds)
+            k.build_bounds = None
+
+    def _tail_records(self):
+        return []
+
+    def _lay_stamps(self, texture, stamps, view):
+        v = _affine(view)
+        scale = math.sqrt(abs(v[0] * v[3] - v[1] * v[2]))
+        dims = self._dims(texture)
+        sink = self._records
+        for stamp in stamps:
+            on_screen = stamp[2] * scale
+            if on_screen < 0.4 or stamp[4] <= 0:
+                continue
+            level = texture.level(on_screen)
+            lw, lh = dims[level]
+            sink.append((_mul(_place(stamp[0], stamp[1], stamp[2], stamp[3], lw, lh, max(lw, lh)), v),
+                         lw, lh, texture, ('tip', level), OPACITY_STEPS, 255, ('tip', stamp[5]), None,
+                         (1.0, 1.0, min(1.0, float(stamp[4])))))
+
+    def _laid(self, data, box):
+        k = self.kit
+        b = k.build
+        k.draw(data, (b,), (b.width(), b.height()), (0, 0), passes=(1,))
+        if box is None:
+            return None
+        box = box.intersected(QRect(0, 0, self.layer.width, self.layer.height))
+        if box.isEmpty():
+            return None
+        self._bounds = box if self._bounds is None else self._bounds.united(box)
+        self._dirty = box if self._dirty is None else self._dirty.united(box)
+        return box
+
+    def _flush(self):
+        records = self._records
+        if not records:
+            return None
+        self._records = []
+        data = self._resolve(records)
+        if not len(data):
+            return None
+        return self._laid(data, self._records_box(records))
+
+    def preview(self):
+        g = self.gpu
+        g.current()
+        self._flush()
+        rect, self._dirty = self._dirty, None
+        if rect is None:
+            return None
+        rect = rect.intersected(QRect(0, 0, self.layer.width, self.layer.height))
+        if rect.isEmpty():
+            return None
+        k = self.kit
+        f = g.f
+        x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+        f.glBindFramebuffer(GL_READ_FRAMEBUFFER, k.build.handle())
+        f.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, k.overlay.handle())
+        f.glDisable(GL_SCISSOR_TEST)
+        f.glBlitFramebuffer(x, y, x + w, y + h, x, y, x + w, y + h, GL_COLOR_BUFFER_BIT, GL_NEAREST)
+        f.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0)
+        f.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0)
+        if self.sync is not None:
+            g.delete_sync(self.sync)
+        self.sync = g.fence()
+        f.glFlush()
+        if self.sync is None:
+            f.glFinish()
+        return rect
+
+    def commit(self):
+        raise RuntimeError("a build-up stroke is read back (read_overlay), not laid on the card's layer")
+
+    def _end(self, rect):
+        b = rect if not rect.isEmpty() else None
+        old = self.kit.__dict__.get('build_bounds')
+        self.kit.build_bounds = b if old is None else (old if b is None else old.united(b))
+        super()._end(rect)
+
+
+SPRAY_DISCS = (1, 2, 4, 8, 16, 32, 64, 128, 256)     # a speck's dot: the mask next above its size
+
+
+def _disc_mask(d):
+    """A round dot *d* px across, antialiased, a pixel of room round it."""
+    n = d + 2
+    c = (n - 1) / 2.0
+    yy, xx = np.mgrid[0:n, 0:n]
+    a = np.clip(d / 2.0 + 0.5 - np.hypot(xx - c, yy - c), 0.0, 1.0)
+    return (a * 255.0 + 0.5).astype(np.uint8)
+
+
+class GpuSprayStroke(GpuBuildStroke):
+    """The procedural spray (brushes._paint_spray) on the card: the same
+    specks - each stamp seeds the same random numbers from its place and size
+    - every speck one instance, a round dot. (On the CPU: 150 dots a stamp
+    through QPainter, ~17 ms a pen event with a big brush.)"""
+
+    def add(self, texture, stamps, view=None):
+        import struct
+        import zlib
+        self.gpu.current()
+        v = _affine(view)
+        scale = math.sqrt(abs(v[0] * v[3] - v[1] * v[2])) or 1.0
+        n = int(getattr(texture, 'specks', 150))
+        rel = float(getattr(texture, 'speck', 0.02))
+        W, H = self.layer.width, self.layer.height
+        parts = []
+        for stamp in stamps:
+            x, y, size, angle, opacity, rgb = stamp[:6]
+            if opacity <= 0:
+                continue
+            radius = size * 0.5 * scale
+            cx = v[0] * x + v[2] * y + v[4]
+            cy = v[1] * x + v[3] * y + v[5]
+            if cx + radius < -4 or cy + radius < -4 or cx - radius > W + 4 or cy - radius > H + 4:
+                continue
+            rng = np.random.default_rng(zlib.crc32(struct.pack('<4d', x, y, size, angle)))
+            r = np.minimum(0.98, np.abs(rng.normal(0.0, 0.45, n)))
+            turn = rng.uniform(0.0, 2.0 * math.pi, n)
+            d = rel * size * scale * rng.uniform(0.45, 1.0, n) * (1.0 - 0.35 * r)
+            alpha = rng.uniform(0.55, 1.0, n) * opacity
+            colours = np.array(list(rgb[1:]) if isinstance(rgb, tuple) else [rgb], np.int64)
+            pick = rng.integers(0, len(colours), n)
+            parts.append((cx + np.cos(turn) * r * radius, cy + np.sin(turn) * r * radius, d, alpha,
+                          colours[pick]))
+        if not parts:
+            return None
+        px, py, d, alpha, colour = (np.concatenate(c) for c in zip(*parts))
+        keep = (px > -d) & (py > -d) & (px < W + d) & (py < H + d)
+        px, py, d, alpha, colour = px[keep], py[keep], d[keep], alpha[keep], colour[keep]
+        if not len(px):
+            return None
+        tiny = d < 1.0
+        alpha[tiny] *= d[tiny] * d[tiny]        # a pixel with the speck's share of ink
+        d = np.maximum(d, 1.0)
+        # (the CPU's steps: sizes ~19 % apart, eight of opacity - the same dots)
+        d = 2.0 ** (np.round(np.log2(d) * 4) / 4.0)
+        alpha = np.clip(np.round(alpha * 8), 0, 8) / 8.0
+        drawn = alpha > 0
+        px, py, d, alpha, colour = (a[drawn] for a in (px, py, d, alpha, colour))
+        if not len(px):
+            return None
+        try:
+            rows = self._spray_rows(px, py, d, alpha, colour)
+        except MemoryError:
+            self.kit.reset_atlas()
+            rows = self._spray_rows(px, py, d, alpha, colour)
+        x0, y0 = math.floor(float((px - d).min())) - 2, math.floor(float((py - d).min())) - 2
+        box = QRect(x0, y0, math.ceil(float((px + d).max())) + 3 - x0, math.ceil(float((py + d).max())) + 3 - y0)
+        return self._laid(rows, box)
+
+    def _spray_rows(self, px, py, d, alpha, colour):
+        k = self.kit
+        discs = np.array(SPRAY_DISCS, np.float64)
+        level = np.minimum(np.searchsorted(discs, d - 1e-9), len(discs) - 1)
+        places = np.array([k.entry(('disc', L), lambda L=L: _disc_mask(L))[:2] for L in SPRAY_DISCS], np.float32)
+        L = discs[level]
+        side = L + 2.0
+        sc = d / L
+        m4, m5 = px - sc * side / 2.0, py - sc * side / 2.0
+        far = sc * side
+        n = len(px)
+        rows = np.zeros((n, STRIDE), np.float32)
+        rows[:, 0], rows[:, 1] = m4, m5
+        rows[:, 2], rows[:, 3] = m4 + far, m5
+        rows[:, 4], rows[:, 5] = m4, m5 + far
+        rows[:, 6], rows[:, 7] = m4 + far, m5 + far
+        rows[:, 8], rows[:, 11] = 1.0 / sc, 1.0 / sc
+        rows[:, 14], rows[:, 15] = m4, m5
+        rows[:, 16], rows[:, 17] = places[level, 0], places[level, 1]
+        rows[:, 18], rows[:, 19] = side, side
+        uniq, inv = np.unique(colour, return_inverse=True)
+        known = k.__dict__.setdefault('_slot_info', {})        # (cleared by reset_atlas)
+        found = [known.get(c) for c in uniq.tolist()]
+        for j, c in enumerate(uniq.tolist()):
+            if found[j] is None:
+                row, col = k.slot(c)
+                ix, iy, _, _ = k.entry(('const', col), lambda col=col: np.full((1, 1), col, np.uint8))
+                found[j] = known[c] = (row, ix, iy)
+        info = np.array(found, np.float32)[inv.reshape(-1)]
+        rows[:, 20], rows[:, 21] = info[:, 1], info[:, 2]
+        rows[:, 22], rows[:, 23] = 1, 1
+        rows[:, 24], rows[:, 25] = 255, 255
+        rows[:, 26] = info[:, 0]
+        rows[:, 27] = 8
+        rows[:, 28], rows[:, 29] = 1.0, 1.0
+        rows[:, 30] = alpha
+        return rows

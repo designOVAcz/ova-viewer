@@ -19,6 +19,7 @@ from random_image_viewer.widgets.clickable_slider import ClickableSlider
 from random_image_viewer.widgets.title_drag import on_title_row
 
 SWATCH = 40
+SHAPE_SWATCH = 64       # a brush's shape (the tip it is shaped by): big enough to read
 
 # The panel's folding sections: key, title, open at first. What is used all
 # the time (mode, size, opacity, the mode's own sliders) stays above them.
@@ -28,7 +29,8 @@ SECTIONS = (('tip', "Tip", True), ('stamps', "Stamps", False), ('stroke', "Strok
 _SLIDER_SECTION = {'smoothing': 'stroke', 'pressure_curve': 'stroke',
                    'spacing': 'stamps', 'angle': 'stamps', 'angle_jitter': 'stamps',
                    'scatter': 'stamps', 'size_jitter': 'stamps',
-                   'hue_jitter': 'jitter', 'sat_jitter': 'jitter', 'val_jitter': 'jitter'}
+                   'hue_jitter': 'jitter', 'sat_jitter': 'jitter', 'val_jitter': 'jitter',
+                   'jitter_settle': 'jitter'}
 _TIP_PREFIXES = ('water_', 'soft_', 'spray_', 'hair_', 'rake_', 'charcoal_', 'oil_', 'pencil_', 'ink_')
 _MODE_PREFIXES = ('smear_', 'push_', 'noise_', 'distort_', 'fan_')
 
@@ -205,8 +207,8 @@ class BrushWindow(QWidget):
          "Oil: 0 a round brush, 100 a flat one - a broad stroke, a thin line when dragged "
          "edgeways"),
         ('soft_softness', 'Softness', (0, 100), '%',
-         "Soft tip: how much of its radius fades out - 0 % a hard disc, 100 % all feather "
-         "(an airbrush)"),
+         "Soft tip: how far it fades - 0 % a hard disc, 65 % the whole radius fading, "
+         "100 % a small core with a long faint skirt (an airbrush)"),
         ('spray_spread', 'Spread', (1, 60), '×',
          "Spray: the cloud is the brush size times this - up to 20x (400 px -> 8000 px)"),
         ('spray_density', 'Specks', (1, 20000), '', "Spray: specks per stamp - few for a sparse dusting, "
@@ -259,6 +261,10 @@ class BrushWindow(QWidget):
         ('val_jitter', 'Value ±', (0, 100), '%',
          "Colour jitter: value - lighter or darker, its place on a grey scale, at the same "
          "intensity; the same step looks the same on every hue (100 % = black .. white)"),
+        ('jitter_settle', 'Settle', (0, 100), '%',
+         "Colour jitter fades as you paint, like colours mixing on the brush: strong in the "
+         "first strokes of a colour, then less and less until it is the plain colour. A new "
+         "colour brings it back. Higher: it fades sooner. 0 %: it never fades"),
     )
 
     def __init__(self, parent=None):
@@ -598,12 +604,38 @@ class BrushWindow(QWidget):
         self._water_shape = QComboBox()
         self._water_shape.setIconSize(QSize(18, 18))
         self._water_shape.setToolTip(
-            "Watercolor: the tip the wash takes its shape from - Round, or any tip in the list "
-            "(a PNG, Bristles, Dust...). Wet edges, granulation, bleed and the glaze then follow "
-            "that shape: a bristle tip leaves a streaky wash, a chalk one a broken, dry one")
-        self._water_shape.currentIndexChanged.connect(
-            lambda i: self._emit('water_tip', self._water_shape.itemData(i) or ''))
-        tip_section.addWidget(self._water_shape)
+            "The tip this brush takes its shape from - its own, or any tip in the list (a PNG, "
+            "Bristles, Dust...).\n"
+            "Watercolor: the wash's shape - wet edges, granulation, bleed and the glaze follow it: "
+            "a bristle tip leaves a streaky wash, a chalk one a broken, dry one.\n"
+            "Oil, Hair brush: where the hairs stand - a fan, a filbert, a worn or split brush, "
+            "each with its own feel (Flat / Flatness then has no say).\n"
+            "Charcoal, Pencil, Ink: the shape of the stick, the lead, the nib")
+        self._shape_key = 'water_tip'
+        self._water_shape.currentIndexChanged.connect(self._on_shape)
+        # Shown as a grid of big swatches, like the tips above - not as the drop-down
+        # it was (an 18 px icon beside a name: too small to tell a fan from a filbert,
+        # and the shape is most of how an oil or watercolour brush feels). The
+        # drop-down stays, unseen, as what holds the shapes and the one chosen: the
+        # grid follows it and sets it (_shape_rebuild, _shape_select, _on_shape_row).
+        self._water_shape.setParent(self)
+        self._water_shape.hide()
+        self._shape_name = QLabel("Shape: its own")
+        self._shape_name.setToolTip(self._water_shape.toolTip())
+        self._shape_list = QListWidget()
+        self._shape_list.setViewMode(QListView.IconMode)
+        self._shape_list.setIconSize(QSize(SHAPE_SWATCH, SHAPE_SWATCH))
+        self._shape_list.setGridSize(QSize(SHAPE_SWATCH + 6, SHAPE_SWATCH + 6))
+        self._shape_list.setResizeMode(QListView.Adjust)
+        self._shape_list.setMovement(QListView.Static)
+        self._shape_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self._shape_list.setStyleSheet("QListWidget { background: #1f2123; border: 1px solid #3a3d40; }")
+        self._shape_list.setFixedHeight((SHAPE_SWATCH + 6) * 2 + 6)
+        self._shape_list.setToolTip(self._water_shape.toolTip())
+        self._shape_list.currentRowChanged.connect(self._on_shape_row)
+        self._water_shape.currentIndexChanged.connect(self._shape_select)
+        tip_section.addWidget(self._shape_name)
+        tip_section.addWidget(self._shape_list)
 
         self._jitter_mode = QComboBox()
         self._jitter_mode.addItem("Colour jitter: once per stroke", False)
@@ -618,6 +650,12 @@ class BrushWindow(QWidget):
         self._jitter_mode.currentIndexChanged.connect(
             lambda i: self._emit('jitter_per_stamp', self._jitter_mode.itemData(i)))
         inner = self._sections['jitter'].rows
+        self._jitter_on = QCheckBox("Colour jitter on")
+        self._jitter_on.setToolTip(
+            "Switches the colour jitter off and on again without touching its sliders: Hue / Sat "
+            "/ Value ± are kept as set. The same as a click on the 🎲 knob")
+        self._jitter_on.toggled.connect(lambda on: self._emit('jitter_on', on))
+        inner.addWidget(self._jitter_on)
         inner.addWidget(self._jitter_mode)
 
         self._jitter_marks = QCheckBox("Jitter lines && shapes too")
@@ -788,13 +826,14 @@ class BrushWindow(QWidget):
 
     @staticmethod
     def _round_icon():
-        pix = QPixmap(SWATCH, SWATCH)
+        side = SHAPE_SWATCH
+        pix = QPixmap(side, side)
         pix.fill(Qt.transparent)
         p = QPainter(pix)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(230, 230, 230))
-        p.drawEllipse(8, 8, SWATCH - 16, SWATCH - 16)
+        p.drawEllipse(side // 5, side // 5, side - 2 * (side // 5), side - 2 * (side // 5))
         p.end()
         return QIcon(pix)
 
@@ -837,11 +876,12 @@ class BrushWindow(QWidget):
         from random_image_viewer.drawing import brushes
         keep = self._water_shape.currentData() or ''
         self._water_shape.clear()
-        self._water_shape.addItem(self._round_icon(), "Wash tip: Round", '')
+        self._water_shape.addItem(self._round_icon(), "Shape: its own", '')
         for path, name, thumb in textures:
             if brushes.water_shape_ok(path):
-                self._water_shape.addItem(QIcon(QPixmap.fromImage(thumb)), f"Wash tip: {name}", path)
+                self._water_shape.addItem(QIcon(QPixmap.fromImage(thumb)), f"Shape: {name}", path)
         self._water_shape.setCurrentIndex(max(0, self._water_shape.findData(keep)))
+        self._shape_rebuild()
         self._quiet = False
         self._show_current(chosen)
 
@@ -904,6 +944,7 @@ class BrushWindow(QWidget):
         self._angle_mode.setCurrentIndex(self._angle_mode.findData(settings['angle_mode']))
         self._jitter_mode.setCurrentIndex(self._jitter_mode.findData(settings['jitter_per_stamp']))
         self._jitter_marks.setChecked(bool(settings.get('jitter_marks', False)))
+        self._jitter_on.setChecked(bool(settings.get('jitter_on', True)))
         self._lines_paint.setChecked(bool(settings.get('lines_paint', True)))
         self._gradient_kind.setCurrentIndex(max(0, self._gradient_kind.findData(settings.get('gradient', 'linear'))))
         to = settings.get('gradient_to') or ''
@@ -930,7 +971,8 @@ class BrushWindow(QWidget):
         self._distort_kind.setCurrentIndex(
             max(0, self._distort_kind.findData(settings.get('distort_kind', 'slices'))))
         self._fan_kind.setCurrentIndex(max(0, self._fan_kind.findData(settings.get('fan_kind', 'rays'))))
-        self._water_shape.setCurrentIndex(max(0, self._water_shape.findData(settings.get('water_tip') or '')))
+        self._settings_seen = dict(settings)
+        self._water_shape.setCurrentIndex(max(0, self._water_shape.findData(settings.get(self._shape_key) or '')))
         opened = settings.get('panel_open')
         if isinstance(opened, str):
             opened = set(filter(None, opened.split(',')))
@@ -980,7 +1022,17 @@ class BrushWindow(QWidget):
                                   ('fan_', self._mode_value == 'fan')):
                 if key.startswith(prefix):
                     self._set_shown(key, widgets, shown)
-        self._set_shown('water_shape', (self._water_shape,), bool(path) and path.startswith(':water'))
+        # the Shape choice: each procedural brush its own (water_tip, oil_tip ...)
+        key = next((k for prefix, k in ((':water', 'water_tip'), (':oil', 'oil_tip'), (':hairs', 'hair_tip'),
+                                        (':charcoal', 'charcoal_tip'), (':pencil', 'pencil_tip'),
+                                        (':ink', 'ink_tip')) if path and path.startswith(prefix)), None)
+        if key is not None and key != self._shape_key:
+            self._shape_key = key
+            quiet, self._quiet = self._quiet, True
+            self._water_shape.setCurrentIndex(max(0, self._water_shape.findData(
+                (getattr(self, '_settings_seen', None) or {}).get(key) or '')))
+            self._quiet = quiet
+        self._set_shown('water_shape', (self._shape_name, self._shape_list), key is not None)
         self._show_notes()
         self._fit_soon()
 
@@ -1013,7 +1065,10 @@ class BrushWindow(QWidget):
         self._sections['stroke'].set_note(f"smooth {int(s.get('smoothing', 25))}%")
         hsv = [(n, int(s.get(k, 0))) for n, k in (('H', 'hue_jitter'), ('S', 'sat_jitter'),
                                                   ('V', 'val_jitter'))]
-        self._sections['jitter'].set_note(" ".join(f"{n}{v}" for n, v in hsv if v) or "off")
+        amounts = " ".join(f"{n}{v}" for n, v in hsv if v)
+        if amounts and not s.get('jitter_on', True):
+            amounts = f"off ({amounts} kept)"
+        self._sections['jitter'].set_note(amounts or "off")
         marks = [name for name, key in (("gradient", 'shape_gradient'), ("texture", 'shape_texture'),
                                         ("line gradient", 'line_gradient'), ("stars", 'shape_stars'),
                                         ("line stars", 'line_stars')) if s.get(key)]
@@ -1039,13 +1094,27 @@ class BrushWindow(QWidget):
         # only ever grew it, and straight away the layout still held it at
         # the old height: folded, the spare height stayed round the header)
         self.adjustSize()
+        self._body_to_view()
         QTimer.singleShot(0, self._fit_window)
+
+    def _body_to_view(self):
+        """The panel's content as wide as the panel shows, no wider. _fit's
+        adjustSize() gives the content the width it would like (256 px with
+        the long rows of a brush's own settings) in a view 230 wide - and the
+        scroll area only sets it right again when its own size changes, which
+        here it often does not: the right 26 px stayed cut off, with every
+        slider's value and, at 100 %, the Opacity slider's handle (nothing to
+        grab until a click on the track moved it into sight)."""
+        view = self._scroll.viewport().width()
+        if view > 0 and self._body.width() != max(view, self._body.minimumSizeHint().width()):
+            self._body.resize(max(view, self._body.minimumSizeHint().width()), self._body.height())
 
     def _fit_window(self):
         layout = self.layout()
         if layout is not None:
             layout.activate()
         self.resize(self.width(), self.sizeHint().height())
+        self._body_to_view()
 
     def eventFilter(self, watched, event):
         # Over a slider or a list in a panel that scrolls, the wheel scrolls
@@ -1074,6 +1143,42 @@ class BrushWindow(QWidget):
         if getattr(self, '_settings', None) is not None:
             self._settings[key] = value
         self._emit(key, value)
+
+    def _shape_rebuild(self):
+        """The grid of shapes made again from the (unseen) drop-down's items."""
+        grid, combo = self._shape_list, self._water_shape
+        grid.blockSignals(True)
+        grid.clear()
+        for i in range(combo.count()):
+            name = combo.itemText(i)
+            item = QListWidgetItem(combo.itemIcon(i), "")
+            item.setToolTip(name[7:] if name.startswith("Shape: ") else name)
+            grid.addItem(item)
+        grid.blockSignals(False)
+        self._shape_select(combo.currentIndex())
+
+    def _shape_select(self, index):
+        """The drop-down's choice shown in the grid, and by name over it."""
+        grid = getattr(self, '_shape_list', None)
+        if grid is None or index < 0:
+            return
+        self._shape_name.setText(self._water_shape.itemText(index) or "Shape: its own")
+        if index < grid.count() and grid.currentRow() != index:
+            grid.blockSignals(True)
+            grid.setCurrentRow(index)
+            grid.scrollToItem(grid.item(index))
+            grid.blockSignals(False)
+
+    def _on_shape_row(self, row):
+        if row >= 0 and row < self._water_shape.count() and row != self._water_shape.currentIndex():
+            self._water_shape.setCurrentIndex(row)       # (-> _on_shape, as picking it in the drop-down did)
+
+    def _on_shape(self, index):
+        value = self._water_shape.itemData(index) or ''
+        if not self._quiet:
+            seen = self.__dict__.setdefault('_settings_seen', {})
+            seen[self._shape_key] = value
+        self._emit(self._shape_key, value)
 
     def _emit(self, key, value):
         if not self._quiet:

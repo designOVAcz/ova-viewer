@@ -210,7 +210,8 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var paintLoading by mutableStateOf(false)
         private set
-    var brush by mutableStateOf(BrushSettings())
+    // the defaults the desktop has (assets/brushes.json, see BrushDefs); the phone's own where it draws differently
+    var brush by mutableStateOf(com.ovaviewer.app.paint.BrushDefs.defaultBrush(getApplication()))
     var brushColour by mutableIntStateOf(0xFF2E2A27.toInt())
         private set
     var recentColours by mutableStateOf(listOf<Int>())

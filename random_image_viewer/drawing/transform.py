@@ -41,6 +41,11 @@ def mark_points(kind, mark):
             # A turned tip reaches its diagonal: ~0.71 of its size (as
             # brushes._stamps_box) - undo's patches must hold all of it.
             pts = [(s[0], s[1], s[2] * 0.75) for s in stamps]
+            flow = getattr(mark, 'flow', None)
+            if flow and flow.get('corners'):
+                # 🌊 its paint ran past where it was laid: the frame holds that too
+                (x0, y0), (x1, y1), (x2, y2) = flow['corners'][:3]
+                pts += [(x0, y0, 0.0), (x1, y1, 0.0), (x2, y2, 0.0), (x1 + x2 - x0, y1 + y2 - y0, 0.0)]
             halo = getattr(mark, 'halo', None)
             if halo and halo.get('corners'):
                 # 💦 its bleed into the wet canvas reaches further than the stroke: the
@@ -87,10 +92,51 @@ def lasso_takes(kind, mark, lasso):
     return False
 
 
+_STAMP_BOXES = {}       # id(a stroke's stamps) -> (how many, first, last, EDITS, x0, y0, x1, y1)
+
+
+def _stamps_bounds(stamps):
+    """(x0, y0, x1, y1) around a stroke's stamps, their reach included - kept:
+    a pen-up asked for it four times (the undo patch, the relief's, the card's
+    copy, the layer's edge), a loop over every stamp each, ~1 ms a time."""
+    n = len(stamps)
+    kept = _STAMP_BOXES.get(id(stamps))
+    if (kept is not None and kept[0] == n and kept[3] == EDITS
+            and kept[1] is stamps[0] and kept[2] is stamps[-1]):
+        return kept[4:]
+    x0 = y0 = float('inf')
+    x1 = y1 = float('-inf')
+    for st in stamps:
+        x, y, r = st[0], st[1], st[2] * 0.75
+        if x - r < x0:
+            x0 = x - r
+        if y - r < y0:
+            y0 = y - r
+        if x + r > x1:
+            x1 = x + r
+        if y + r > y1:
+            y1 = y + r
+    if len(_STAMP_BOXES) > 256:
+        _STAMP_BOXES.clear()
+    _STAMP_BOXES[id(stamps)] = (n, stamps[0], stamps[-1], EDITS, x0, y0, x1, y1)
+    return x0, y0, x1, y1
+
+
 def bounds(marks):
     """QRectF around *marks* ((kind, mark) pairs), their paint included."""
     xs0, ys0, xs1, ys1 = [], [], [], []
     for kind, mark in marks:
+        stamps = getattr(mark, 'stamps', None) if kind == 'free_stroke' else None
+        if stamps:
+            # (as mark_points: the stamps' box, then where its paint ran or bled)
+            x0, y0, x1, y1 = _stamps_bounds(stamps)
+            xs0.append(x0); ys0.append(y0); xs1.append(x1); ys1.append(y1)
+            for extra in (getattr(mark, 'flow', None), getattr(mark, 'halo', None)):
+                if extra and extra.get('corners'):
+                    (ax, ay), (bx, by), (cx, cy) = extra['corners'][:3]
+                    for x, y in ((ax, ay), (bx, by), (cx, cy), (bx + cx - ax, by + cy - ay)):
+                        xs0.append(x); ys0.append(y); xs1.append(x); ys1.append(y)
+            continue
         for x, y, r in mark_points(kind, mark):
             xs0.append(x - r); ys0.append(y - r); xs1.append(x + r); ys1.append(y + r)
     if not xs0:

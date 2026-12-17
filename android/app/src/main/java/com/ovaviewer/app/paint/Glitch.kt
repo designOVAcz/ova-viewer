@@ -242,6 +242,48 @@ internal class DistortStroke(doc: PaintDoc, layer: PaintLayer, s: BrushSettings)
     private val kind = s.distortKind
     override val reach: Int = 0     // (sources outside the brush are read in one by one: viewAt)
 
+    // -- the way the stroke goes is the way it distorts -----------------------------------
+    //
+    // Bands slide, blocks are knocked and rows smear ALONG the stroke (and the bands lie
+    // across it) - not always sideways across the picture, whichever way the brush was
+    // drawn. The way is the stroke's first movement: its first points are held until the
+    // finger has gone a little way, then laid; from there on it is this stroke's own (a
+    // pixel is worked out once, so it cannot turn with the stroke later). A tap: sideways,
+    // as it was. u runs along the stroke, v across it.
+    private var dirC = 1.0; private var dirS = 0.0
+    private var dirSet = false
+    private val held = ArrayList<FloatArray>()
+    private val turnAfter = max(8f, s.size * 0.08f)
+    private var uLow = 0.0; private var uSpan = W.toDouble()
+
+    private fun setWay(dx: Float, dy: Float) {
+        val l = hypot(dx, dy)
+        if (l > 1e-3f) { dirC = (dx / l).toDouble(); dirS = (dy / l).toDouble() }
+        // how far the picture reaches along the stroke's way (where a stretch may be cut)
+        val us = doubleArrayOf(0.0, W * dirC, H * dirS, W * dirC + H * dirS)
+        uLow = us.min(); uSpan = us.max() - uLow
+        dirSet = true
+    }
+
+    override fun moveTo(x: Float, y: Float, pressure: Float) {
+        if (dirSet) { super.moveTo(x, y, pressure); return }
+        held.add(floatArrayOf(x, y, pressure))
+        val first = held[0]
+        if (hypot(x - first[0], y - first[1]) < turnAfter) return
+        setWay(x - first[0], y - first[1])
+        for (h in held) super.moveTo(h[0], h[1], h[2])
+        held.clear()
+    }
+
+    override fun end() {
+        if (!dirSet) {              // (a tap, or the finger hardly moved)
+            setWay(1f, 0f)
+            for (h in held) super.moveTo(h[0], h[1], h[2])
+            held.clear()
+        }
+        super.end()
+    }
+
     // slices: the three band sizes and their offsets (as _slices)
     private val levels = arrayOf(doubleArrayOf(1.0, 1.0, 1.0), doubleArrayOf(3.3, 0.55, 0.7), doubleArrayOf(0.3, 0.45, 0.4))
     private val bandH = IntArray(3) { max(1, (size * levels[it][0]).roundToInt()) }
@@ -250,7 +292,7 @@ internal class DistortStroke(doc: PaintDoc, layer: PaintLayer, s: BrushSettings)
     private fun slices(y: Int, amt: Double): Double {
         var dx = 0.0
         for (l in 0 until 3) {
-            val band = ((y + bandOff[l]) / bandH[l]).toLong()
+            val band = Math.floorDiv(y + bandOff[l], bandH[l]).toLong()
             if (hash.rand(band, 10 + l) < amt * levels[l][1]) dx += hash.signed(band, 20 + l) * shift * levels[l][2]
         }
         return dx
@@ -260,9 +302,9 @@ internal class DistortStroke(doc: PaintDoc, layer: PaintLayer, s: BrushSettings)
     private val bw = max(1, (size * 2.2).roundToInt())
 
     private fun blocks(x: Int, y: Int, amt: Double, out: DoubleArray) {
-        val row = (y / bh).toLong()
+        val row = Math.floorDiv(y, bh).toLong()
         val stagger = (hash.rand(row, 30) * bw).toLong()
-        val col = (x + stagger) / bw
+        val col = Math.floorDiv(x + stagger, bw.toLong())
         val cell = row * 1000003L + col
         if (hash.rand(cell, 31) >= amt * 0.7) return
         out[0] += hash.signed(cell, 32) * shift
@@ -271,7 +313,7 @@ internal class DistortStroke(doc: PaintDoc, layer: PaintLayer, s: BrushSettings)
 
     private fun particles(x: Int, y: Int, amt: Double, out: DoubleArray) {
         val c = max(1, (size / 7.0).roundToInt())
-        val cell = (y / c).toLong() * 1000003L + x / c
+        val cell = Math.floorDiv(y, c).toLong() * 1000003L + Math.floorDiv(x, c)
         if (hash.rand(cell, 50) >= amt) return
         val reach = shift * hash.rand(cell, 51).let { it * it } + 1.0
         val angle = hash.rand(cell, 52) * 2.0 * PI
@@ -279,12 +321,12 @@ internal class DistortStroke(doc: PaintDoc, layer: PaintLayer, s: BrushSettings)
         out[1] += sin(angle) * reach
     }
 
-    /** Stretch: the column (x) takes its colour from - the cut, past it in a stretched band. */
+    /** Stretch: the place (x along the way) takes its colour from - the cut, past it in a stretched band. */
     private fun stretch(x: Int, y: Int, amt: Double): Int {
         val bandH = max(1, (size * 0.6).roundToInt())
-        val band = (y / bandH).toLong()
+        val band = Math.floorDiv(y, bandH).toLong()
         if (hash.rand(band, 40) >= amt * 0.5) return x
-        val cut = (hash.rand(band, 41) * W).toInt()
+        val cut = (uLow + hash.rand(band, 41) * uSpan).toInt()
         val rightward = hash.rand(band, 42) < 0.5
         return if ((rightward && x > cut) || (!rightward && x < cut)) cut else x
     }
@@ -293,21 +335,29 @@ internal class DistortStroke(doc: PaintDoc, layer: PaintLayer, s: BrushSettings)
 
     override fun result(x: Int, y: Int): Int {
         val a = amount.toDouble()
+        // the pixel's place along (u) and across (v) the stroke's way: the pattern is laid
+        // out in those; what it moves by is turned back into the picture's x and y - so a
+        // pixel nothing moves stays exactly itself
+        val u = Math.floor(x * dirC + y * dirS).toInt()
+        val v = Math.floor(-x * dirS + y * dirC).toInt()
         d[0] = 0.0; d[1] = 0.0
         if (kind == DistortKind.SLICES || kind == DistortKind.MIXED) {
-            d[0] += slices(y, a * if (kind == DistortKind.MIXED) 0.75 else 1.0)
+            d[0] += slices(v, a * if (kind == DistortKind.MIXED) 0.75 else 1.0)
         }
-        if (kind == DistortKind.BLOCKS || kind == DistortKind.MIXED) blocks(x, y, a * if (kind == DistortKind.MIXED) 0.6 else 1.0, d)
-        if (kind == DistortKind.PARTICLES) particles(x, y, a, d)
-        val baseX = if (kind == DistortKind.STRETCH || kind == DistortKind.MIXED)
-            stretch(x, y, a * if (kind == DistortKind.MIXED) 0.4 else 1.0) else x
-        val sx = baseX - Math.rint(d[0]).toInt()
-        val sy = y - Math.rint(d[1]).toInt()
+        if (kind == DistortKind.BLOCKS || kind == DistortKind.MIXED) blocks(u, v, a * if (kind == DistortKind.MIXED) 0.6 else 1.0, d)
+        if (kind == DistortKind.PARTICLES) particles(u, v, a, d)
+        if (kind == DistortKind.STRETCH || kind == DistortKind.MIXED) {
+            // (smeared from the cut on: it takes the colour that far back along the way)
+            d[0] += u - stretch(u, v, a * if (kind == DistortKind.MIXED) 0.4 else 1.0)
+        }
+        val sx = x - Math.rint(d[0] * dirC - d[1] * dirS).toInt()
+        val sy = y - Math.rint(d[0] * dirS + d[1] * dirC).toInt()
         val c = viewAt(sx, sy)
         if (split == 0) return c or (0xFF shl 24)
-        // red one way, blue the other
-        val red = (viewAt(sx - split, sy) shr 16) and 255
-        val blue = viewAt(sx + split, sy) and 255
+        // red one way along the stroke, blue the other
+        val ox = Math.rint(split * dirC).toInt(); val oy = Math.rint(split * dirS).toInt()
+        val red = (viewAt(sx - ox, sy - oy) shr 16) and 255
+        val blue = viewAt(sx + ox, sy + oy) and 255
         return (0xFF shl 24) or (red shl 16) or (c and 0xFF00) or blue
     }
 }

@@ -168,6 +168,9 @@ val BrushSettings.shapeTipOn: Boolean get() = shaped && texture != null && takes
 const val SPRAY_SPREAD_MAX = 60
 
 /** One stroke from finger down to up, on the active layer, in picture pixels. */
+/** The wet bristles read the whole area under the brush, as they did (the debug build's check compares the two). */
+@Volatile internal var bristlesReadArea = false
+
 interface Stroke {
     fun moveTo(x: Float, y: Float, pressure: Float)
     /**
@@ -870,10 +873,16 @@ private class BristleStroke(
         val size = s.size
         val step = if (placed) hypot(x - atX, y - atY) else 0f
         if (placed && step > 0f) {
-            // the brush turns with the way it moves (a finger has no tilt), smoothed
+            // the brush turns with the way it moves (a finger has no tilt), smoothed - as an
+            // axis, not a heading: going back the way it came the bundle is dragged the other
+            // way, it does not turn round. (It started facing right, so a stroke from right to
+            // left - and every reversal - swung all the hairs through half a turn: a round
+            // loop of paint where the stroke began.)
             val k = 0.25f
-            dirX += ((x - atX) / step - dirX) * k
-            dirY += ((y - atY) / step - dirY) * k
+            var mx = (x - atX) / step; var my = (y - atY) / step
+            if (mx * dirX + my * dirY < 0f) { mx = -mx; my = -my }
+            dirX += (mx - dirX) * k
+            dirY += (my - dirY) * k
             val l = hypot(dirX, dirY).coerceAtLeast(1e-4f)
             dirX /= l; dirY /= l
         }
@@ -901,7 +910,16 @@ private class BristleStroke(
             }
             return
         }
-        val under = if (s.wet > 0f || blender) sampleUnder() else null
+        // Wet: what is under each hair where it comes to - all of them read before any is
+        // drawn (a hair does not pick up what its neighbour laid in this same step)
+        val under: IntArray? = if (s.wet > 0f || blender) {
+            val at = sampleUnder()
+            IntArray(n) { i ->
+                val tx = x + (ax * u[i] + fx * v[i]) * spread
+                val ty = y + (ay * u[i] + fy * v[i]) * spread
+                at(posX[i] + (tx - posX[i]) * lag[i], posY[i] + (ty - posY[i]) * lag[i])
+            }
+        } else null
         for (i in 0 until n) {
             val tx = x + (ax * u[i] + fx * v[i]) * spread
             val ty = y + (ay * u[i] + fy * v[i]) * spread
@@ -921,7 +939,7 @@ private class BristleStroke(
 
             if (under != null) {
                 // Wet: the hair takes up what it passes, and is topped up with the brush colour
-                val c = under(nx, ny)
+                val c = under[i]
                 // (💧 only wet paint is taken up)
                 val kk = (1f - exp(-wet[i] * step / (0.5f * size))) * doc.wet.wet(nx.roundToInt(), ny.roundToInt())
                 carryR[i] += (((c shr 16) and 255) - carryR[i]) * kk
@@ -949,11 +967,20 @@ private class BristleStroke(
         val x1 = (atX.roundToInt() + r).coerceIn(0, doc.width - 1)
         val y1 = (atY.roundToInt() + r).coerceIn(0, doc.height - 1)
         val w = x1 - x0 + 1; val h = y1 - y0 + 1
-        val px = doc.readComposite(x0, y0, w, h)
+        if (bristlesReadArea) {
+            val px = doc.readComposite(x0, y0, w, h)
+            return { x, y ->
+                val ix = (x.roundToInt() - x0).coerceIn(0, w - 1)
+                val iy = (y.roundToInt() - y0).coerceIn(0, h - 1)
+                px[iy * w + ix]
+            }
+        }
+        // Only the points asked about (one a hair), each put together on its own. The whole
+        // square round the brush was read and put together - every layer, every pixel, 80 000
+        // of them at 200 px - at every step, for 48 points: 23 ms a touch event at 60 px on a
+        // phone, 73 ms at 200.
         return { x, y ->
-            val ix = (x.roundToInt() - x0).coerceIn(0, w - 1)
-            val iy = (y.roundToInt() - y0).coerceIn(0, h - 1)
-            px[iy * w + ix]
+            doc.compositeAt((x.roundToInt() - x0).coerceIn(0, w - 1) + x0, (y.roundToInt() - y0).coerceIn(0, h - 1) + y0)
         }
     }
 }

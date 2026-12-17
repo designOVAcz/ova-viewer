@@ -294,10 +294,12 @@ class ImageLabel(QLabel):
             grown = grown.united(region.translated(dx, dy))
         return grown
 
-    def _paint_crop_frame(self, frame):
-        """Dim everything outside the crop frame and draw the frame itself."""
-        painter = QPainter(self)
-        painter.setClipRegion(QRegion(self.rect()).subtracted(QRegion(frame.toAlignedRect())))
+    def _paint_crop_frame(self, frame, over=None):
+        """Dim everything outside the crop frame and draw the frame itself.
+        *over*: a painter to draw with (the GPU canvas's), else on the label."""
+        painter = over if over is not None else QPainter(self)
+        painter.setClipRegion(QRegion(self.rect()).subtracted(QRegion(frame.toAlignedRect())),
+                              Qt.IntersectClip if over is not None else Qt.ReplaceClip)
         painter.fillRect(self.rect(), QColor(0, 0, 0, 160))
         painter.setClipping(False)
         painter.setBrush(Qt.NoBrush)
@@ -316,7 +318,8 @@ class ImageLabel(QLabel):
         painter.setBrush(QColor(255, 255, 255))
         for corner in (frame.topLeft(), frame.topRight(), frame.bottomLeft(), frame.bottomRight()):
             painter.drawRect(QRectF(corner.x() - 3, corner.y() - 3, 6, 6))
-        painter.end()
+        if over is None:
+            painter.end()
 
     def paintEvent(self, event):
         viewer = self.parent_viewer
@@ -364,6 +367,7 @@ class ImageLabel(QLabel):
             super().paintEvent(event)
         if viewer is not None and (getattr(viewer, 'dot_grid', False) or getattr(viewer, 'cross_grid', False)
                                    or getattr(viewer, 'corner_marks', False)
+                                   or getattr(viewer, 'canvas_mask', False)
                                    or getattr(viewer, 'canvas_weave', '')
                                    or getattr(viewer, 'show_wet_paint', False)):
             painter = QPainter(self)

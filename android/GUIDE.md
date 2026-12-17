@@ -226,3 +226,31 @@ Installing extra SDK parts (for example a newer platform when raising `compileSd
 android sdk list --all "platforms/*"
 android sdk install platforms/android-36
 ```
+
+## Checks on the emulator (or the phone)
+
+The debug build carries its own checks and benchmarks (`app/src/debug`), run by Android's `Instrumentation` - no test library, no second APK, nothing in the release build:
+
+```bat
+gradlew :app:installProDebug --offline
+adb shell am instrument -w com.ovaviewer.app/com.ovaviewer.app.OvaTestRunner
+adb shell am instrument -w -e check parity com.ovaviewer.app/com.ovaviewer.app.OvaTestRunner
+adb shell am instrument -w -e check bench  com.ovaviewer.app/com.ovaviewer.app.OvaTestRunner
+adb shell am instrument -w -e check undo   com.ovaviewer.app/com.ovaviewer.app.OvaTestRunner
+adb shell am instrument -w -e check brushcost com.ovaviewer.app/com.ovaviewer.app.OvaTestRunner
+adb shell am instrument -w -e check glpath com.ovaviewer.app/com.ovaviewer.app.OvaTestRunner
+adb shell am instrument -w -e check glcanvas com.ovaviewer.app/com.ovaviewer.app.OvaTestRunner
+```
+
+- **parity**: opens `parity.ova` (saved by the desktop, `tests/make_parity_project.py`) and compares the phone's flatten with the desktop's composite - blend modes, opacities, hidden layers. Limits: mean under 6 levels, under 5 % of pixels past 8.
+- **undo**: a stroke with every kind of brush, undone - the layer must be back pixel for pixel (undo keeps the patch a stroke changed, cut where the brush said it painted: a brush painting outside what it tells would leave a rim). Then strokes in a row undone one by one, a stroke undone at once (a pinch), a clear, a merge. Run it after any change to a brush or to `PaintDoc`'s undo.
+- **brushcost**: what every brush costs a touch event as the app lays it now, at 60 and 200 px (the phone's numbers are the ones that count), and two comparisons that must hold: the wet bristles read by points against by area (the same pixels), what is under a brush drawn by the platform against worked out by hand (a few levels).
+- **glpath**: a stroke of soft dabs by the CPU, on the graphics card with each event's box read back, and on the card shown as a hardware bitmap - what getting a stroke from the card onto the screen costs.
+- **glcanvas**: the GPU canvas, stone by stone (`paint/gl`): the painting put together on the graphics card against the platform's own drawing, every blend mode, and what it takes.
+- **bench**: 2000 soft dabs, CPU (as RoundStroke lays them) against `GlDabs` (an offscreen GL ES 2 layer), with the readback. On the emulator the GL is the PC's graphics card: run it on the phone for the numbers that count.
+
+The report is in the `am instrument` output (`INSTRUMENTATION_CODE: -1` means OK) and in `files/checks.json`; the parity images in `files/parity/` (`adb pull /sdcard/Android/data/com.ovaviewer.app/files/parity/ .` - from Git Bash with `MSYS_NO_PATHCONV=1`).
+
+The brush defaults and ranges come from `assets/brushes.json`, generated from the desktop by `tools/gen_brush_defs.py` (run it after a change there; `--check` tells when it is stale).
+
+**What painting costs while it is done** (debug build): every stroke adds a line to `files/paint_perf.jsonl` - the brush's work a touch event, the frame and its parts, the latency, missed frames (`paint/PaintPerf.kt`). Read it with `adb shell cat /sdcard/Android/data/com.ovaviewer.app/files/paint_perf.jsonl` (Git Bash: `MSYS_NO_PATHCONV=1`).

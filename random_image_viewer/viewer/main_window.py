@@ -85,13 +85,20 @@ class Stroke(list):
     """
 
     __slots__ = ('thickness', 'color', 'texture', 'stamps', 'flat', 'render', 'history', 'erase',
-                 'pic_width', 'clip', 'gpu_render', 'halo')
+                 'pic_width', 'clip', 'gpu_render', 'halo', 'flow', 'pending')
 
     def __init__(self, points=(), thickness=None, color=None, texture=None, stamps=None,
                  flat=False):
         super().__init__(points)
+        # 🎮 just drawn, laid into its layer's texture on the card and not read back
+        # yet: {'to_screen', 'fbo', 'sync', 'box', 'serial', ...} - its .render is made
+        # from it when the layer's image in memory catches up (_card_render). Else None.
+        self.pending = None
         # 💦 its bleed into a wet canvas ({'image', 'corners'}), or None
         self.halo = None
+        # 🌊 its paint as it flowed and dried ({'image', 'corners'}: laid in place
+        # of its stamps), {'pending': True} while it still flows on the card, or None
+        self.flow = None
         # 🎮 its render came from the GPU brush (an erase one burns in from it too)
         self.gpu_render = False
         # A round-pen stroke's width in picture pixels as drawn (its layer's
@@ -828,7 +835,7 @@ class VideoControlsOverlay(QWidget):
         if not available:
             self._subs_btn.setToolTip(
                 "Subtitles: off - right-click: choose" if choices
-                else "Subtitles: none (no .srt / .vtt beside this video, none built in)")
+                else "Subtitles: none (no .srt / .vtt / .idx+.sub beside this video, none built in)")
         elif enabled:
             self._subs_btn.setToolTip(
                 (f"Subtitles: showing {name} (click to hide)" if name
@@ -2114,10 +2121,242 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         except Exception:
             return 1.0
 
-    def _layer_canvas(self, layer, marks):
+    # -- 🎮 the card ahead of memory ---------------------------------------------
+    #
+    # A stroke just drawn is laid into its layer's texture on the graphics card
+    # at the pen-up (_card_lay -> GpuView.lay_on_card), its relief into the
+    # thickness map's texture: the screen has it at once, and nothing is read
+    # back, burnt in, packed or sent up while the pen waits. The layer's image
+    # in memory - still what undo, redo, saving, sampling and every other reader
+    # work on - catches up a moment later (_card_tick) or the moment anything
+    # asks for it: _layer_canvas is where every reader comes through, and only
+    # the GPU canvas's own scene asks with ahead_ok. Catching up is the old
+    # pen-up, unchanged (the stroke read back, _burn_render, the relief): the
+    # card's copy is told it has that paint already (_canvas_note skip).
+    # layer.card_ahead: the strokes on the card and not in memory yet, in order.
+
+    _CARD_AHEAD_MAX = 6                 # strokes a layer may be ahead by ...
+    _CARD_AHEAD_BYTES = 256 << 20       # ... and what they may hold on the card
+    _CARD_CATCH_UP_MS = 300             # memory catches up this long after the last pen-up
+
+    def _card_ahead_wanted(self, trail):
+        """Whether the stroke ending now can be laid into its layer on the card."""
+        try:
+            gflat = self.__dict__.get('_gpu_flat')
+            gpu = self.__dict__.get('_gpu_canvas')
+            layer = self.active_layer
+            if (gflat is None or getattr(gflat, 'overlay_fbo', None) is None or gpu is None
+                    or not self.__dict__.get('_gpu_display') or not getattr(gpu, 'active', False)
+                    or getattr(gpu, 'failed', False) or getattr(gpu, '_lay_failed', False)
+                    or not hasattr(gpu, 'lay_on_card') or os.environ.get('OVA_NO_CARD_AHEAD')
+                    or self.__dict__.get('_card_ahead_failed')):
+                return False
+            if (trail.settings['mode'] != 'paint' or self.__dict__.get('_bb_under') is not None
+                    or self.__dict__.get('_pending_clip') or self._sel_hidden
+                    or self._wet_applies(trail.texture.path)
+                    or self.rotation_angle or self.flipped_h or self.flipped_v):
+                return False
+            kept = layer.raster if (layer.raster or {}).get('canvas') else None
+            if kept is None or not isinstance(kept.get('key'), tuple):
+                return False
+            ahead = getattr(layer, 'card_ahead', None) or []
+            marks = [(k, m) for k, m in self._ordered_marks(layer) if not self._is_guide(k, m)]
+            if kept['count'] + len(ahead) != len(marks) or not self._card_same(layer, kept, marks):
+                return False
+            if len(ahead) >= self._CARD_AHEAD_MAX or sum(
+                    m.pending['bytes'] for l in self.layers for m in (getattr(l, 'card_ahead', None) or [])
+                    if m.pending) > self._CARD_AHEAD_BYTES:
+                return False
+            if layer.impasto:
+                hm = getattr(layer, 'height_map', None)
+                if (trail.texture.path == brushes.KNIFE or hm is None or hm.get('packed') is None
+                        or hm['count'] != kept['count'] or hm['key'] != kept['key']
+                        or hm['canvas'] != (kept['image'].cacheKey() >> 32)):
+                    return False        # (🔪 the knife's ridges are worked out from its picture in memory)
+            return True
+        except Exception as e:
+            print(f"🎮 stroke on the card ahead of memory: not this one ({e!r})")
+            return False
+
+    def _card_same(self, layer, kept, marks):
+        """*layer*'s strokes on the card ahead of memory are exactly the marks
+        its image does not hold yet, in order, laid into this very image."""
+        ahead = getattr(layer, 'card_ahead', None) or []
+        tail = marks[kept['count']:]
+        serial = kept['image'].cacheKey() >> 32
+        if not (len(tail) == len(ahead) and all(m is a for (_k, m), a in zip(tail, ahead))
+                and all(a.pending is not None and a.pending.get('serial') == serial for a in ahead)):
+            return False
+        # ... and the card's textures still are what those strokes left: each laid on
+        # what the one before left, the last one's number the texture's now (a texture
+        # sent up whole from memory in between has none of them)
+        gpu = self.__dict__.get('_gpu_canvas')
+        if not ahead:
+            return True
+        if gpu is None or not hasattr(gpu, 'card_rev'):
+            return False
+        hm = getattr(layer, 'height_map', None) if layer.impasto else None
+        for rev, prev, image in (('rev', 'prev', kept['image']),
+                                 ('hrev', 'hprev', hm.get('packed') if hm is not None else None)):
+            if image is None:
+                if rev == 'hrev' and any(a.pending.get('hrev') is not None for a in ahead):
+                    return False
+                continue
+            if rev == 'hrev' and any(a.pending.get('hserial') != (image.cacheKey() >> 32) for a in ahead):
+                return False
+            if gpu.card_rev(image) != ahead[-1].pending.get(rev):
+                return False
+            if any(b.pending.get(prev) != a.pending.get(rev) for a, b in zip(ahead, ahead[1:])):
+                return False
+        return True
+
+    def _card_lay(self, layer, stroke):
+        """*stroke* (just drawn, kept on the card: its .pending) laid into
+        *layer*'s texture, its relief into the thickness map's. False when it
+        could not - nothing changed then (or what did is sent up again)."""
+        gpu = self.__dict__.get('_gpu_canvas')
+        pend = stroke.pending
+        kept = layer.raster
+        image, rect, k = kept['image'], kept['rect'], kept['k']
+        new = self._paint_bounds([('free_stroke', stroke)])
+        if new.isEmpty() or not QRectF(rect).contains(new):
+            return False                # (past the image's edge: it grows, in memory)
+        notes = (self.__dict__.get('_canvas_notes') or {}).get('canvas') or {}
+        serial = image.cacheKey() >> 32
+        note = notes.get(serial)
+        back, ok = pend['to_screen'].inverted()
+        if note is None or not ok:
+            return False
+        view = self._canvas_view(rect, k)
+        with self._laying_canvas(k):
+            to_display = self._mark_display_mapper(view[2], view[3], view[4], view[5], view[6])
+            uw, uh = self._sheet_unrotated()
+            tview = self._picture_to_display(to_display, uw, uh)
+        box = pend['box']
+        to_image = QTransform.fromTranslate(box.x(), box.y()) * back * tview
+        size = (box.width(), box.height())
+        tex = pend['fbo'].texture()
+        hm = getattr(layer, 'height_map', None) if layer.impasto else None
+        hnote = notes.get(hm['packed'].cacheKey() >> 32) if hm is not None else None
+        if layer.impasto and hnote is None:
+            return False
+        sync, pend['sync'] = pend.get('sync'), None
+        pend['prev'] = gpu.card_rev(image)
+        laid = gpu.lay_on_card(image, note, tex, size, to_image, sync=sync)
+        if laid is None:
+            return False
+        pend['serial'], pend['laid'], pend['rev'] = serial, QRect(laid), gpu.card_rev(image)
+        if layer.impasto:
+            f = self._HEIGHT_STROKE * self._height_factor(stroke.stamps)
+            pend['hprev'] = gpu.card_rev(hm['packed'])
+            hbox = gpu.lay_on_card(hm['packed'], hnote, tex, size,
+                                   to_image * QTransform.fromScale(self._HEIGHT_SCALE, self._HEIGHT_SCALE),
+                                   relief=(min(1.0, f * self._HEIGHT_LEVEL / self._HEIGHT_STROKE), min(1.0, f)))
+            if hbox is None:
+                note['rects'] = list(note.get('rects') or []) + [QRect(laid)]   # (the colour back from memory)
+                return False
+            pend['hserial'], pend['hlaid'] = hm['packed'].cacheKey() >> 32, QRect(hbox)
+            pend['hrev'] = gpu.card_rev(hm['packed'])
+        layer.card_ahead = list(getattr(layer, 'card_ahead', None) or []) + [stroke]
+        timer = self.__dict__.get('_card_timer')
+        if timer is None:
+            timer = self._card_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._card_tick)
+        timer.start(self._CARD_CATCH_UP_MS)
+        return True
+
+    def _card_render(self, mark):
+        """A stroke kept on the card (its .pending) read back: its .render, as a
+        pen-up made it before. None when it cannot."""
+        pend, mark.pending = mark.pending, None
+        if pend is None:
+            return mark.render
+        try:
+            from random_image_viewer.drawing import gpu_paint
+            from random_image_viewer.drawing.gpu_flat import read_kept
+            g = gpu_paint.shared()
+            if pend.get('sync') is not None:
+                g.current()
+                g.delete_sync(pend['sync'])
+            image = read_kept(g, pend['fbo'])
+            mark.render = (QTransform(pend['to_screen']), image, pend['box'].topLeft())
+        except Exception as e:
+            print(f"🎮 a stroke kept on the card could not be read back (laid from its stamps): {e!r}")
+            self._card_ahead_failed = True
+        finally:
+            pend['fbo'] = None
+        return mark.render
+
+    def _card_catch_up(self, layer, kept, marks):
+        """Memory catches up with the card for *layer*: its strokes ahead get
+        their .render, _layer_canvas then lays them as ever. Where the card
+        has paint memory will not get (a stroke undone before this), or not as
+        it has it, those pieces are sent up again from memory."""
+        ahead, layer.card_ahead = list(getattr(layer, 'card_ahead', None) or []), []
+        layer.card_ahead = ahead
+        same = (kept is not None and not self._sel_hidden and len(ahead) > 0
+                and self._card_same(layer, kept, marks))
+        layer.card_ahead = []
+        notes = (self.__dict__.get('_canvas_notes') or {}).get('canvas') or {}
+        if not same:
+            for a in ahead:
+                pend = a.pending
+                if not pend:
+                    continue
+                for skey, bkey in (('serial', 'laid'), ('hserial', 'hlaid')):
+                    entry = notes.get(pend.get(skey))
+                    if entry is not None and pend.get(bkey) is not None:
+                        entry['rects'] = list(entry.get('rects') or []) + [QRect(pend[bkey])]
+        for a in ahead:
+            self._card_render(a)
+        if same:
+            self._card_laid = (kept['image'].cacheKey() >> 32, len(ahead))
+        else:
+            self.__dict__.pop('_card_laid', None)
+
+    def _card_flush(self):
+        """Memory catches up with the card now, every layer (before a save)."""
+        for layer in self.layers:
+            if getattr(layer, 'card_ahead', None):
+                self._layer_canvas(layer, [(k, m) for k, m in self._ordered_marks(layer)
+                                           if not self._is_guide(k, m)])
+
+    def _card_tick(self):
+        if (getattr(self, 'is_drawing_free_stroke', False) or getattr(self, '_view_in_motion', False)):
+            self._card_timer.start(150)         # not while the pen is down
+            return
+        for layer in self.layers:
+            if getattr(layer, 'card_ahead', None):
+                try:
+                    self._layer_canvas(layer, [(k, m) for k, m in self._ordered_marks(layer)
+                                               if not self._is_guide(k, m)])
+                except Exception as e:
+                    import traceback
+                    print(f"🎮 memory catching up with the card failed: {e!r}\n{traceback.format_exc()}")
+                    layer.card_ahead = []
+                    layer.raster = None
+                    layer.canvas_patches = []
+                    layer.height_map = None
+                if any(getattr(l, 'card_ahead', None) for l in self.layers):
+                    self._card_timer.start(0)   # one layer a turn
+                return
+
+    def _layer_canvas(self, layer, marks, ahead_ok=False):
         """*layer*'s paint (*marks*, guides left out) as its image in picture
         coordinates: (image, rect, k). Kept; new marks go onto it, undo takes
-        a kept step or lays it again (see _lay_marks)."""
+        a kept step or lays it again (see _lay_marks). *ahead_ok*: the caller
+        draws the layer's texture on the card (the GPU canvas): where that is
+        ahead of the image by strokes just drawn, the image as it is will do."""
+        if getattr(layer, 'card_ahead', None):
+            kept0 = layer.raster if (layer.raster or {}).get('canvas') else None
+            if (ahead_ok and kept0 is not None and not self._sel_hidden
+                    and self._card_same(layer, kept0, marks)):
+                return kept0['image'], kept0['rect'], kept0['k']
+            self._card_catch_up(layer, kept0, marks)
+        else:
+            self.__dict__.pop('_card_laid', None)
+        carded = self.__dict__.pop('_card_laid', None)
         hidden = self._sel_hidden
         if hidden:
             marks = [(kind, m) for kind, m in marks if id(m) not in hidden]
@@ -2175,6 +2414,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         key_before = kept['image'].cacheKey() if kept is not None else None
         self.__dict__.pop('_undo_boxes', None)
         if (kept is not None and kept['key'] == key and len(marks) < kept['count']
+                and (self._keep_redo(layer, kept, marks, key) or True)
                 and self._undo_patches(layer, kept, marks)):
             # Undo: the patches the last marks covered, put back - not the
             # whole image laid again (2 s with a few hundred strokes).
@@ -2199,7 +2439,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                         self._paint_layer_fill(paper, layer, view)
                         paper.end()
         laid_from = done
-        if done < len(marks):
+        if done < len(marks) and not self._redo_blit(image, marks, done, key):
             self.__dict__.pop('_refine_wanted', None)
             with self._laying_canvas(k):
                 self._lay_marks(layer, image, marks, done, view, key)
@@ -2208,11 +2448,16 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             rects = list(self.__dict__.pop('_undo_boxes', None) or [])
             if laid_from < len(marks):
                 rects.append(self._marks_canvas_box(marks[laid_from:], rect, k, image))
-            self._canvas_note(image, rects, key_before)
+            # (🎮 the strokes laid now are on the card's copy already - _card_lay)
+            on_card = (carded is not None and carded[0] == (key_before >> 32) and not rects[:-1]
+                       and len(marks) - laid_from == carded[1])
+            self._canvas_note(image, rects, key_before, skip='canvas' if on_card else None)
+            self._height_on_card = on_card
         layer.raster = {'canvas': True, 'key': key, 'image': image, 'count': len(marks),
                         'last': marks[-1][1] if marks else None, 'rect': rect, 'k': k}
         if layer.impasto:
             self._update_height(layer, marks, rect, k, key, image)      # ⛰ its thickness, alongside
+        self._height_on_card = False
         self._queue_refines(layer, key)
         return image, rect, k
 
@@ -2243,6 +2488,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         painter.drawImage(QPointF(render[2]), render[1])
         painter.restore()
         mark.render = None          # it is in the layer now: its screen picture not needed
+        # (... but for its relief, on an impasto layer: _lay_height_render takes it from here)
+        self._relief_render = (mark, render)
         scale_render = math.sqrt(abs(render[0].determinant()))
         scale_view = math.sqrt(abs(view.determinant()))
         exact = (abs(burn.m12()) < 1e-6 and abs(burn.m21()) < 1e-6
@@ -2361,6 +2608,107 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
     _PATCHES_KEPT = 80                  # undo patches per layer ...
     _PATCHES_BYTES = 400 << 20          # ... and at most this much memory for all layers
 
+    # -- ↷ redo: the pixels undo took, kept - put back, not laid again --------
+    #
+    # Undo puts back the patch a mark covered; what it takes away (the mark's
+    # own pixels there) is kept beside it, so redo lays them back with one
+    # copy. Laid again from its stamps instead, a redo was the whole stroke
+    # worked out on the CPU and drawn once more: 55-170 ms, with its relief.
+
+    _REDO_KEPT = 16
+
+    @staticmethod
+    def _redo_sig(mark):
+        """What *mark* holds, by identity: the pixels undo kept are only ever
+        put back for the very mark they were taken from, unchanged. (A stroke
+        on a wet canvas is taken off its layer and put back when its paint has
+        run or bled - the same mark, now with that paint: its kept pixels were
+        the stroke before it, and put back they left the layer without the
+        stroke at all. Every stroke but a layer's first was lost so.)"""
+        try:
+            if isinstance(mark, dict):
+                return tuple(sorted((str(k), id(v)) for k, v in mark.items()))
+            names = [n for n in getattr(type(mark), '__slots__', ()) if n not in ('render', 'pending')]
+            return (len(mark) if hasattr(mark, '__len__') else 0,) + tuple(id(getattr(mark, n, None)) for n in names)
+        except Exception:
+            return object()         # (never equal: laid again)
+
+    def _redo_forget(self, mark):
+        """*mark* is about to change: what undo kept of it is not it any more."""
+        for name in ('_redo_pixels', '_redo_heights'):
+            store = self.__dict__.get(name)
+            if store:
+                store.pop(id(mark), None)
+
+    def _keep_redo(self, layer, kept, marks, key):
+        """Before undo takes the last mark off *kept* (a layer image): its
+        pixels there, for redo."""
+        try:
+            last = kept.get('last')
+            if kept['count'] != len(marks) + 1 or last is None:
+                return
+            patch = next((pt for pt in reversed(getattr(layer, 'canvas_patches', None) or [])
+                          if pt['key'] == key and pt['count'] == len(marks)), None)
+            if patch is None:
+                return
+            store = self.__dict__.setdefault('_redo_pixels', {})
+            while len(store) >= self._REDO_KEPT:
+                store.pop(next(iter(store)))
+            store[id(last)] = (last, key, QRect(patch['box']), kept['image'].copy(patch['box']),
+                               mark_transform.EDITS, self._redo_sig(last))
+        except Exception as e:
+            print(f"↷ redo's pixels not kept: {e!r}")
+
+    def _redo_blit(self, image, marks, done, key):
+        """marks[done:] is one mark whose pixels undo kept: put back. True when done."""
+        store = self.__dict__.get('_redo_pixels')
+        if not store or len(marks) - done != 1:
+            return False
+        mark = marks[-1][1]
+        entry = store.pop(id(mark), None)
+        if (entry is None or entry[0] is not mark or entry[1] != key or entry[4] != mark_transform.EDITS
+                or entry[5] != self._redo_sig(mark) or not image.rect().contains(entry[2])):
+            return False
+        p = QPainter(image)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.drawImage(entry[2].topLeft(), entry[3])
+        p.end()
+        return True
+
+    def _keep_redo_height(self, hm, marks, key):
+        """As _keep_redo, for an impasto layer's thickness map."""
+        try:
+            n = len(marks)
+            last = hm.get('last')
+            if hm['count'] != n + 1 or last is None:
+                return
+            patch = next((pt for pt in reversed(hm.get('patches') or []) if pt['count'] == n), None)
+            if patch is None:
+                return
+            store = self.__dict__.setdefault('_redo_heights', {})
+            while len(store) >= self._REDO_KEPT:
+                store.pop(next(iter(store)))
+            store[id(last)] = (last, key, QRect(patch['box']), hm['image'].copy(patch['box']),
+                               mark_transform.EDITS, hm['image'].size(), self._redo_sig(last))
+        except Exception as e:
+            print(f"↷ redo's relief not kept: {e!r}")
+
+    def _redo_height_blit(self, img, marks, done, key):
+        store = self.__dict__.get('_redo_heights')
+        if not store or len(marks) - done != 1:
+            return False
+        mark = marks[-1][1]
+        entry = store.pop(id(mark), None)
+        if (entry is None or entry[0] is not mark or entry[1] != key or entry[4] != mark_transform.EDITS
+                or entry[5] != img.size() or entry[6] != self._redo_sig(mark)
+                or not img.rect().contains(entry[2])):
+            return False
+        p = QPainter(img)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.drawImage(entry[2].topLeft(), entry[3])
+        p.end()
+        return True
+
     def _keep_patch(self, layer, key, kept, marks, done, rect, k, image):
         """Before marks[done:] go onto *image*: the part of it they will
         cover, kept, so undo puts that back (as a paint program does)."""
@@ -2401,7 +2749,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                      area.width() * k, area.height() * k).toAlignedRect().adjusted(-4, -4, 4, 4)
         return box.intersected(image.rect())
 
-    def _canvas_note(self, image, rects, before):
+    def _canvas_note(self, image, rects, before, skip=None):
         """🎮 *image* (a layer's own) changed in *rects* since cacheKey
         *before*: its texture on the graphics card gets just those (see
         GpuView._layer_texture). A change not noted breaks the chain of
@@ -2411,12 +2759,16 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         # shape or gradient tool on) took the changes up into its copy and
         # marked them done - the canvas's copy stayed without them: gradients
         # gone on going back to the brush, back a stroke's box at a time.
-        for notes in (self.__dict__.get('_canvas_notes') or {}).values():
+        # *skip*: the GPU window ('canvas') whose copy has these changes already
+        # (a stroke laid into it on the card - _card_lay): nothing to send it.
+        for target, notes in (self.__dict__.get('_canvas_notes') or {}).items():
             entry = notes.get(image.cacheKey() >> 32)
             if entry is None:
                 continue            # not on that card yet: it goes up whole
             if entry.get('key') != before:
                 entry['all'] = True
+            elif target == skip:
+                pass
             else:
                 entry['rects'] = list(entry.get('rects') or []) + [QRect(r) for r in rects if not r.isEmpty()]
                 if len(entry['rects']) > 64:
@@ -2488,20 +2840,143 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         # ⛰ pressed harder, more paint: the pen's pressure where the stamp
         # keeps it (bristles), else what it made of the size (Pressure: size)
         # - a stroke of one size throughout counts as pressed evenly
-        sizes = [s[2] for s in stamps]
-        biggest = max(sizes) if sizes else 0.0
-        by_size = biggest > 0.0 and min(sizes) < biggest * 0.95
-        for i, s in enumerate(stamps):
-            load = 1.0 - self._HEIGHT_DRY * (i / max(1, n - 1)) ** 1.2
-            if len(s) > 6 and isinstance(s[6], (int, float)):
-                press = max(0.0, min(1.0, float(s[6])))
-            elif by_size:
-                press = s[2] / biggest
+        f = self._HEIGHT_STROKE * self._height_factor(stamps)
+        return [(s[0], s[1], s[2], s[3], s[4] * f, 0xFFFFFF) + tuple(s[6:]) for s in stamps]
+
+    def _height_factor(self, stamps):
+        """How thick a stroke's paint stands, as a share of _HEIGHT_STROKE: one
+        number for the stroke - its pressure (where the stamps keep it, else
+        what it made of the size) and the brush running dry along it, averaged.
+        One number, so the relief is the stroke's coverage times it - and the
+        picture of the stroke the graphics card already made at the pen-up
+        gives the relief (_lay_height_render) with nothing laid a second time.
+        (Stamp by stamp, as it was, the whole stroke was laid again for it:
+        60-80 ms of every pen-up on an impasto layer.)"""
+        n = len(stamps)
+        if not n:
+            return 1.0
+        import numpy as np
+        sizes = np.fromiter((s[2] for s in stamps), np.float64, n)
+        biggest = float(sizes.max())
+        by_size = biggest > 0.0 and float(sizes.min()) < biggest * 0.95
+        if len(stamps[0]) > 6 and all(len(s) > 6 and isinstance(s[6], (int, float)) for s in (stamps[0], stamps[-1])):
+            try:
+                press = np.clip(np.fromiter((s[6] for s in stamps), np.float64, n), 0.0, 1.0)
+            except (TypeError, ValueError, IndexError):
+                press = None        # (not every stamp keeps a number there: one by one, below)
+        else:
+            press = None
+        if press is None:
+            press = np.array([max(0.0, min(1.0, float(s[6]))) if len(s) > 6 and isinstance(s[6], (int, float))
+                              else (s[2] / biggest if by_size else 1.0) for s in stamps], np.float64)
+        load = 1.0 - self._HEIGHT_DRY * (np.arange(n) / max(1, n - 1)) ** 1.2
+        return float((load * (1.0 - self._HEIGHT_PRESS * (1.0 - press))).mean())
+
+    def _lay_height_render(self, painter, mark, tview, stamps=None, knife=False, coat=None):
+        """⛰ A stroke's thickness from the picture of it made at the pen-up
+        (its coverage, times _height_factor): levelled out of the map under
+        it, then laid over - as _lay_height_once, without the stroke laid
+        again. False when there is no such picture (a stroke from a project,
+        an undo's rebuild: _lay_height_once)."""
+        kept = self.__dict__.get('_relief_render')
+        if kept is None or kept[0] is not mark:
+            return False
+        self._relief_render = None
+        try:
+            import numpy as np
+            to_screen, image, top_left = kept[1]
+            inv, ok = to_screen.inverted()
+            if not ok or image is None or image.isNull():
+                return False
+            if image.format() != QImage.Format_ARGB32_Premultiplied:
+                image = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            w, h = image.width(), image.height()
+            laid = mark.stamps if stamps is None else stamps
+            if not knife:
+                # a brush: its coverage times one thickness (_height_factor) - the
+                # picture itself drawn into the map's own pixels and made white, the
+                # thickness as the opacity it is laid at. (Its alpha taken out in
+                # numpy, multiplied, repeated to four channels and drawn from there
+                # went over every pixel of the stroke five times: 17 ms of a wide
+                # stroke's pen-up.)
+                # (*coat*: a thin coat of that thickness instead, nothing levelled - History)
+                f = coat if coat is not None else self._HEIGHT_STROKE * self._height_factor(laid)
+                device = painter.device()
+                world = painter.worldTransform()
+                to_map = QTransform.fromTranslate(top_left.x(), top_left.y()) * inv * tview * world
+                box = to_map.mapRect(QRectF(0, 0, w, h)).toAlignedRect().adjusted(-1, -1, 1, 1).intersected(
+                    QRect(0, 0, device.width(), device.height()))
+                if box.isEmpty():
+                    return True
+                scratch = QImage(box.size(), QImage.Format_ARGB32_Premultiplied)
+                scratch.fill(Qt.transparent)
+                sp = QPainter(scratch)
+                sp.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                sp.setTransform(to_map * QTransform.fromTranslate(-box.x(), -box.y()))
+                sp.drawImage(0, 0, image)
+                sp.resetTransform()
+                sp.setCompositionMode(QPainter.CompositionMode_SourceIn)
+                sp.fillRect(scratch.rect(), QColor(255, 255, 255))
+                sp.end()
+                painter.save()
+                painter.resetTransform()
+                if coat is None:
+                    painter.setCompositionMode(QPainter.CompositionMode_DestinationOut)
+                    painter.setOpacity(min(1.0, f * self._HEIGHT_LEVEL / self._HEIGHT_STROKE))
+                    painter.drawImage(box.topLeft(), scratch)
+                    painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+                painter.setOpacity(min(1.0, f))
+                painter.drawImage(box.topLeft(), scratch)
+                painter.restore()
+                return True
+            a = np.frombuffer(image.constBits(), np.uint8, count=image.bytesPerLine() * h)
+            a = a.reshape(h, image.bytesPerLine())[:, 3:w * 4:4].astype(np.float32)
+            if knife:
+                # 🔪 a knife's paint: piled along the blade's edges and where it set
+                # down and lifted, the middle scraped low (as KNIFE_RELIEF's profile:
+                # 0.22 of the ridges' height) - from the stroke's own picture: how far
+                # inside the stroke a point is, by its coverage blurred a tenth of the
+                # blade wide. (Its stamps laid again with the relief tip: 220-250 ms
+                # of every pen-up.)
+                import cv2
+                size_px = max((st[2] for st in laid), default=8.0) * math.sqrt(abs(to_screen.determinant()))
+                sigma = max(1.5, 0.10 * size_px)
+                inside = cv2.GaussianBlur(a, (0, 0), sigma) / 255.0
+                ridge = np.clip((1.0 - inside) / 0.42, 0.0, 1.0)
+                f = min(1.0, self._HEIGHT_STROKE * self._KNIFE_THICK)
+                t = np.clip(np.rint(a * f * (0.22 + 0.78 * ridge)), 0, 255).astype(np.uint8)
             else:
-                press = 1.0
-            load *= 1.0 - self._HEIGHT_PRESS * (1.0 - press)
-            out.append((s[0], s[1], s[2], s[3], s[4] * self._HEIGHT_STROKE * load, 0xFFFFFF) + tuple(s[6:]))
-        return out
+                f = self._HEIGHT_STROKE * self._height_factor(laid)
+                t = np.clip(np.rint(a * f), 0, 255).astype(np.uint8)
+            src = np.repeat(t[:, :, None], 4, axis=2)          # white, premultiplied: its alpha in all four
+            thick = QImage(src.data, w, h, w * 4, QImage.Format_ARGB32_Premultiplied)
+            device = painter.device()
+            world = painter.worldTransform()
+            to_map = QTransform.fromTranslate(top_left.x(), top_left.y()) * inv * tview * world
+            box = to_map.mapRect(QRectF(0, 0, w, h)).toAlignedRect().adjusted(-1, -1, 1, 1).intersected(
+                QRect(0, 0, device.width(), device.height()))
+            if box.isEmpty():
+                return True
+            scratch = QImage(box.size(), QImage.Format_RGBA64_Premultiplied)
+            scratch.fill(Qt.transparent)
+            sp = QPainter(scratch)
+            sp.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            sp.setTransform(to_map * QTransform.fromTranslate(-box.x(), -box.y()))
+            sp.drawImage(0, 0, thick)
+            sp.end()
+            painter.save()
+            painter.resetTransform()
+            painter.setCompositionMode(QPainter.CompositionMode_DestinationOut)
+            painter.setOpacity(min(1.0, self._HEIGHT_LEVEL / self._HEIGHT_STROKE))
+            painter.drawImage(box.topLeft(), scratch)
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            painter.setOpacity(1.0)
+            painter.drawImage(box.topLeft(), scratch)
+            painter.restore()
+            return True
+        except Exception as e:
+            print(f"⛰ relief from the stroke's picture failed, laid again: {e!r}")
+            return False
 
     def _lay_height_once(self, painter, texture, stamps, tview, canvas_width, canvas_height, flat):
         """⛰ A textured stroke's thickness (*stamps*, see _height_stamps) laid
@@ -2569,6 +3044,18 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             if kind == 'erase' or (kind == 'free_stroke' and getattr(mark, 'erase', False)):
                 self._paint_layer_marks(painter, [(kind, mark)], *view)      # takes thickness away too
                 continue
+            flowed = getattr(mark, 'flow', None) if kind == 'free_stroke' else None
+            if flowed is not None:
+                # 🌊 paint that ran on a wet canvas: still running, it lies flat (wet
+                # paint has no relief yet); dried, its relief is where it ended up -
+                # its coverage there, at the stroke's thickness. (Its stamps laid
+                # for it instead - twice: at the pen-up, and again when it dried -
+                # put relief where the paint no longer was, 100-500 ms each time.)
+                if flowed.get('image') is not None:
+                    self._lay_height_coat(painter, kind, mark, view, tview, mark_transform,
+                                          self._HEIGHT_STROKE * self._height_factor(getattr(mark, 'stamps', None) or []),
+                                          level=True)
+                continue
             if (kind == 'free_stroke' and getattr(mark, 'stamps', None) and not getattr(mark, 'clip', None)
                     and getattr(mark, 'history', None) is None):
                 texture = brushes.load_texture(mark.texture)
@@ -2583,6 +3070,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                     # Levelling goes with the thickness (a light, thin touch
                     # levels less), _HEIGHT_LEVEL / _HEIGHT_STROKE where full.
                     knife = getattr(mark, 'texture', '') == brushes.KNIFE
+                    if self._lay_height_render(painter, mark, tview, knife=knife):
+                        continue        # (from the picture of it the card made: nothing laid again)
                     if knife:
                         # 🔪 the knife's paint: ridges along both sides, the middle scraped low
                         texture = brushes.load_texture(brushes.KNIFE_RELIEF) or texture
@@ -2607,6 +3096,10 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 # mark was since (its corners then -> now)
                 texture = brushes.load_texture(relief.get('fill_tip'))
                 moved = self._corners_moved(relief.get('corners'), mark.get('corners'))
+                if (texture is not None and moved is not None
+                        and self._lay_height_render(painter, mark, tview, stamps=relief['stamps'],
+                                                    knife=relief.get('fill_tip') == brushes.KNIFE)):
+                    continue            # (from the stroke's own picture: nothing laid again)
                 if texture is not None and moved is not None:
                     knife = relief.get('fill_tip') == brushes.KNIFE
                     if knife:
@@ -2616,33 +3109,50 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                                              canvas_height, relief.get('flat', False)):
                         continue
             # anything else: its coverage, as a thin coat
-            b = mark_transform.bounds([(kind, mark)])
-            if b.isEmpty():
+            if (kind == 'free_stroke' and getattr(mark, 'history', None) is not None
+                    and getattr(mark, 'stamps', None) and not getattr(mark, 'clip', None)
+                    and self._lay_height_render(painter, mark, tview, coat=self._HEIGHT_COAT)):
+                # a History stroke just drawn: from the picture of it the card made (its
+                # coverage laid again for the coat was the whole stroke by the CPU: 1.8 s)
                 continue
-            width = 0.0
-            if isinstance(mark, dict):
-                width = float(mark.get('pic_width') or mark.get('thickness') or 0)
-            else:
-                width = float(getattr(mark, 'pic_width', None) or getattr(mark, 'thickness', 0) or 0)
-            b = b.adjusted(-width, -width, width, width)
-            box = tview.mapRect(b).toAlignedRect().adjusted(-4, -4, 4, 4).intersected(
-                QRect(0, 0, canvas_width, canvas_height))
-            if box.isEmpty():
-                continue
-            scratch = QImage(box.size(), QImage.Format_ARGB32_Premultiplied)
-            scratch.fill(Qt.transparent)
-            sp = QPainter(scratch)
-            sp.translate(-box.x(), -box.y())
-            self._paint_layer_marks(sp, [(kind, mark)], *view)
-            sp.end()
-            tint = QPainter(scratch)
-            tint.setCompositionMode(QPainter.CompositionMode_SourceIn)
-            tint.fillRect(scratch.rect(), QColor(255, 255, 255))
-            tint.end()
-            painter.save()
-            painter.setOpacity(self._HEIGHT_COAT)
+            self._lay_height_coat(painter, kind, mark, view, tview, mark_transform, self._HEIGHT_COAT)
+
+    def _lay_height_coat(self, painter, kind, mark, view, tview, mark_transform, thick, level=False):
+        """⛰ A mark's coverage as relief *thick* high. *level*: what is under it
+        levelled first, as a brush stroke's paint does."""
+        canvas_width, canvas_height = view[0], view[1]
+        b = mark_transform.bounds([(kind, mark)])
+        if b.isEmpty():
+            return
+        width = 0.0
+        if isinstance(mark, dict):
+            width = float(mark.get('pic_width') or mark.get('thickness') or 0)
+        else:
+            width = float(getattr(mark, 'pic_width', None) or getattr(mark, 'thickness', 0) or 0)
+        b = b.adjusted(-width, -width, width, width)
+        box = tview.mapRect(b).toAlignedRect().adjusted(-4, -4, 4, 4).intersected(
+            QRect(0, 0, canvas_width, canvas_height))
+        if box.isEmpty():
+            return
+        scratch = QImage(box.size(), QImage.Format_ARGB32_Premultiplied)
+        scratch.fill(Qt.transparent)
+        sp = QPainter(scratch)
+        sp.translate(-box.x(), -box.y())
+        self._paint_layer_marks(sp, [(kind, mark)], *view)
+        sp.end()
+        tint = QPainter(scratch)
+        tint.setCompositionMode(QPainter.CompositionMode_SourceIn)
+        tint.fillRect(scratch.rect(), QColor(255, 255, 255))
+        tint.end()
+        painter.save()
+        if level:
+            painter.setCompositionMode(QPainter.CompositionMode_DestinationOut)
+            painter.setOpacity(min(1.0, thick * self._HEIGHT_LEVEL / self._HEIGHT_STROKE))
             painter.drawImage(box.topLeft(), scratch)
-            painter.restore()
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        painter.setOpacity(min(1.0, thick))
+        painter.drawImage(box.topLeft(), scratch)
+        painter.restore()
 
     _BUSY_AFTER = 0.25          # s: work longer than this shows its progress
     _BUSY_EVERY = 0.05          # s: the bar drawn at most this often
@@ -2733,8 +3243,11 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         serial = canvas.cacheKey() >> 32
         k = k * self._HEIGHT_SCALE
         want = QSize(max(1, math.ceil(rect.width() * k)), max(1, math.ceil(rect.height() * k)))
-        if hm is not None and hm['count'] > n and self._height_undo(layer, marks, key, canvas):
-            return                          # undo: its patches put back
+        if hm is not None and hm['count'] > n:
+            if hm['key'] == key:
+                self._keep_redo_height(hm, marks, key)
+            if self._height_undo(layer, marks, key, canvas):
+                return                      # undo: its patches put back
         box = None
         if (hm is not None and hm['key'] == key and hm['canvas'] == serial
                 and hm['image'].size() == want and hm['count'] <= n
@@ -2770,12 +3283,13 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             img.fill(Qt.transparent)
             done, dirty, patches, packed = 0, None, [], None
         view = self._canvas_view(rect, k)
-        with self._laying_canvas(k):
-            p = QPainter(img)
-            p.setRenderHint(QPainter.Antialiasing, True)
-            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-            self._paint_height_marks(p, marks[done:], view)
-            p.end()
+        if not self._redo_height_blit(img, marks, done, key):
+            with self._laying_canvas(k):
+                p = QPainter(img)
+                p.setRenderHint(QPainter.Antialiasing, True)
+                p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                self._paint_height_marks(p, marks[done:], view)
+                p.end()
         layer.height_map = {'key': key, 'canvas': serial, 'image': img, 'count': n,
                             'last': marks[-1][1] if marks else None, 'dirty': dirty,
                             'serial': (hm['serial'] + 1) if hm is not None else 1,
@@ -2854,9 +3368,10 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             boxes = None
         before = packed.cacheKey()
         w, h = img.width(), img.height()
-        src_line = img.bytesPerLine() // 2
-        src = np.frombuffer(img.constBits(), np.uint16, count=src_line * h).reshape(h, src_line)[:, :w * 4]
-        src = src.reshape(h, w, 4)[:, :, 3]
+        # (the thickness is the map's alpha, 16 bits: its two bytes read as they
+        # lie in memory - low, high - not shifted and masked out of a copy)
+        src = np.frombuffer(img.constBits(), np.uint8, count=img.bytesPerLine() * h).reshape(
+            h, img.bytesPerLine())[:, :w * 8].reshape(h, w, 8)
         dst = np.frombuffer(packed.bits(), np.uint8, count=packed.bytesPerLine() * h).reshape(
             h, packed.bytesPerLine())[:, :w * 4].reshape(h, w, 4)
         areas = [QRect(0, 0, w, h)] if boxes is None else [b.intersected(QRect(0, 0, w, h)) for b in boxes]
@@ -2865,12 +3380,13 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 continue
             s = src[b.y():b.bottom() + 1, b.x():b.right() + 1]
             d = dst[b.y():b.bottom() + 1, b.x():b.right() + 1]
-            d[:, :, 2] = (s >> 8).astype(np.uint8)      # R: high byte
-            d[:, :, 1] = (s & 0xFF).astype(np.uint8)    # G: low byte
+            d[:, :, 2] = s[:, :, 7]         # R: high byte
+            d[:, :, 1] = s[:, :, 6]         # G: low byte
             d[:, :, 0] = 0
             d[:, :, 3] = 255
         hm['packed'] = packed
-        self._canvas_note(packed, [] if boxes is None else areas, before)
+        self._canvas_note(packed, [] if boxes is None else areas, before,
+                          skip='canvas' if (boxes is not None and self.__dict__.get('_height_on_card')) else None)
         if boxes is None:
             # a new image, or all of it: its texture goes up whole
             for notes in (self.__dict__.get('_canvas_notes') or {}).values():
@@ -3268,12 +3784,20 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                         line_(painter, mark.get('color') or self.line_color)
 
             elif kind == 'free_stroke':
+                flowed = getattr(mark, 'flow', None)
+                if flowed is not None:
+                    # 🌊 its paint where it ran (or nothing yet: the card shows it flowing)
+                    if flowed.get('image') is not None:
+                        self._paint_snapshot(painter, flowed, to_display, unrot_w, unrot_h)
+                    continue
                 if getattr(mark, 'stamps', None) and getattr(mark, 'halo', None):
                     # 💦 its bleed into the wet canvas, under it
                     self._paint_snapshot(painter, mark.halo, to_display, unrot_w, unrot_h)
                 if getattr(mark, 'stamps', None):
                     view = self._picture_to_display(to_display, unrot_w, unrot_h)
                     render = getattr(mark, 'render', None)
+                    if render is None and getattr(mark, 'pending', None) is not None:
+                        render = self._card_render(mark)        # 🎮 kept on the card until now
                     on_screen = painter.worldTransform().isIdentity() and not self._exporting
                     shift = _shift_between(render[0], view) if render is not None and on_screen else None
                     if shift is not None:
@@ -3281,6 +3805,11 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                         # same pixels, at most moved (a pan) - no laying it all
                         # again. Just drawn, it is the live render itself.
                         painter.drawImage(render[2] + shift, render[1])
+                        if self._canvas_k is not None:
+                            # (into a layer's image: its relief from this picture too -
+                            # _lay_height_render; without it every hair / rake / soft /
+                            # ink stroke was laid a second time for it, 100-270 ms)
+                            self._relief_render = (mark, render)
                         continue
                     if (render is not None and on_screen and self._canvas_k is not None
                             # (🧽 an erase stroke from the GPU brush too: its rub
@@ -4645,6 +5174,15 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         self._chip_hook = _ResizeHook(self._place_layer_chip, self.statusBar())
         self.statusBar().installEventFilter(self._chip_hook)
 
+        # 💼 the project file being worked on, with its folder (click: the folder
+        # opens) - to find it again after a save; hidden while there is no project
+        self.project_label = QLabel()
+        self.project_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        self.project_label.setOpenExternalLinks(False)
+        self.project_label.linkActivated.connect(self.open_in_explorer)
+        self.project_label.hide()
+        self.statusBar().addPermanentWidget(self.project_label)
+
         self.path_label = QLabel()
 
         self.statusBar().addPermanentWidget(self.path_label)
@@ -4767,6 +5305,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         # Essential application shortcuts
         self.ctrl_o_shortcut = QShortcut("Ctrl+O", self)
         self.ctrl_o_shortcut.activated.connect(self.choose_folder)
+        self.recent_shortcut = QShortcut("Ctrl+Shift+O", self)
+        self.recent_shortcut.activated.connect(self.show_recent_folders)
         
         # 💼 Ova projects: the painting saved to carry on with later
         self.ctrl_s_shortcut = QShortcut("Ctrl+S", self)
@@ -4914,6 +5454,9 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         # 🎭 Colour mask on / off
         self.w_shortcut = QShortcut("W", self)
         self.w_shortcut.activated.connect(lambda: self.mask_tool_btn.toggle())
+        # the paint past the canvas's edges hidden / shown (see paint_canvas_mask)
+        self.canvas_mask_shortcut = QShortcut("Ctrl+Shift+M", self)
+        self.canvas_mask_shortcut.activated.connect(self.toggle_canvas_mask)
         self.ctrl_a_shortcut = QShortcut("Ctrl+A", self)
         self.ctrl_a_shortcut.activated.connect(self.select_all_marks)
         # 🖌 B picks up the brush, as a click on it does - the Brush panel with
@@ -5006,7 +5549,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         self._add_section_divider = add_section_divider
 
         # ── SECTION: File ──
-        self.open_btn = open_btn = QToolButton(); open_btn.setText("📁"); open_btn.setToolTip("Open Folder"); open_btn.setFixedSize(24,24); open_btn.clicked.connect(self.choose_folder); toolbar.addWidget(open_btn)
+        self.open_btn = open_btn = QToolButton(); open_btn.setText("📁"); open_btn.setToolTip("Open Folder"); open_btn.setFixedSize(24,24); open_btn.clicked.connect(self.choose_folder); open_btn.setContextMenuPolicy(Qt.CustomContextMenu); open_btn.customContextMenuRequested.connect(lambda _pos: self.show_recent_folders()); toolbar.addWidget(open_btn)
+        self.recent_btn = recent_btn = QToolButton(); recent_btn.setText("📂"); recent_btn.setToolTip("Recent: the Ova projects saved or opened lately, then the folders opened lately, newest first - click one to open it again (Ctrl+Shift+O; also a right-click on 📁)"); recent_btn.setFixedSize(24,24); recent_btn.clicked.connect(self.show_recent_folders); toolbar.addWidget(recent_btn)
         add_spacer(2)
         self.add_mode_btn = QToolButton(); self.add_mode_btn.setText("➕"); self.add_mode_btn.setToolTip("Add mode: opening or dropping a folder or files adds them to the current list instead of replacing it\n(hold Ctrl while dropping or clicking 📁 to add just once)"); self.add_mode_btn.setCheckable(True); self.add_mode_btn.setFixedSize(24,24); self.add_mode_btn.toggled.connect(self.toggle_add_mode); toolbar.addWidget(self.add_mode_btn)
         add_spacer(2)
@@ -5081,7 +5625,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         toolbar.addWidget(self.real_paint_btn)
         add_spacer(2)
         # Matches the brush range: erasing a 400px stroke with a 30px eraser is hopeless.
-        self.eraser_size_spin = QSpinBox(); self.eraser_size_spin.setRange(1,400); self.eraser_size_spin.setValue(self.eraser_size); self.eraser_size_spin.setSuffix("px"); self.eraser_size_spin.setStyleSheet(self._SPIN_NO_ARROWS); self.eraser_size_spin.setAlignment(Qt.AlignCenter); self.eraser_size_spin.setFixedHeight(24); self.eraser_size_spin.setFixedWidth(58); self.eraser_size_spin.setToolTip("Eraser size (1-400px)"); self.eraser_size_spin.valueChanged.connect(self.update_eraser_size); toolbar.addWidget(self.eraser_size_spin)
+        self.eraser_size_spin = QSpinBox(); self.eraser_size_spin.setRange(1,1000); self.eraser_size_spin.setValue(self.eraser_size); self.eraser_size_spin.setSuffix("px"); self.eraser_size_spin.setStyleSheet(self._SPIN_NO_ARROWS); self.eraser_size_spin.setAlignment(Qt.AlignCenter); self.eraser_size_spin.setFixedHeight(24); self.eraser_size_spin.setFixedWidth(58); self.eraser_size_spin.setToolTip("Eraser size (1-1000px)"); self.eraser_size_spin.valueChanged.connect(self.update_eraser_size); toolbar.addWidget(self.eraser_size_spin)
         add_spacer(2)
         self.undo_line_btn = QToolButton(); self.undo_line_btn.setText("↶"); self.undo_line_btn.setToolTip("Undo Last Line"); self.undo_line_btn.setFixedSize(24,24); self.undo_line_btn.clicked.connect(self.undo_last_line); toolbar.addWidget(self.undo_line_btn)
         self.redo_line_btn = QToolButton(); self.redo_line_btn.setText("↷"); self.redo_line_btn.setToolTip("Redo: put back what Undo took (Ctrl+Y / Ctrl+Shift+Z)"); self.redo_line_btn.setFixedSize(24,24); self.redo_line_btn.clicked.connect(self.redo_last_line); toolbar.addWidget(self.redo_line_btn)
@@ -5174,6 +5718,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         self._jitter_knob = JitterKnob()
         self._jitter_knob.value_source = self._jitter_amount
         self._jitter_knob.colour_source = lambda: self.line_color
+        self._jitter_knob.on_source = lambda: self.brush_settings.get('jitter_on', True)
+        self._jitter_knob.clicked.connect(self.toggle_colour_jitter)
         self._jitter_knob.started.connect(self._on_jitter_knob_start)
         self._jitter_knob.scrubbed.connect(self._on_jitter_knob)
         _bs.addWidget(self._jitter_knob)
@@ -6372,6 +6918,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         total = len(self._all_items)
         folder_name = os.path.basename(self.folder) if self.folder else ""
         project = getattr(self, '_project_path', None)
+        self._show_project_path(
+            project if project and self.current_image == getattr(self, '_project_picture', None) else None)
         if project and self.current_image == getattr(self, '_project_picture', None):
             dirty = " •" if self.project_unsaved() else ""
             self.setWindowTitle(f"Ova Viewer - 💼 {os.path.basename(project)}{dirty}")
@@ -6380,6 +6928,28 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 f"Ova Viewer - {folder_name} ({count} of {total} files shown)")
         else:
             self.setWindowTitle(f"Ova Viewer - {folder_name} ({count} images found)")
+
+    def _show_project_path(self, path):
+        """💼 The status bar's project chip: the file's whole path (a long one
+        cut in the middle; all of it in the tooltip), a link that opens its folder."""
+        label = self.__dict__.get('project_label')
+        if label is None:
+            return
+        if not path:
+            if not label.isHidden():
+                label.hide()
+            return
+        full = os.path.abspath(path)
+        if full == label.property('shown_path') and not label.isHidden():
+            return
+        shown = full if len(full) <= 70 else full[:30] + "…" + full[-38:]
+        url = ('file:///' + full.replace("\\", "/")) if os.name == "nt" else 'file://' + full
+        import html
+        label.setText(f'<a href="{html.escape(url)}" style="color: #8fb7e0; text-decoration: none;">'
+                      f'💼 {html.escape(shown)}</a>')
+        label.setToolTip(f"{full}\nClick: open its folder")
+        label.setProperty('shown_path', full)
+        label.show()
 
     def update_image_info(self, img_path=None):
         if img_path is None or not os.path.exists(img_path):
@@ -6876,10 +7446,19 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         self._subtitle_starts = []
         self._subtitle_path = None
         self._current_subtitle_text = ""
+        self._vobsub_lang = None
         try:
             srt_path = find_subtitle_file(video_path)
             if srt_path:
-                cues = parse_srt(srt_path)
+                if srt_path.lower().endswith('.idx'):
+                    # VobSub: picture subtitles (the .sub beside the .idx), the
+                    # language last chosen if it has it (see vobsub.load)
+                    from random_image_viewer import vobsub
+                    cues, lang = vobsub.load(srt_path, str(self._settings.value("subtitle_language", "") or ""))
+                    if cues and lang:
+                        self._vobsub_lang = lang
+                else:
+                    cues = parse_srt(srt_path)
                 if cues:
                     self._subtitle_cues = cues
                     self._subtitle_starts = [c[0] for c in cues]
@@ -6971,9 +7550,30 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             self._current_subtitle_text = self._lookup_subtitle(player.position())
         self._redraw_video_subtitle()
 
+    def _choose_vobsub_language(self, name):
+        """📄 Another language of the VobSub beside the video: its pictures
+        read now (the bitmaps decoded as they are shown), the choice remembered
+        as the subtitle language."""
+        side = self._sidecar_subs[2] if self._sidecar_subs else None
+        if not side:
+            return
+        from random_image_viewer import vobsub
+        cues, lang = vobsub.load(side, name)
+        if not cues:
+            self.status.showMessage(f"{name}: no subtitles could be read from {os.path.basename(side)}", 4000)
+            return
+        self._vobsub_lang = lang
+        self._sidecar_subs = (cues, [c[0] for c in cues], side)
+        self._settings.setValue("subtitle_language", lang)
+        self._choose_sidecar_subtitle()
+
     def _subtitle_name(self):
         if self._subtitle_cues:
-            return os.path.basename(self._subtitle_path or '') or None
+            name = os.path.basename(self._subtitle_path or '') or None
+            lang = self.__dict__.get('_vobsub_lang')
+            if name and lang and name.lower().endswith('.idx'):
+                return f"{lang} ({name})"
+            return name
         if 0 <= self._embedded_sub < len(self._embedded_subs):
             return f"{self._embedded_subs[self._embedded_sub]} (built in)"
         return None
@@ -6982,7 +7582,13 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         if not hasattr(self, '_video_overlay'):
             return
         available = bool(self._subtitle_cues) or self._embedded_sub >= 0
-        choices = len(self._embedded_subs) + (1 if self._sidecar_subs else 0)
+        side = self._sidecar_subs[2] if self._sidecar_subs else None
+        if side and side.lower().endswith('.idx'):
+            from random_image_viewer import vobsub
+            side_choices = max(1, len(vobsub.tracks(side)))
+        else:
+            side_choices = 1 if side else 0
+        choices = len(self._embedded_subs) + side_choices
         self._video_overlay.update_subtitle_state(available, self._subtitles_enabled,
                                                   self._subtitle_name(), choices)
 
@@ -6993,8 +7599,22 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             return
         menu = QMenu(self)
         group = []
-        if self._sidecar_subs:
-            a = menu.addAction(f"📄 {os.path.basename(self._sidecar_subs[2])}")
+        side = self._sidecar_subs[2] if self._sidecar_subs else None
+        langs = []
+        if side and side.lower().endswith('.idx'):
+            from random_image_viewer import vobsub
+            langs = vobsub.tracks(side)
+        if side and len(langs) > 1:
+            # a VobSub with several languages: each its own entry
+            for code, name in langs:
+                a = menu.addAction(f"📄 {name} ({os.path.basename(side)})")
+                a.setCheckable(True)
+                a.setChecked(bool(self._subtitle_cues) and self.__dict__.get('_vobsub_lang') == name)
+                a.triggered.connect(lambda _c=False, n=name: (self._choose_vobsub_language(n),
+                                                              self.toggle_subtitles(True)))
+                group.append(a)
+        elif side:
+            a = menu.addAction(f"📄 {os.path.basename(side)}")
             a.setCheckable(True)
             a.setChecked(bool(self._subtitle_cues))
             a.triggered.connect(lambda: (self._choose_sidecar_subtitle(), self.toggle_subtitles(True)))
@@ -7034,6 +7654,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         text = self._current_subtitle_text if self._subtitles_enabled else ""
         if not text or pixmap is None or pixmap.isNull():
             return pixmap
+        if not isinstance(text, str):
+            return self._draw_subtitle_picture(pixmap, text)
         from PySide6.QtCore import QRect
         result = pixmap.copy()
         painter = QPainter(result)
@@ -7067,6 +7689,29 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                              Qt.AlignHCenter | Qt.TextWordWrap, text)
         painter.setPen(QColor(255, 255, 255))
         painter.drawText(text_rect, Qt.AlignHCenter | Qt.TextWordWrap, text)
+        painter.end()
+        return result
+
+    def _draw_subtitle_picture(self, pixmap, pic):
+        """A VobSub cue (vobsub.SubPicture) drawn where it belongs in the video:
+        its coordinates are the DVD frame's (pic.frame), laid over the video's
+        place in *pixmap* (letterbox, zoom and pan as the frame)."""
+        image = pic.image
+        if image.isNull():
+            return pixmap
+        tx = self._compute_line_transform()
+        result = pixmap.copy()
+        dpr = result.devicePixelRatio() or 1.0
+        if tx:
+            vx, vy, vw, vh = tx['draw_x'], tx['draw_y'], tx['zoomed_width'], tx['zoomed_height']
+        else:
+            vx, vy, vw, vh = 0, 0, result.width() / dpr, result.height() / dpr
+        fw, fh = pic.frame
+        sx, sy = vw / max(1, fw), vh / max(1, fh)
+        target = QRectF(vx + pic.x * sx, vy + pic.y * sy, image.width() * sx, image.height() * sy)
+        painter = QPainter(result)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.drawImage(target, image)
         painter.end()
         return result
 
@@ -7815,12 +8460,12 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 # Cache the base pixmap
                 self._manage_cache(self.pixmap_cache, img_path, base_pixmap)
             
-            if self._studio_fx_picture_only():
+            if gpu_fx:
+                pixmap = self._studio_sheet(base_pixmap)
+            elif self._studio_fx_picture_only():
                 # ◧ The effects on the picture alone (their palettes and edges
                 # read only it), the canvas put beside it as it is.
                 pixmap = self._studio_sheet(self._effect_chain(base_pixmap))
-            elif gpu_fx:
-                pixmap = self._studio_sheet(base_pixmap)
             else:
                 pixmap = self._effect_chain(self._studio_sheet(base_pixmap))
 
@@ -8073,6 +8718,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         if not (self.lines_visible and self.image_visible and self._any_effect_on()
                 and not self._fx_projected()):
             return False
+        if self._fx_paint_over():
+            return False            # (the paint lies over them: see there)
         layers = [layer for layer in self.layers
                   if layer.visible and layer.effects and layer.has_content()]
         if not layers:
@@ -8126,7 +8773,12 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                     area = self._paint_bounds([(kind, mark)])
                     # (the mark itself kept with the answer: its id is not
                     # handed on to another while it is here)
-                    hit = known[id(mark)] = (mark, bool(not area.isEmpty() and area.intersects(rect)))
+                    inside = bool(not area.isEmpty() and area.intersects(rect))
+                    if inside and kind == 'free_stroke':
+                        exact = self._stroke_paint_box(mark)        # (its frame reaches in: does its paint?)
+                        if exact is not None:
+                            inside = bool(not exact.isEmpty() and exact.intersects(rect))
+                    hit = known[id(mark)] = (mark, inside)
                 if hit[1]:
                     out.append(mark)
         except Exception:
@@ -8134,9 +8786,53 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         layer._reach_marks = (key, out)
         return out
 
+    def _stroke_paint_box(self, mark):
+        """Where a brush stroke's paint really is (sheet coordinates), from the
+        picture of it kept at the pen-up (its .render) - or None when that is
+        not known. A mark's frame is generous (0.75 of the brush round every
+        stamp, for undo's patches): a wide brush on the Studio canvas near the
+        picture "reached" it with no paint there, and the picture's effects
+        patch was made again at that pen-up - all the paint laid on the CPU,
+        0.5-0.7 s with an impasto layer, the next stroke not shown until it
+        was over. Kept per stroke (it outlives the render)."""
+        boxes = self.__dict__.get('_stroke_boxes')
+        if boxes is None or len(boxes) > 20000:
+            boxes = self._stroke_boxes = {}
+        kept = boxes.get(id(mark))
+        if kept is not None and kept[0] is mark and kept[1] == mark_transform.EDITS:
+            return kept[2]
+        if getattr(mark, 'flow', None) or getattr(mark, 'halo', None):
+            return None                 # (its paint ran on past the stroke: the frame knows)
+        render = getattr(mark, 'render', None)
+        if not render:
+            return None
+        try:
+            import numpy as np
+            to_screen, image, top_left = render
+            to_picture, ok = to_screen.inverted()
+            if not ok or image is None or image.isNull():
+                return None
+            if image.format() not in (QImage.Format_ARGB32_Premultiplied, QImage.Format_ARGB32):
+                return None
+            a = np.frombuffer(image.constBits(), np.uint8, count=image.bytesPerLine() * image.height())
+            a = a.reshape(image.height(), image.bytesPerLine())[:, 3:image.width() * 4:4]
+            rows = np.flatnonzero(a.any(1))
+            if not len(rows):
+                box = QRectF()
+            else:
+                cols = np.flatnonzero(a.any(0))
+                box = to_picture.mapRect(QRectF(top_left.x() + int(cols[0]) - 1, top_left.y() + int(rows[0]) - 1,
+                                                int(cols[-1] - cols[0]) + 3, int(rows[-1] - rows[0]) + 3))
+        except Exception:
+            return None
+        boxes[id(mark)] = (mark, mark_transform.EDITS, box)
+        return box
+
     def _fx_paint_signature(self):
         """What is painted under the effects, as a key: effects that sample
         the picture (colour groups' palette) must sample the paint too."""
+        if self._fx_paint_over():
+            return ""       # (no paint under them: a stroke, an undo leave the effects' picture as it is)
         return "|".join(layer.signature() for layer in self.layers
                         if layer.visible and layer.effects)
 
@@ -8300,20 +8996,35 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         the value filter, groups, edges, form lines, iris, rules, grain)."""
         if not self._any_effect_on():
             return None
-        if ((self.lut_enabled and self.current_lut and self.lut_strength > 0)
-                or self.value_filter_enabled or self.color_groups_enabled or self.object_groups_enabled
+        if (self.color_groups_enabled or self.object_groups_enabled
                 or self.form_lines_enabled or self.edge_detection_enabled or self.iris_enabled
-                or self.toon_enabled or self.grain_enabled):
+                or self.toon_enabled):
             return None
+        values = bool(self.value_filter_enabled) and int(self.value_filter_opacity) > 0
+        if values and self.value_numbers:
+            return None         # (◑ the numbers on the areas: the plain way reads the whole picture)
+        grain = bool(self.grain_enabled) and int(self.grain_amount) > 0
+        lut = self.current_lut if (self.lut_enabled and self.current_lut and self.lut_strength > 0) else None
+        if lut is not None and not (2 <= int(lut.get('size') or 0) <= self._GPU_LUT_MAX):
+            return None         # (a huge cube: the plain way)
         curves = bool(self.curves_enabled) and int(self.curves_opacity) > 0
         key = (int(self.grayscale_value), self.contrast_value, self.gamma_value,
-               self._curves_signature() if curves else None, int(self.curves_opacity) if curves else None)
+               self._curves_signature() if curves else None, int(self.curves_opacity) if curves else None,
+               (lut['file_path'], int(self.lut_strength)) if lut is not None else None,
+               (self.value_filter_mode, int(self.value_levels), int(self.value_filter_opacity)) if values else None,
+               (self.grain_kind, int(self.grain_amount), int(self.grain_size), int(self.grain_colour),
+                int(self.grain_seed)) if grain else None)
         kept = self.__dict__.get('_gpu_fx_kept')
         if kept is not None and kept[0] == key:
             return kept[1]
         import numpy as np
         spec = {'key': key, 'gray': max(0.0, min(1.0, self.grayscale_value / 100.0)),
                 'table': None, 'curves': None, 'curves_opacity': 1.0}
+        if lut is not None:
+            spec['lut'] = self._gpu_lut_array(lut)
+            spec['lut_key'] = lut['file_path']
+            spec['lut_size'] = int(lut['size'])
+            spec['lut_strength'] = max(0.0, min(1.0, self.lut_strength / 100.0))
         if self.contrast_value != 50 or self.gamma_value != 0:
             spec['table'] = bytes(np.ascontiguousarray(self._contrast_gamma_table(), dtype=np.uint8))
         if curves:
@@ -8325,22 +9036,95 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             if not all(np.array_equal(row, identity) for row in rows):
                 spec['curves'] = bytes(np.stack(rows, axis=1).astype(np.uint8).tobytes())
                 spec['curves_opacity'] = max(0, min(100, int(self.curves_opacity))) / 100.0
-        if spec['gray'] <= 0.0 and spec['table'] is None and spec['curves'] is None:
+        if values:
+            n = max(2, min(10, int(self.value_levels)))
+            spec['values'] = {'mode': 0 if self.value_filter_mode == 'luma' else 1, 'n': n,
+                              'tones': [int(t) for t in self._value_tones(n, np)],
+                              'opacity': max(0, min(100, int(self.value_filter_opacity))) / 100.0}
+        if grain:
+            from random_image_viewer.drawing import noise
+            amount = max(0.0, min(1.0, int(self.grain_amount) / 100.0))
+            kind = self.grain_kind if self.grain_kind in noise.KINDS else 'film'
+            tile = noise.tile(kind, int(self.grain_size), int(self.grain_colour), int(self.grain_seed))
+            share = 0.002 + 0.15 * amount ** 1.6
+            spec['grain'] = {'kind': noise.KINDS.index(kind), 'tile': tile,
+                             'key': (kind, int(self.grain_size), int(self.grain_colour), int(self.grain_seed)),
+                             'scale': noise._STRENGTH.get(kind, 0.2) * amount * 255.0,
+                             'cut': math.sqrt(2.0) * noise._erfinv(1.0 - share),
+                             'k': max(0, min(100, int(self.grain_colour))) / 100.0}
+        if (spec['gray'] <= 0.0 and spec['table'] is None and spec['curves'] is None
+                and spec.get('lut') is None and not values and not grain):
             spec['noop'] = True
         self._gpu_fx_kept = (key, spec)
         return spec
 
+    _GPU_LUT_MAX = 65           # a cube up to this many steps an axis goes to the card (65^3 x 16 B = 4 MB)
+
+    def _gpu_lut_array(self, lut):
+        """*lut*'s cube as a float32 (N, N, N, 4) array, [b][g][r] - the .cube
+        order (r fastest) - for a 3D texture; kept per file."""
+        import numpy as np
+        kept = self.__dict__.setdefault('_gpu_lut_arrays', {})
+        arr = kept.get(lut['file_path'])
+        if arr is None:
+            n = int(lut['size'])
+            rgb = np.asarray(lut['data'], dtype=np.float32).reshape(n, n, n, 3)
+            arr = np.ones((n, n, n, 4), np.float32)
+            arr[..., :3] = rgb
+            if len(kept) > 4:
+                kept.clear()
+            kept[lut['file_path']] = arr
+        return arr
+
     def _gpu_fx_ok(self):
         """✨ Whether the GPU canvas runs the view's effects itself (see
-        _gpu_fx_spec): not for the frame the CPU reads, not in ◧ Studio (its
-        patch, _studio_fx_patch), not with the picture hidden."""
-        if (self.__dict__.get('_gpu_fx_blocked') or self._force_cpu_frame or self.studio_mode
-                or not self.image_visible or self._fx_projected() or os.environ.get('OVA_NO_GPU_FX')):
+        _gpu_fx_spec): not for the frame the CPU reads, not with the picture
+        hidden. In ◧ Studio too, the pass kept to the picture's part of the
+        sheet while the effects are for the picture only (_gpu_fx_rect) - paint
+        on the picture goes under it there as anywhere. Before, Studio had its
+        own way (_studio_fx_patch: the picture and all the paint on it put
+        together on the CPU whenever that paint changed - 0.6 s a pen-up with
+        an impasto layer); that is now only for the effects the pass cannot do."""
+        if self.__dict__.get('_gpu_fx_blocked') or self._force_cpu_frame:
+            return False
+        return self._gpu_fx_can()
+
+    def _gpu_fx_can(self):
+        """Whether the effects that are on are ones the canvas's pass does, in
+        a view it can serve (whatever frame is being made just now)."""
+        if not self.image_visible or self._fx_projected() or os.environ.get('OVA_NO_GPU_FX'):
+            return False
+        if self._picture_look() != (100, 'Normal'):
+            return False        # (a see-through or blended picture: its effects are in it, the paint over)
+        if self.studio_mode and not (self.studio_fx_canvas or (
+                self._studio_fx_picture_only() and self.rotation_angle % 90 == 0)):
             return False
         gpu = self.__dict__.get('_gpu_canvas')
         if gpu is not None and (getattr(gpu, '_fx_failed', False) or gpu.__dict__.get('_fx_missed')):
             return False
         return self._gpu_fx_spec() is not None
+
+    def _fx_paint_over(self):
+        """MUST: no paint goes through the effects on the CPU. Effects are on
+        that the canvas's pass cannot do (colour / object groups, edges, form
+        lines, iris, toon, the value numbers, a huge LUT cube - or a view the
+        pass cannot serve): the picture shows them - made once when they
+        change, not in the paint path - and the paint lies OVER them, on
+        screen and in what is saved alike. Before, such paint was put together
+        on the CPU and run through the effects again at every pen-up (0.35-
+        0.45 s), and outside ◧ Studio the whole display left the graphics
+        card while painting (70 ms a pen event)."""
+        return bool(self._any_effect_on() and not self._gpu_fx_can())
+
+    def _gpu_fx_rect(self, view, whole):
+        """Where the canvas's effects pass works, in view coordinates: *whole*
+        (the picture as shown) - or in ◧ Studio with the effects for the
+        picture only, the picture's part of the sheet."""
+        if self._studio_fx_picture_only():
+            picture = self._studio_picture_rect()
+            if picture is not None:
+                return self._layer_view_transform(view).mapRect(QRectF(picture)).intersected(whole)
+        return whole
 
     def _gpu_stroke_under_fx(self, p, area):
         """The stroke being drawn, under the effects pass (see _gpu_scene) -
@@ -11268,7 +12052,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             return pixmap
 
     def apply_fast_enhancements(self, pixmap):
-        """Grayscale, contrast and gamma (and a loaded LUT), in one pass.
+        """Grayscale, contrast and gamma, in one pass (the LUT: the caller's, before).
 
         Contrast and gamma are stacks of blend passes (see
         _apply_fast_enhancements_painted), but every pass only maps each
@@ -11283,8 +12067,6 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             import cv2
             import numpy as np
             if self.grayscale_value <= 0 and self.contrast_value == 50 and self.gamma_value == 0:
-                if self.current_lut and self.lut_strength > 0:
-                    return self.apply_lut_to_image(pixmap, self.current_lut, self.lut_strength)
                 return pixmap
             image = pixmap.toImage()
             if image.format() not in (QImage.Format_RGB32, QImage.Format_ARGB32):
@@ -11319,10 +12101,10 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 cv2.LUT(px, lut.reshape(256, 1, 4), dst=px)
             if alpha is not None:
                 px[..., 3] = alpha                         # see-through stays as it was
-            pixmap = QPixmap.fromImage(image)
-            if self.current_lut and self.lut_strength > 0:
-                pixmap = self.apply_lut_to_image(pixmap, self.current_lut, self.lut_strength)
-            return pixmap
+            # (the LUT is not applied here: every caller - _effect_chain, the
+            # video / GIF / sequence frames - runs it before this, so doing it
+            # here too laid it twice: a LUT at 100 % showed as itself squared)
+            return QPixmap.fromImage(image)
         except Exception as e:
             print(f"Fast enhancements fell back to painting: {e!r}")
             return self._apply_fast_enhancements_painted(pixmap)
@@ -13337,7 +14119,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         elif path == brushes.SOFT:
             path = brushes.soft_path(self.brush_settings)       # ... and its softness
         elif path == brushes.HAIRS:
-            path = brushes.hairs_path(self.brush_settings)      # 🖌 ... and its hairs
+            path = brushes.hairs_path(dict(self.brush_settings, hair_size=self.line_thickness))  # 🖌 ... its hairs
         elif path == brushes.WATER:
             settings = self.brush_settings
             if self.wet_canvas:
@@ -13356,7 +14138,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         elif path == brushes.INK:
             path = brushes.ink_path(self.brush_settings)        # ✒ ... its rim and bleed
         elif path == brushes.OIL:
-            path = brushes.oil_path(self.brush_settings)        # 🛢 ... its wetness and hairs
+            path = brushes.oil_path(dict(self.brush_settings, hair_size=self.line_thickness))  # 🛢 ... its wetness and hairs
         return brushes.load_texture(path) if path else None
 
     def _history_picture(self):
@@ -13670,6 +14452,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         win = self.__dict__.get('_mixing_palette')
         return {'dry': self.paint_dry_s, 'load': self.paint_load, 'weave': self.canvas_weave,
                 'scale': self.canvas_weave_scale, 'wet_canvas': self.wet_canvas, 'water': self.wet_water,
+                'flow': self.wet_flow, 'tilt': self.flow_tilt, 'flow_angle': self.flow_angle,
                 'strength': self.canvas_weave_strength, 'tooth': self.canvas_tooth,
                 'wet_view': self.show_wet_paint, 'mode': self.brush_settings.get('mode'),
                 'canvas_color': self.sheet_color().name(),
@@ -13753,6 +14536,12 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             self.set_wet_canvas(value)
         elif key == 'water':
             self.set_wet_water(value)
+        elif key == 'flow':
+            self.set_wet_flow(value)
+        elif key == 'tilt':
+            self.set_flow_tilt(value)
+        elif key == 'flow_angle':
+            self.set_flow_angle(value)
         elif key == 'tooth':
             self.set_canvas_tooth(value)
         elif key == 'wet_view':
@@ -13763,6 +14552,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
 
     def _on_real_paint_action(self, name):
         if name == 'dry_all':
+            self._halo_settle_finish()      # (paint still flowing: fixed where it is)
             self.dry_all_paint()
         elif name == 'push_knife':
             self.take_palette_knife(scrape=True)
@@ -13843,6 +14633,11 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         🔪 Knife: laid as Paint, the blade flat and crosswise to the stroke."""
         load = self.paint_load
         s = dict(self.brush_settings, paint_load=load) if load else self.brush_settings
+        if not s.get('jitter_on', True):
+            s = dict(s, hue_jitter=0, sat_jitter=0, val_jitter=0)   # 🎲 switched off, the amounts kept
+        fresh = self._jitter_fresh()
+        if fresh < 1.0:
+            s = dict(s, jitter_fresh=fresh)     # (Settle: what the strokes before left of the jitter)
         if s.get('mode') == 'knife':
             s = dict(s, mode='paint', angle_mode='direction', angle=0, flat=True)
             if not (s.get('hue_jitter') or s.get('sat_jitter') or s.get('val_jitter')):
@@ -13851,6 +14646,45 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 # knife lays it - unless the brush has a jitter of its own
                 s.update(jitter_per_stamp='streaks', hue_jitter=3, sat_jitter=7, val_jitter=10)
         return s
+
+    def _jitter_settings(self):
+        """The brush settings as the colour jitter is to be read: switched off
+        (🎲 'jitter_on' False), Hue / Sat / Value ± are none - the amounts stay."""
+        s = self.brush_settings
+        if s.get('jitter_on', True):
+            return s
+        return dict(s, hue_jitter=0, sat_jitter=0, val_jitter=0)
+
+    def toggle_colour_jitter(self):
+        """🎲 The colour jitter off / on again, its amounts kept."""
+        on = not self.brush_settings.get('jitter_on', True)
+        self.set_brush_setting('jitter_on', on)
+        self._refresh_brush_window()
+        s = self.brush_settings
+        amounts = " ".join(f"{n}{int(s.get(k, 0) or 0)}" for n, k in zip("HSV", self._JITTER_KEYS)
+                           if int(s.get(k, 0) or 0))
+        if on:
+            self.status.showMessage(f"🎲 Colour jitter on ({amounts})" if amounts else
+                                    "🎲 Colour jitter on - but Hue / Sat / Value ± are all 0", 3000)
+        else:
+            self.status.showMessage("🎲 Colour jitter off - its amounts are kept, click 🎲 again "
+                                    "to bring it back", 3000)
+
+    def _jitter_fresh(self, trail=None):
+        """Colour jitter's Settle: how much of the jitter the strokes since
+        the colour last changed have left, 1 all .. 0 none (brushes.StampTrail
+        fades it on through each stroke). *trail*: the stroke starting now."""
+        st = self.__dict__.get('_jitter_wear')
+        rgb = self.line_color.rgb()
+        if st is None or st['rgb'] != rgb:
+            st = self._jitter_wear = {'rgb': rgb, 'trail': None, 'fresh': 1.0}
+        last = st['trail']
+        if last is not None:
+            st['fresh'] = last.fresh()
+            st['trail'] = None
+        if trail is not None:
+            st['trail'] = trail
+        return st['fresh']
 
     def _wet_state(self):
         """This picture's drying clocks: {'image', 't0', 'floor', 'size', 'maps'}."""
@@ -14042,6 +14876,87 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         tf = to_screen * QTransform.fromScale(k, k) if abs(k - 1.0) > 1e-6 else to_screen
         return self._wet_weights(tf, image.width(), image.height())
 
+    def _sample_image(self, source=None, size=None):
+        """_sample_view as a QImage (premultiplied ARGB32, the screen's real
+        pixels where the graphics card gave it), or None. What the brushes
+        take: from the card it is an image already - made a QPixmap, given
+        its pixel ratio (a copy), turned back into an image and converted
+        again, the same 7.7 million pixels were gone over four more times,
+        ~6 ms of every such pen-down."""
+        source = source or self.brush_settings.get('sample', 'below')
+        # (*size*: as big as that - the stroke buffer's: the card scales it before it is read)
+        shown = self._gpu_sample(source, image=True, size=size)
+        if shown is None:
+            pm = self._sample_view(source)
+            if pm is None or pm.isNull():
+                return None
+            shown = pm.toImage().convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        if size is not None and shown.size() != size:
+            shown = shown.scaled(size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        return shown
+
+    def _gpu_sample(self, source, image=False, size=None):
+        """_sample_view from the GPU canvas while it is the display: the scene
+        it shows, without the layers above this one ('below'), or this layer
+        alone on nothing ('layer'), or all of it ('all') - drawn off screen
+        there and read back once (GpuView.grab_items). A QPixmap in the
+        screen's real pixels (its devicePixelRatio set), or None: not the
+        display now, or it could not."""
+        gpu = self.__dict__.get('_gpu_canvas')
+        if (gpu is None or not self.__dict__.get('_gpu_display') or not getattr(gpu, 'active', False)
+                or getattr(gpu, 'failed', False) or not hasattr(gpu, 'grab_items')):
+            return None
+        try:
+            def canvas_key(layer):
+                own_image = (layer.raster or {}).get('image') if (layer.raster or {}).get('canvas') else None
+                return own_image.cacheKey() if own_image is not None else None
+
+            index = self.layers.index(self.active_layer)
+            if source == 'layer':
+                own = canvas_key(self.active_layer)
+                if own is None:
+                    # (nothing on it yet: nothing to read)
+                    w, h = gpu._device_size(gpu.width(), gpu.height(), gpu.devicePixelRatioF())
+                    if size is not None and image:
+                        w, h = size.width(), size.height()
+                    blank = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+                    blank.fill(0)
+                    if image:
+                        return blank
+                    pm = QPixmap.fromImage(blank)
+                    pm.setDevicePixelRatio(gpu.devicePixelRatioF())
+                    return pm
+                keep = lambda item: item[0] is not None and not hasattr(item[0], 'toImage') \
+                    and item[0].cacheKey() == own
+                grabbed = gpu.grab_items(keep, clear=True, size=size)
+            else:
+                above = set()
+                if source == 'below':
+                    for layer in self.layers[index + 1:]:
+                        key = canvas_key(layer)
+                        if key is None and layer.visible and layer.has_content():
+                            return None         # (a layer above with no image of its own to tell it by)
+                        above.add(key)
+
+                def keep(item):
+                    pic, _tf, _op, _mode, fill = item
+                    if pic is None:
+                        # (the effects pass stays - what is under the brush is what is shown;
+                        # the stroke being drawn is not there yet)
+                        return not (isinstance(fill, dict) and 'draw' in fill)
+                    return hasattr(pic, 'toImage') or pic.cacheKey() not in above
+                grabbed = gpu.grab_items(keep, size=size)
+            if grabbed is None:
+                return None
+            if image:
+                return grabbed
+            pm = QPixmap.fromImage(grabbed)
+            pm.setDevicePixelRatio(gpu.devicePixelRatioF())
+            return pm
+        except Exception as e:
+            print(f"🎮 reading under the brush from the canvas failed, the plain way: {e!r}")
+            return None
+
     def _sample_view(self, source=None):
         """What Blend and Smudge read from, by the brush's Sample setting (or
         *source*): the screen as it is ('all'), or the view made again from
@@ -14049,6 +14964,10 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         under it ('below'), or this layer alone on nothing ('layer'). Made
         once, when the stroke starts."""
         source = source or self.brush_settings.get('sample', 'below')
+        # 🎮 MUST: read from the graphics card while it is the display (see _gpu_sample)
+        shown = self._gpu_sample(source)
+        if shown is not None:
+            return shown
         # (the screen's own frame made only where it is what is read: made
         # for nothing, it cost a whole CPU frame - and a new picture for the
         # GPU canvas to take up, ~25 ms at every wet hair brush's pen-down)
@@ -14213,7 +15132,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                      brushes.SPRAY] + self.brush_textures:   # the built-in tips first
             texture = brushes.load_texture(path)
             if texture is not None:
-                entries.append((path, texture.name, texture.thumbnail(40)))
+                # (64: the Brush panel's grid of shapes shows them that big; its tips at 40)
+                entries.append((path, texture.name, texture.thumbnail(64)))
         return entries
 
     def _on_panel_size(self, position, done):
@@ -14292,16 +15212,71 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         if path and brushes.load_texture(path) is None:
             self.status.showMessage(f"Could not read {os.path.basename(path)} as a brush")
             return
+        old = self.brush_settings.get('texture', '') or ''
+        if (path or '') != old:
+            self._tip_keep(old)                 # the tip put down: its size and opacity kept
         self.brush_settings['texture'] = path
         self.brush_settings[f"texture_{self.brush_settings.get('mode', 'paint')}"] = path   # this mode's tip
         self._save_brush_settings()
         self._update_brush_button()
         if not self.free_draw_mode and hasattr(self, 'free_draw_tool_btn'):
             self.free_draw_tool_btn.setChecked(True)    # picking a tip means painting
+        if (path or '') != old:
+            self._tip_recall(path or '')        # ... and this one's come back
         self.apply_tool_cursor()
         name = brushes.load_texture(path).name if path else "Round"
         self.status.showMessage(f"Brush: {name}", 2000)
         self._sync_real_paint()
+
+    # -- each tip its own size and opacity ---------------------------------
+    #
+    # A pencil is drawn thin and dense, a watercolour wash wide and thin: one
+    # size and one opacity for every tip had each change of tip followed by two
+    # sliders. A tip put down leaves its size and opacity behind (per mode: the
+    # eraser's pencil is not the painter's), and has them back when picked again.
+
+    def _tip_memory(self):
+        mem = self.__dict__.get('_tip_mem')
+        if mem is None:
+            try:
+                mem = json.loads(self._setting("tip_memory", "{}") or "{}")
+            except (TypeError, ValueError):
+                mem = {}
+            self._tip_mem = mem = mem if isinstance(mem, dict) else {}
+        return mem
+
+    def _brush_size_now(self):
+        """The brush's size - not a line tool's, when one of those is in hand."""
+        sizes = getattr(self, '_tool_sizes', None)
+        if sizes is not None and self._size_tool() != 'brush':
+            return int(sizes.get('brush', self.line_thickness))
+        return int(self.line_thickness)
+
+    def _tip_keep(self, tip):
+        key = f"{self.brush_settings.get('mode', 'paint')}|{tip or ''}"
+        self._tip_memory()[key] = [self._brush_size_now(), int(self.line_transparency)]
+        if self.__dict__.get('_settings') is not None:
+            self._settings.setValue("tip_memory", json.dumps(self._tip_mem))
+
+    def _tip_recall(self, tip):
+        got = self._tip_memory().get(f"{self.brush_settings.get('mode', 'paint')}|{tip or ''}")
+        if not (isinstance(got, list) and len(got) == 2):
+            return                              # (never used: what is in hand stays)
+        size, alpha = int(got[0]), max(0, min(255, int(got[1])))
+        sizes = getattr(self, '_tool_sizes', None)
+        if self._size_tool() == 'brush':
+            if size != self.line_thickness:
+                self.set_brush_size(size)
+        elif sizes is not None:
+            sizes['brush'] = size               # (a line tool in hand: the brush's, for later)
+            self._settings.setValue("tool_sizes", json.dumps(sizes))
+        if alpha != int(self.line_transparency):
+            slider = self.__dict__.get('line_transparency_slider')
+            if slider is not None:
+                slider.setValue(alpha)          # -> update_line_transparency
+            else:
+                self.update_line_transparency(alpha)
+        self._show_size_in_panel()
 
     def reset_brush_settings(self):
         """↺ in the Brush panel: every brush setting back to its default -
@@ -14351,7 +15326,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 settings['texture'] = tip           # (a tip since deleted: the one in hand stays)
         settings[key] = value
         self._save_brush_settings()
-        if key in self._JITTER_KEYS and self.__dict__.get('_jitter_knob') is not None:
+        if (key in self._JITTER_KEYS or key == 'jitter_on') and self.__dict__.get('_jitter_knob') is not None:
             self._jitter_knob.update()      # 🎲 the knob shows the largest of the three
         if key in ('mode', 'line_stars'):
             self._recall_size_in_hand(size)     # whose size the slider is now
@@ -14366,7 +15341,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         if key in ('angle', 'angle_mode', 'mode', 'spray_spread', 'rake_tines', 'rake_tine',
                    'rake_wobble', 'soft_softness', 'hair_count', 'hair_vary', 'hair_ragged',
                    'hair_soft', 'hair_seed', 'hair_width', 'hair_flat', 'hair_shape',
-                   'hair_wet', 'water_tip', 'charcoal_stick', 'oil_flat', 'pencil_tilt') and self.free_draw_mode:
+                   'hair_wet', 'water_tip', 'charcoal_stick', 'oil_flat', 'pencil_tilt', 'oil_tip',
+                   'hair_tip', 'charcoal_tip', 'pencil_tip', 'ink_tip') and self.free_draw_mode:
             self.apply_tool_cursor()
 
     def _add_brush_textures(self, paths):
@@ -14528,12 +15504,21 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         if scale != 1.0:
             to_screen = to_screen * QTransform.fromScale(scale, scale)    # the buffer's own pixels
         self._stamp_to_screen = to_screen
-        under = (self._sample_view()
+        buffer = self.__dict__.get('_stroke_image')
+        under = (self._sample_image(size=buffer.size() if buffer is not None and not buffer.isNull() else None)
                  if self.brush_settings['mode'] in ('blend', 'smudge', 'pick', 'smear', 'push', 'noise',
                                                     'distort')
                  else None)
         sampler = None      # (👆 Smudge moves the pixels themselves now: see SmudgeStroke)
-        self._blend_under = (under.toImage().convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        buffer = self.__dict__.get('_stroke_image')
+        if (under is not None and buffer is not None and not buffer.isNull()
+                and under.size() != buffer.size()):
+            # in the stroke buffer's own pixels: read from the graphics card it comes
+            # in the screen's real ones (2232 wide at 150 %, the buffer 1488) - taken
+            # as it was, every one of these modes worked on the wrong place of the
+            # picture (a stroke on green smeared red from up and to the left of it)
+            under = under.scaled(buffer.size(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        self._blend_under = (under
                              if under is not None
                              and self.brush_settings['mode'] in brushes.PIXEL_MODES else None)
         # 💧 Drying: how wet the paint under it is (None: all wet / drying off)
@@ -14547,6 +15532,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         self._stamp_trail = brushes.StampTrail(
             self._trail_settings(), texture, QColor(self.line_color), self.line_thickness,
             to_picture, self.pen_pressure_enabled, sampler=sampler)
+        self._jitter_fresh(self._stamp_trail)
         live = getattr(self, '_stroke_image', None)
         # Stamps go down premultiplied, as on the layer's own image: the
         # stroke kept from this buffer (see _live_stroke_render) is then the
@@ -14558,8 +15544,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                   if not self._stamp_trail.settings['flat'] and not self._live_with_effects()
                   else QImage.Format_ARGB32_Premultiplied)
         if live is not None and live.format() != wanted:
-            self._stroke_image = QImage(live.size(), wanted)
-            self._stroke_image.fill(Qt.transparent)
+            self._stroke_image = self._clear_buffer(live.width(), live.height(), wanted)
         self._stamp_trail.add(x, y, None, self._current_tilt())
         image = getattr(self, '_stroke_image', None)
         mode = self._stamp_trail.settings['mode']      # (🔪 the knife lays as Paint)
@@ -14596,22 +15581,22 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             # size in screen px as drawn, the buffer's own px here
             s = self.brush_settings
             scale = self.__dict__.get('_live_scale', 1.0)
-            self._flat_live = brushes.NoiseStroke(
-                image.rect(), self._blend_under, s['mix'] / 100.0,
-                kind=s.get('noise_kind', 'film'),
-                size=max(1, round(int(s.get('noise_size', 1)) * scale)),
-                colour=int(s.get('noise_color', 0)))
+            how = dict(kind=s.get('noise_kind', 'film'),
+                       size=max(1, round(int(s.get('noise_size', 1)) * scale)),
+                       colour=int(s.get('noise_color', 0)))
+            if not self._tile_fx_start(image, texture, brushes.noise_tiles, s['mix'] / 100.0, how):
+                self._flat_live = brushes.NoiseStroke(image.rect(), self._blend_under, s['mix'] / 100.0, **how)
         elif mode == 'distort' and self._blend_under is not None and image is not None:
             # ⚡ Distort: the pixels under it displaced, a glitch (see
             # DistortStroke); its sizes in screen px as drawn, the buffer's here
             s = self.brush_settings
             scale = self.__dict__.get('_live_scale', 1.0)
-            self._flat_live = brushes.DistortStroke(
-                image.rect(), self._blend_under, s['mix'] / 100.0,
-                kind=s.get('distort_kind', 'slices'),
-                size=max(1, round(int(s.get('distort_size', 14)) * scale)),
-                shift=max(0, round(int(s.get('distort_shift', 40)) * scale)),
-                split=max(0, round(int(s.get('distort_split', 0)) * scale)))
+            how = dict(kind=s.get('distort_kind', 'slices'),
+                       size=max(1, round(int(s.get('distort_size', 14)) * scale)),
+                       shift=max(0, round(int(s.get('distort_shift', 40)) * scale)),
+                       split=max(0, round(int(s.get('distort_split', 0)) * scale)))
+            if not self._tile_fx_start(image, texture, brushes.distort_tiles, s['mix'] / 100.0, how):
+                self._flat_live = brushes.DistortStroke(image.rect(), self._blend_under, s['mix'] / 100.0, **how)
         elif mode == 'fan' and image is not None:
             # 🪭 Fan: paint laid between where the stroke started and the pen
             # (see FanStroke) - kept as its pixels, like Noise
@@ -14652,6 +15637,10 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             # the CPU's stroke and its buffers only otherwise (made and thrown
             # away, its six screen-sized buffers cost ~15-20 ms at every pen-down)
             self._gpu_flat = self._gpu_flat_stroke(image, mode, history, texture)
+            self._hist_under = (self._history_under(source, image)
+                                if history and self._gpu_flat is not None else None)
+            if history and self._gpu_flat is not None and self._hist_under is None:
+                self._gpu_flat_off()        # (no picture to show through it: the CPU's stroke)
             self._flat_live = (brushes.flat_stroke(texture, image.rect(), source)
                                if (self._gpu_flat is None and image is not None
                                    and (self._stamp_trail.settings['flat'] or history))
@@ -14664,9 +15653,9 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 # 🖌 Wet: the hairs pick up what is under them (as Sample reads it);
                 # 🛢 oil only the wet paint on its own layer - not the picture or
                 # the bare canvas (they turned every first stroke pale)
-                under = self._sample_view('layer' if getattr(texture, 'oil', None) else None)
+                under = self._sample_image('layer' if getattr(texture, 'oil', None) else None, size=image.size())
                 if under is not None and not under.isNull():
-                    under_img = under.toImage()
+                    under_img = under
                     if under_img.size() != image.size():       # (the buffer in the screen's own px)
                         under_img = under_img.scaled(image.size(), Qt.IgnoreAspectRatio,
                                                      Qt.SmoothTransformation)
@@ -14690,6 +15679,15 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 print(f"🎮 GPU brush failed, back to the CPU one: {e}")
                 self._gpu_flat_off(e)
                 return
+            if self.__dict__.get('_tile_fx') is not None:
+                # (an effect under the brush: its tiles where the brush is now, and a
+                # brush's width round it - the stroke's tip and tail reach past the stamps)
+                t = self._stamp_to_screen
+                scale = math.sqrt(abs(t.determinant())) or 1.0
+                for st in stamps:
+                    c = t.map(QPointF(st[0], st[1]))
+                    half = st[2] * scale * 0.9 + 8
+                    self._tile_fx_fill(QRectF(c.x() - half, c.y() - half, 2 * half, 2 * half).toAlignedRect())
             self._flat_live_count = getattr(self, '_flat_live_count', 0) + len(stamps)
             self._gpu_flat_dirty = True
             if not self.stroke_update_timer.isActive():
@@ -15529,7 +16527,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         with 'Jitter lines & shapes too' - one jittered by the brush's Hue /
         Sat / Value ±. Picked once and kept until the mark is done, so its
         preview shows the colour it gets (see _roll_mark_color)."""
-        settings = self.brush_settings
+        settings = self._jitter_settings()
         key = (self.line_color.rgba(), bool(settings.get('jitter_marks')), settings['hue_jitter'],
                settings['sat_jitter'], settings['val_jitter'])
         kept = getattr(self, '_next_mark_colour', None)
@@ -15553,7 +16551,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         kept with the mark so later brush changes never restyle it. None:
         one colour (see _mark_color). *force*: whether or not that box is
         ticked (🖌 a shape filled through the brush's tip is the brush's)."""
-        s = self.brush_settings
+        s = self._jitter_settings()
         mode = s.get('jitter_per_stamp')
         if not (s.get('jitter_marks') or force) or mode in (False, None, 0):
             return None
@@ -15591,18 +16589,19 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         if not ok:
             return
         w, h = area.width(), area.height()
-        X = (np.arange(w, dtype=np.float32) + area.x() + 0.5)[None, :]
-        Y = (np.arange(h, dtype=np.float32) + area.y() + 0.5)[:, None]
         # device -> picture is affine: x = m11 X + m21 Y + dx, y = m12 X + m22 Y + dy
         m11, m21, m12, m22 = inverse.m11(), inverse.m21(), inverse.m12(), inverse.m22()
         (sx, sy), (ex, ey) = g['start'][:2], g['end'][:2]
         n = 1024
-        if g.get('type') == 'radial':
+        table = self._gradient_table(g, color, n)
+        # dithered: a fraction of a step of noise (0..255/256) from a fixed
+        # tile, tied to the device pixel - the same for a redraw of the same
+        # place (no banding, no crawling) - then cut to whole steps
+        tile = self._gradient_dither()
+        is_radial = g.get('type') == 'radial'
+        if is_radial:
             radius = max(1e-6, math.hypot(ex - sx, ey - sy))
-            px = m11 * X + (m21 * Y + (inverse.dx() - sx))
-            py = m12 * X + (m22 * Y + (inverse.dy() - sy))
-            t = np.hypot(px, py)
-            t *= (n - 1) / radius
+            radial, linear = (m11, m21, inverse.dx() - sx, m12, m22, inverse.dy() - sy, (n - 1) / radius), None
         else:
             # t along it is affine in X, Y too: one pass, no picture coords
             dx, dy = ex - sx, ey - sy
@@ -15610,36 +16609,62 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             cx = (m11 * dx + m12 * dy) * k
             cy = (m21 * dx + m22 * dy) * k
             c0 = ((inverse.dx() - sx) * dx + (inverse.dy() - sy) * dy) * k
-            t = (cx * X + c0) + cy * Y
-        t += 0.5
-        np.clip(t, 0, n - 1, out=t)
-        idx = t.astype(np.int32)                        # (h, w): the step along it
-        table = self._gradient_table(g, color, n)
-        vals = np.take(table, idx, axis=0)              # (h, w, 4)
-        # dithered: a fraction of a step of noise (0..255/256) from a fixed
-        # tile, tied to the device pixel - the same for a redraw of the same
-        # place (no banding, no crawling) - then cut to whole steps
-        tile = self._gradient_dither()
-        T = tile.shape[0]
-        ox, oy = area.x() % T, area.y() % T
-        vals += np.tile(tile, ((h + oy) // T + 1, (w + ox) // T + 1, 1))[oy:oy + h, ox:ox + w]
-        vals >>= 8
-        q = vals.astype(np.uint8)
-        np.minimum(q[:, :, :3], q[:, :, 3:4], out=q[:, :, :3])     # premultiplied: colour <= alpha
-        image = QImage(q.data, w, h, w * 4, QImage.Format_ARGB32_Premultiplied).copy()
-        # cut to its shape (edges smoothed)
-        mask = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
-        mask.fill(Qt.transparent)
-        mp = QPainter(mask)
-        mp.setRenderHint(QPainter.Antialiasing, antialias)
-        mp.setPen(Qt.NoPen)
-        mp.setBrush(QColor(0, 0, 0))
-        mp.drawPolygon(outline.translated(-area.x(), -area.y()))
-        mp.end()
-        ip = QPainter(image)
-        ip.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-        ip.drawImage(0, 0, mask)
-        ip.end()
+            radial, linear = None, (cx, cy, c0)
+        # 🎮 its pixels on the graphics card (drawing/gpu_gradient): the whole
+        # sheet's 18 million in one pass and one read back - in numpy ~0.6 s
+        # at every release of the mouse. numpy below where the card cannot.
+        image = None
+        if w * h >= 65536 and QThread.currentThread() is QApplication.instance().thread():
+            from random_image_viewer.drawing import gpu_gradient
+            if gpu_gradient.available():
+                try:
+                    image = gpu_gradient.fill(w, h, (area.x(), area.y()), table, tile, linear=linear, radial=radial)
+                except Exception as e:
+                    gpu_gradient.failed(e)
+        if image is None:
+            X = (np.arange(w, dtype=np.float32) + area.x() + 0.5)[None, :]
+            Y = (np.arange(h, dtype=np.float32) + area.y() + 0.5)[:, None]
+            if is_radial:
+                px = m11 * X + (m21 * Y + radial[2])
+                py = m12 * X + (m22 * Y + radial[5])
+                t = np.hypot(px, py)
+                t *= radial[6]
+            else:
+                t = (cx * X + c0) + cy * Y
+            t += 0.5
+            np.clip(t, 0, n - 1, out=t)
+            idx = t.astype(np.int32)                        # (h, w): the step along it
+            vals = np.take(table, idx, axis=0)              # (h, w, 4)
+            T = tile.shape[0]
+            ox, oy = area.x() % T, area.y() % T
+            vals += np.tile(tile, ((h + oy) // T + 1, (w + ox) // T + 1, 1))[oy:oy + h, ox:ox + w]
+            vals >>= 8
+            q = vals.astype(np.uint8)
+            np.minimum(q[:, :, :3], q[:, :, 3:4], out=q[:, :, :3])     # premultiplied: colour <= alpha
+            image = QImage(q.data, w, h, w * 4, QImage.Format_ARGB32_Premultiplied).copy()
+        # cut to its shape (edges smoothed) - unless the shape is a rectangle
+        # square to the device that holds all of the area (the gradient tool's
+        # own: the whole sheet): nothing to cut, and the mask was 18 million
+        # pixels cleared, drawn and multiplied in
+        box = outline.boundingRect()
+        whole = (outline.size() in (4, 5)
+                 and all(min(abs(pt.x() - box.left()), abs(pt.x() - box.right())) < 1e-6
+                         and min(abs(pt.y() - box.top()), abs(pt.y() - box.bottom())) < 1e-6 for pt in outline)
+                 and len({(round(pt.x(), 3), round(pt.y(), 3)) for pt in outline}) == 4
+                 and box.contains(QRectF(area)))
+        if not whole:
+            mask = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+            mask.fill(Qt.transparent)
+            mp = QPainter(mask)
+            mp.setRenderHint(QPainter.Antialiasing, antialias)
+            mp.setPen(Qt.NoPen)
+            mp.setBrush(QColor(0, 0, 0))
+            mp.drawPolygon(outline.translated(-area.x(), -area.y()))
+            mp.end()
+            ip = QPainter(image)
+            ip.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+            ip.drawImage(0, 0, mask)
+            ip.end()
         painter.save()
         painter.resetTransform()
         painter.drawImage(area.topLeft(), image)
@@ -16097,7 +17122,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             real = 1.0
         # colours: the pen's, spread by the brush's Hue / Sat / Value ±
         palette = [colour.rgb() & 0xFFFFFF]
-        if s.get('hue_jitter') or s.get('sat_jitter') or s.get('val_jitter'):
+        if s.get('jitter_on', True) and (s.get('hue_jitter') or s.get('sat_jitter') or s.get('val_jitter')):
             palette = [brushes.jitter_color(colour, s).rgb() & 0xFFFFFF for _ in range(24)]
         return {'seed': random.randrange(1 << 31), 'density': 20.0 * amount * amount, 'look': 2,
                 'speck': size_px / max(1e-6, real), 'big': self._STARS_BIG, 'palette': palette}
@@ -16913,7 +17938,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             if jitter:
                 record['jitter'] = jitter       # 🎲 a colour per stamp / streak / speck
             elif textured and not self.brush_settings.get('jitter_marks'):
-                s = self.brush_settings
+                s = self._jitter_settings()
                 if s.get('hue_jitter') or s.get('sat_jitter') or s.get('val_jitter'):
                     # once per stroke: the shape one jittered colour, as a stroke is
                     c = brushes.jitter_color(QColor(record['color']), s)
@@ -17425,6 +18450,9 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 round(turn.m11()), round(turn.m12()), round(turn.m21()), round(turn.m22()),
                 angle, turn)
 
+    _CURSOR_OUTLINE_MAX = 512   # px: a textured tip's outline is traced for a brush up to this
+    _CURSOR_RING_MAX = 512      # px: ... bigger, a ring this big at most
+
     def _brush_cursor(self):
         """Free draw: the textured tip's outline, or for the round pen a ring
         the size of the brush (a small one for thin brushes), black and white
@@ -17437,7 +18465,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         if texture is not None and self._small_hair_cursor_wanted(texture):
             self._cursor_key = self._texture_cursor_key()[:-2]
             return self._small_brush_cursor()
-        if texture is not None:
+        if texture is not None and self._cursor_size() <= self._CURSOR_OUTLINE_MAX:
             key = self._texture_cursor_key()
             self._cursor_key = key[:-2]
             self._cursor_angle = math.degrees(key[-2])
@@ -17466,7 +18494,14 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 while len(cache) > self._CURSOR_CACHE_MAX:
                     cache.popitem(last=False)
                 return ready
-        d = max(6, min(128, self._cursor_size()))
+        # (a big brush: a ring its size, up to _CURSOR_RING_MAX - its outline
+        # traced at 1200 px cost ~40-80 ms at every new size, the Windows
+        # cursor of it more; the stroke itself shows the brush's reach)
+        if texture is not None:
+            self._cursor_key = self._texture_cursor_key()[:-2]
+            d = max(6, min(self._CURSOR_RING_MAX, self._cursor_size()))
+        else:
+            d = max(6, min(128, self._cursor_size()))
         self._ring_shown = d
         pix = QPixmap(d + 7, d + 7)
         pix.fill(Qt.transparent)
@@ -18354,9 +19389,13 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             self.display_image(self.current_image)
         self.status.showMessage(f"Line antialiasing {'enabled' if checked else 'disabled'}")
 
-    # Brush sizes run 1-400px, but line work lives in the first twenty. A
-    # square curve gives that range most of the track and still reaches 400.
-    _BRUSH_MAX = 400
+    # Brush sizes run 1-1000px, but line work lives in the first twenty. A
+    # square curve gives that range most of the track and still reaches 1000.
+    # (400 until the effects and the stroke went to the graphics card: a big
+    # brush costs the same per pen move as a small one there - see
+    # tests/bench_paint.py; the Hair brush keeps its hairs' thickness past
+    # 400 and takes more of them, see BristleStroke._make)
+    _BRUSH_MAX = 1000
 
     #: Slider steps. 1000 rather than 100 so every px value in the range is
     #: reachable even where the curve is steepest.
@@ -18469,6 +19508,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             self._on_jitter_knob_start()
             share = self._jitter_share
         s = self.brush_settings
+        s['jitter_on'] = True       # (scrubbed: it is wanted)
         values = [int(round(amount * k)) for k in share]
         for key, value in zip(self._JITTER_KEYS, values):
             s[key] = value
@@ -19608,6 +20648,16 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         # (its buffer is cleared for each stroke - see _gpu_overlay)
         self._live_upload = None
         self._live_upload_full = True
+        # strokes on the card ahead of memory (_card_lay): only plain painting goes
+        # on over them as they are - erasing, the modes that move paint, a brush
+        # blend work on the layer's image in memory, so that catches up first
+        if (any(getattr(l, 'card_ahead', None) for l in self.layers)
+                and (self.brush_settings.get('mode', 'paint') not in ('paint', 'knife')
+                     or self._brush_blend() is not None)):
+            try:
+                self._card_flush()
+            except Exception as e:
+                print(f"memory catching up with the card before the stroke failed: {e!r}")
 
         # 🎨 PEN PRESSURE: Store initial pressure immediately
         if self.pen_pressure_enabled:
@@ -20142,11 +21192,30 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
     def _make_stroke_buffers(self, size, scale):
         """The live stroke's buffers, *size* (window px) times *scale*."""
         w, h = max(1, math.ceil(size.width() * scale)), max(1, math.ceil(size.height() * scale))
-        self.temp_stroke_overlay = QPixmap(w, h)
-        self.temp_stroke_overlay.fill(Qt.transparent)
+        self.temp_stroke_overlay = self._clear_buffer(w, h, None)
         # ⚡ PRE-ALLOCATE: Create QImage for direct pixel access
-        self._stroke_image = QImage(w, h, QImage.Format.Format_ARGB32)
-        self._stroke_image.fill(Qt.transparent)
+        self._stroke_image = self._clear_buffer(w, h, QImage.Format.Format_ARGB32)
+
+    def _clear_buffer(self, w, h, fmt):
+        """A see-through image (*fmt*; None: a pixmap) of the screen's size for
+        the stroke starting now - the last stroke's, as it is, when nothing was
+        ever drawn into it. The graphics card lays the stroke, and these stayed
+        empty: made and cleared again all the same, three of them (7.7 million
+        pixels each at 4K), ~8 ms of every pen-down. Whether one was drawn into
+        is the image's own cacheKey: Qt gives it a new one at every change (a
+        painter opened on it, its bits taken to write) - nothing to keep track
+        of by hand, no writer to forget."""
+        pool = self.__dict__.setdefault('_clear_buffers', {})
+        key = (w, h, fmt)
+        kept = pool.get(key)
+        if kept is not None and kept[0].cacheKey() == kept[1]:
+            return kept[0]
+        if len(pool) > 6:
+            pool.clear()            # (other sizes: the window was resized)
+        buffer = QPixmap(w, h) if fmt is None else QImage(w, h, fmt)
+        buffer.fill(Qt.transparent)
+        pool[key] = (buffer, buffer.cacheKey())
+        return buffer
 
     def _brush_blend(self):
         """🖍 / 🕘 Brush blend: the QPainter mode the stroke being drawn (or
@@ -20169,10 +21238,9 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         image = getattr(self, '_stroke_image', None)
         if mode is None or image is None or image.isNull():
             return
-        under = self._sample_view('below')
+        under = self._sample_image('below', size=image.size())
         if under is None or under.isNull():
             return
-        under = under.toImage()
         if under.size() != image.size():
             under = under.scaled(image.size(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
         self._bb_mode = mode
@@ -20283,8 +21351,10 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             p.end()
             box = QRect(top_left, piece.size()).intersected(buffer.rect())
             ink = 1.0
-            if self.wet_canvas and trail.settings['mode'] == 'paint':
+            if self._wet_applies() and trail.settings['mode'] == 'paint' and not self._flow_wanted():
                 # 💦 bled into the wet canvas too, in the brush's mode (see _brush_blended)
+                # (not where the wet paint flows: no wide blurred bleed there, on any path -
+                # blended in Multiply over a dark sheet it was a dark disc round the stroke)
                 wet = self._wet_halo(render, self.line_thickness * self.__dict__.get('_live_scale', 1.0))
                 if wet is not None:
                     p0 = to_screen.map(QPointF(*wet['corners'][0]))
@@ -20327,6 +21397,9 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             # coat). Its corners now: moved later, the stamps go with them.
             mark['relief'] = {'stamps': list(stamps), 'fill_tip': trail.texture.path,
                               'flat': bool(trail.settings['flat']), 'corners': list(mark['corners'])}
+            if trail.texture.path != brushes.KNIFE:
+                # (the stroke's own picture, for its relief: _lay_height_render)
+                self._relief_render = (mark, (QTransform(to_screen), piece, top_left))
         self.drawn_images.append(mark)
         self._undo_stack.append('image')
         return True
@@ -20412,7 +21485,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         else:
             self.image_label.update(rect)
 
-    def _gpu_flat_stroke(self, image, mode, history, texture):
+    def _gpu_flat_stroke(self, image, mode, history, texture, plain=False):
         """🎮 The flat stroke laid on the graphics card (drawing/gpu_flat:
         FlatStroke's look, ~0.3 ms a pen event instead of ~3 ms) while the GPU
         canvas is the display: the stroke as the screen shows it, in a layer
@@ -20421,23 +21494,35 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         History, Spray, the plain canvas."""
         # (🧽 Erase too: the rub laid on the card, the piece that changed read
         # back each frame for _erase_partial - see _flush_flat_live)
-        if (not self.__dict__.get('_gpu_display') or image is None or history
-                or mode not in ('paint', 'erase')
+        # (🕘 History too: the stroke's coverage laid on the card like any other,
+        # the picture's pixels put in its place by the canvas's shader as it is
+        # drawn and once more at the pen-up - _history_under, _history_render.
+        # With a brush blend mode on top of it: the CPU's, as before.)
+        if history and (self._brush_blend() is not None or self._history_picture() is None):
+            return None
+        if (not self.__dict__.get('_gpu_display') or image is None
+                or mode not in ('paint', 'erase', 'history')
                 # (a brush blend mode: blended on the card too, see _gpu_overlay -
                 # unless that shader would not, then the CPU's _brush_blend_refresh)
                 or (self._brush_blend() is not None and not self._gpu_brush_blend_ok())
-                or not self._stamp_trail.settings['flat'] or texture is None
-                # (speckled all along: the CPU's FlatStroke lays that)
-                or self._stamp_trail.speckled
-                or getattr(texture, 'procedural', False) or self.__dict__.get('_gpu_flat_failed')):
+                or texture is None or self.__dict__.get('_gpu_flat_failed')):
             return None
-        water = getattr(texture, 'watercolor', None)
+        # a tip not dragged flat builds up, stamp over stamp - on the card too
+        # (GpuBuildStroke; the spray's specks: GpuSprayStroke). They were laid by
+        # the CPU as the pen moved: ~1 ms a stamp, a big spray 17 ms a pen event.
+        # (*plain*: the tip's coverage alone, dragged flat - for an effect shown through
+        # it, _tile_fx_start - whatever the brush would lay of its own)
+        build = not self._stamp_trail.settings['flat'] and not history and not plain   # (History is always flat)
+        spray = bool(getattr(texture, 'procedural', False))
+        if not build and (spray or self._stamp_trail.speckled):
+            return None         # (speckled all along, a spray dragged flat: the CPU's FlatStroke lays that)
+        water = None if (build or plain) else getattr(texture, 'watercolor', None)
         if water is not None:
             # 💧 the wash on the card too (gpu_water) - unless that failed once
             from random_image_viewer.drawing import gpu_water
             if not gpu_water.available():
                 return None
-        charcoal = getattr(texture, 'charcoal', None)
+        charcoal = None if (build or plain) else getattr(texture, 'charcoal', None)
         if charcoal is not None:
             # ✏ charcoal is laid only on the card (gpu_charcoal)
             from random_image_viewer.drawing import gpu_charcoal
@@ -20456,13 +21541,16 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                         pass
                 layer = self._gpu_flat_layer = GpuLayer(w, h, precision='byte')
             self._gpu_flat_dirty = False
+            if build:
+                from random_image_viewer.drawing.gpu_flat import GpuBuildStroke, GpuSprayStroke
+                return GpuSprayStroke(layer) if spray else GpuBuildStroke(layer)
             if water is not None:
                 from random_image_viewer.drawing.gpu_water import GpuWaterStroke
                 return GpuWaterStroke(layer, texture)
             if charcoal is not None:
                 from random_image_viewer.drawing.gpu_charcoal import GpuCharcoalStroke
                 return GpuCharcoalStroke(layer, texture)
-            if brushes.is_bristles(texture):
+            if brushes.is_bristles(texture) and not plain:
                 # 🖌 every hair a strip on the card, a pen event one draw: a
                 # couple of hundred hairs at ~0.5 ms (the CPU's lines: ~15 ms)
                 return GpuBristleStroke(layer, brushes.BristleStroke(QRect(0, 0, w, h), buffers=False))
@@ -20479,6 +21567,109 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             print(f"🎮 GPU brush off, the CPU one paints: {e}")
             self._gpu_flat_failed = True
             return None
+
+    def _tile_fx_start(self, image, texture, tiles_of, amount, how):
+        """Noise / Distort on the card: the brush's coverage laid there as a
+        flat stroke's, the effect made once a tile and shown through it
+        (brushes.EffectTiles). False when it cannot - then the CPU's stroke."""
+        self._tile_fx = None
+        under = self._blend_under
+        if (under is None or under.size() != image.size() or os.environ.get('OVA_NO_TILE_FX')
+                or under.format() != QImage.Format_ARGB32_Premultiplied):
+            return False
+        gflat = self._gpu_flat_stroke(image, 'paint', False, texture, plain=True)
+        if gflat is None:
+            return False
+        try:
+            tiles = tiles_of(under, amount, into=self.__dict__.get('_tile_fx_image'), **how)
+        except Exception as e:
+            print(f"effect by tiles off for this stroke: {e!r}")
+            gflat.cancel()
+            return False
+        note = self.__dict__.get('_tile_fx_note')
+        if note is None or tiles.image is not self.__dict__.get('_tile_fx_image'):
+            note = self._tile_fx_note = {'key': None, 'rects': [], 'all': True, 'mip': False}
+        self._tile_fx_image = tiles.image
+        self._gpu_flat = gflat
+        self._tile_fx = {'tiles': tiles, 'note': note}
+        return True
+
+    def _tile_fx_fill(self, rect):
+        """The effect's tiles *rect* (stroke buffer px) touches, made; their
+        pieces noted for the card's copy of the effect's picture."""
+        fxs = self.__dict__.get('_tile_fx')
+        if fxs is None:
+            return
+        tiles, note = fxs['tiles'], fxs['note']
+        before = tiles.image.cacheKey()
+        made = tiles.fill(rect)
+        if not made:
+            return
+        if note.get('key') == before and not note.get('all'):
+            note['rects'] = list(note.get('rects') or []) + made
+            note['key'] = tiles.image.cacheKey()
+        else:
+            note['all'] = True
+
+    def _tile_fx_render(self, render):
+        """The stroke read back (its coverage) as the effect's pixels where it is."""
+        fxs = self.__dict__.get('_tile_fx')
+        if fxs is None or render is None:
+            return render
+        to_screen, image, top_left = render
+        box = QRect(top_left, image.size())
+        self._tile_fx_fill(box)
+        out = fxs['tiles'].image.copy(box)
+        p = QPainter(out)
+        p.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+        p.drawImage(0, 0, image)
+        p.end()
+        return (to_screen, out, top_left)
+
+    def _history_under(self, source, image):
+        """🕘 The picture History paints back, in the stroke buffer's own pixels
+        (*source*: (picture, view, tint) as FlatStroke takes it): what the
+        canvas's shader shows through the stroke. Kept while the view and the
+        picture stay - the next strokes cost nothing."""
+        if source is None or image is None or image.isNull():
+            return None
+        picture, view, _tint = source
+        key = (picture.cacheKey(), image.width(), image.height(),
+               tuple(round(v, 6) for v in (view.m11(), view.m12(), view.m21(), view.m22(), view.dx(), view.dy())))
+        kept = self.__dict__.get('_hist_cache')
+        if kept is not None and kept[0] == key:
+            return kept[1]
+        under = QImage(image.size(), QImage.Format_ARGB32_Premultiplied)
+        under.fill(Qt.transparent)
+        p = QPainter(under)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.setTransform(view)
+        p.drawImage(0, 0, picture)
+        p.end()
+        self._hist_cache = (key, under)
+        self._hist_note = None          # (a new picture for the card)
+        return under
+
+    def _history_render(self, render, tint):
+        """🕘 A History stroke read back from the card (its coverage, in the brush
+        colour) as FlatStroke.compose makes it: the picture's own pixels where
+        the stroke is, the brush colour mixed in by *tint*."""
+        under = self.__dict__.get('_hist_under')
+        if render is None or under is None:
+            return render
+        to_screen, image, top_left = render
+        box = QRect(top_left, image.size())
+        straight = image.convertToFormat(QImage.Format_ARGB32)
+        straight.reinterpretAsFormat(QImage.Format_RGB32)       # (the colour, opaque - not laid over black)
+        out = straight.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        p = QPainter(out)
+        p.setOpacity(max(0.0, min(1.0, 1.0 - tint)))
+        p.drawImage(0, 0, under, box.x(), box.y(), box.width(), box.height())
+        p.setOpacity(1.0)
+        p.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+        p.drawImage(0, 0, image)
+        p.end()
+        return (to_screen, out, top_left)
 
     def _gpu_brush_blend_ok(self):
         """🖍 A brush blend mode can be shown by the GPU canvas's shader (see
@@ -20506,7 +21697,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             except Exception:
                 pass
 
-    def _gpu_flat_finished(self, trail, stamps):
+    def _gpu_flat_finished(self, trail, stamps, keep=False):
         """Pen up, the stroke laid on the card: (view transform, image,
         top-left) as _finished_render gives - read back once."""
         gflat = self.__dict__.pop('_gpu_flat', None)
@@ -20521,6 +21712,18 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             if box.isEmpty():
                 gflat.cancel()
                 return None
+            if keep:
+                # 🎮 kept on the card (not read back): for _card_lay
+                try:
+                    from random_image_viewer.drawing.gpu_flat import keep_overlay
+                    from random_image_viewer.drawing import gpu_paint
+                    kept_fbo, sync = keep_overlay(gpu_paint.shared(), gflat.overlay_fbo, box)
+                    gflat.cancel()
+                    return {'to_screen': QTransform(self._stamp_to_screen), 'fbo': kept_fbo, 'sync': sync,
+                            'box': QRect(box), 'bytes': box.width() * box.height() * 4}
+                except Exception as e:
+                    print(f"🎮 stroke not kept on the card, read back: {e!r}")
+                    self._card_ahead_failed = True
             image = gflat.read_overlay(box)
             fbo = getattr(gflat, 'overlay_fbo', None)
             if fbo is not None:
@@ -20609,7 +21812,9 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         """The stroke's bleed into the wet canvas, as it is drawn: made on the
         card from the GPU stroke's own texture, drawn under it (see _gpu_overlay).
         Made at the pen-up alone, it popped in late - a blurred copy of the stroke."""
-        if (not self.wet_canvas or self.wet_water <= 0 or self.__dict__.get('_live_halo_failed')
+        if self._flow_wanted():
+            return      # (Flow on: the paint's soft edge is the simulation's own, no blurred halo)
+        if (not self._wet_applies() or self.__dict__.get('_live_halo_failed')
                 or self._stamp_trail is None or self._stamp_trail.settings.get('mode') != 'paint'
                 or self._brush_erasing() or getattr(gflat, 'overlay_fbo', None) is None
                 or getattr(self, '_stamp_to_screen', None) is None):
@@ -20641,6 +21846,240 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
     _HALO_YOUNG = 0.45          # the bleed's reach while the pen is down, share of its full
     _HALO_SETTLE_S = 1.2        # ... and how long it goes on spreading after the pen-up
 
+
+    # -- 🌊 wet paint that goes on moving ------------------------------------
+    #
+    # Flow on (Real paint panel, with the wet canvas): a painting stroke laid
+    # by the GPU brush is not burnt into its layer when the pen lifts. Its
+    # paint and bleed go into a small simulation on the card (drawing/gpu_flow:
+    # pigment afloat, pigment settled, water) that the canvas draws in the
+    # stroke's place while it runs down the Tilt, spreads wet into wet and
+    # dries. Dry - or at the next pen-down, an undo, a zoom - what it has
+    # become is read back once and kept with the stroke (stroke.flow, an image
+    # mark laid instead of its stamps), so the layer, undo and projects hold
+    # the paint where it ran. It takes the bleed's place (_halo_settle_*).
+
+    @property
+    def wet_flow(self):
+        v = self.__dict__.get('_wet_flow_on')
+        if v is None:
+            if self.__dict__.get('_settings') is None:
+                return False
+            raw = self._setting("wet_flow", False)
+            v = self._wet_flow_on = raw in (True, 'true', 'True', '1', 1)
+        return v
+
+    @property
+    def flow_tilt(self):
+        v = self.__dict__.get('_flow_tilt')
+        if v is None:
+            try:
+                v = int(float(self._setting("flow_tilt", 40) or 0))
+            except (TypeError, ValueError):
+                v = 40
+            self._flow_tilt = v = max(0, min(100, v))
+        return v
+
+    @property
+    def flow_angle(self):
+        v = self.__dict__.get('_flow_angle')
+        if v is None:
+            try:
+                v = int(float(self._setting("flow_angle", 90)))
+            except (TypeError, ValueError):
+                v = 90
+            self._flow_angle = v = -1 if v < 0 else v % 360
+        return v
+
+    def _flow_centre(self):
+        """Runs "from the centre" (flow_angle -1): the middle of the picture in
+        the stroke overlay's px - the wet paint runs out from there every way.
+        None with a direction set."""
+        if self.flow_angle >= 0 or getattr(self, '_stamp_to_screen', None) is None:
+            return None
+        try:
+            uw, uh = self._sheet_unrotated()
+            p = self._stamp_to_screen.map(QPointF(uw / 2.0, uh / 2.0))
+            return (p.x(), p.y())
+        except Exception:
+            return None
+
+    def set_wet_flow(self, on):
+        self._wet_flow_on = bool(on)
+        self._settings.setValue("wet_flow", self._wet_flow_on)
+        if on and not self.wet_canvas:
+            self.set_wet_canvas(True)       # (it is the wet canvas's paint that flows)
+        self.status.showMessage("🌊 Flow: wet paint goes on moving after the pen lifts - it runs down "
+                                "the Tilt, spreads and dries (GPU brushes, on a Normal layer)" if on
+                                else "🌊 Flow off: a stroke bleeds and stays", 5000)
+        self._sync_real_paint()
+
+    def set_flow_tilt(self, value):
+        self._flow_tilt = max(0, min(100, int(value)))
+        self._settings.setValue("flow_tilt", self._flow_tilt)
+        self.status.showMessage(f"🌊 Tilt {self._flow_tilt} %" + (" - flat: the paint only spreads"
+                                                                       if self._flow_tilt == 0 else ""), 2000)
+        self._sync_real_paint()
+
+    def set_flow_angle(self, value):
+        self._flow_angle = -1 if int(value) < 0 else int(value) % 360
+        if self._flow_angle < 0:
+            self.status.showMessage("🌊 Runs from the centre: the wet paint runs out from the middle "
+                                    "of the picture, every way", 4000)
+        self._settings.setValue("flow_angle", self._flow_angle)
+        self._sync_real_paint()
+
+    _flow_failed = False
+
+    def _flow_wanted(self):
+        """Flow would take the stroke being drawn (see _flow_start)."""
+        return bool(self._wet_applies() and not self._flow_failed and self.__dict__.get('_gpu_display'))
+
+    # the tips that are not water-borne: they never bleed, run or drip, wet canvas or not
+    _DRY_TIPS = (brushes.OIL, brushes.CHARCOAL, brushes.PENCIL, brushes.KNIFE)
+
+    def _wet_applies(self, texture=None):
+        """The wet canvas works on a stroke of the brush in hand (or of
+        *texture*): it is on, there is water in it (Water 0 %: a dry sheet),
+        and the paint is one that water carries - not oil, charcoal, pencil
+        or the knife, which stay where they are put."""
+        if not self.wet_canvas or self.wet_water <= 0:
+            return False
+        path = self.brush_settings.get('texture', '') if texture is None else texture
+        return not str(path or '').startswith(self._DRY_TIPS)
+
+    def _flow_tilt_now(self):
+        """How steep the sheet stands, 0..1: the Tilt with Flow on, flat without
+        (the wet paint then only spreads into the wet paper)."""
+        return self.flow_tilt / 100.0 if self.wet_flow else 0.0
+
+    def _flow_view_key(self):
+        """The view the flowing paint was laid in: another one (a zoom, a pan,
+        a resize) and it is baked where it is."""
+        label = self.image_label
+        return (label.zoom_factor, int(label.pan_offset_x), int(label.pan_offset_y), label.width(),
+                label.height(), self.rotation_angle, self.flipped_h, self.flipped_v)
+
+    def _flow_start(self, stroke):
+        """🌊 The stroke just drawn handed to the flow (see above). True when
+        it flows; False: the bleed's own way (_halo_settle_start)."""
+        if not self._wet_applies(getattr(stroke, 'texture', None)) or self._flow_failed:
+            return False        # (the wet canvas's paint is the simulation's; Flow adds the tilt)
+        last = self.__dict__.get('_last_gpu_overlay')
+        layer = self.active_layer
+        if (last is None or self.__dict__.get('_bb_under') is not None
+                or getattr(self, '_stamp_to_screen', None) is None or not self.__dict__.get('_gpu_display')
+                or self._live_with_effects()):
+            return False
+        to_picture, ok = self._stamp_to_screen.inverted()
+        if not ok:
+            return False
+        try:
+            from random_image_viewer.drawing.gpu_flow import WetFlow
+            fbo, _bounds, (ow, oh) = last
+            # (no bleed halo under it: the water's own seeping makes the soft edge)
+            sim = WetFlow(ow, oh, fbo.texture(), None, self.wet_water / 100.0, self._flow_tilt_now(),
+                          self.flow_angle, seed=self.__dict__.get('_wet_seed') or 0.0,
+                          size=self.line_thickness * abs(self._stamp_to_screen.determinant()) ** 0.5)
+            sim.set_tilt(self._flow_tilt_now(), self.flow_angle, self._flow_centre())
+        except Exception as e:
+            print(f"🌊 flow off (the bleed as before): {e!r}")
+            self._flow_failed = True
+            return False
+        self.__dict__.pop('_last_gpu_overlay', None)
+        stroke.flow = {'pending': True}         # (not laid from its stamps meanwhile: see _paint_marks_loop)
+        stroke.halo = None
+        stroke.render = None
+        self._flow = {'sim': sim, 'stroke': stroke, 'layer': layer, 'to_picture': to_picture,
+                      'view': self._flow_view_key(),
+                      'picture': self.current_image, 't': time.perf_counter(),
+                      'opacity': layer.opacity / 100.0 if layer.visible else 0.0}
+        timer = self.__dict__.get('_flow_timer')
+        if timer is None:
+            timer = self._flow_timer = QTimer(self)
+            timer.setInterval(33)
+            timer.timeout.connect(self._flow_tick)
+        timer.start()
+        return True
+
+    def _flow_tick(self):
+        s = self.__dict__.get('_flow')
+        if s is None:
+            self._flow_timer.stop()
+            return
+        if (s['view'] != self._flow_view_key() or s['picture'] != self.current_image
+                or getattr(self, '_view_in_motion', False)):
+            self._halo_settle_finish()          # the view moved on: baked where it is
+            return
+        now = time.perf_counter()
+        dt, s['t'] = now - s['t'], now
+        sim = s['sim']
+        try:
+            sim.set_tilt(self._flow_tilt_now(), self.flow_angle, self._flow_centre())   # (the dial works while it runs)
+            sim.step(dt)
+        except Exception as e:
+            print(f"🌊 flow step failed: {e!r}")
+            self._flow_failed = True
+            self._halo_settle_finish()
+            return
+        gpu = self.__dict__.get('_gpu_canvas')
+        if gpu is not None and gpu.active:
+            gpu._full = True
+            gpu.update()
+        if sim.done:
+            self._halo_settle_finish()
+
+    def _flow_finish_now(self):
+        """The flowing paint baked: read back once and kept with its stroke."""
+        s = self.__dict__.pop('_flow', None)
+        timer = self.__dict__.get('_flow_timer')
+        if timer is not None:
+            timer.stop()
+        if s is None:
+            return
+        stroke, sim = s['stroke'], s['sim']
+        flow = None
+        try:
+            image, box = sim.read()
+            if image is not None:
+                b = s['to_picture']
+                corners = [b.map(QPointF(x, y)) for x, y in ((box.x(), box.y()), (box.x() + box.width(), box.y()),
+                                                              (box.x(), box.y() + box.height()))]
+                flow = {'image': image, 'corners': [(c.x(), c.y()) for c in corners]}
+        except Exception as e:
+            print(f"🌊 the flowed paint could not be read (the stroke as drawn): {e!r}")
+        finally:
+            try:
+                sim.release()
+            except Exception:
+                pass
+        layer = next((L for L in self.layers if any(m is stroke for _k, m in self._ordered_marks(L))), None)
+        if layer is None:
+            stroke.flow = flow          # (its painting is not the one shown: kept for when it is laid)
+            return
+        marks = layer.marks['drawn_free_strokes']
+        if marks and marks[-1] is stroke and self.current_image and sum(1 for _ in self._ordered_marks(layer)) > 1:
+            # the layer steps back one mark through its kept patches, the stroke
+            # comes back with its flowed paint and is laid at the next redraw
+            marks.pop()
+            try:
+                self._layer_canvas(layer, list(self._ordered_marks(layer)))
+            except Exception as ex:
+                print(f"🌊 the layer's step back failed, laid again whole: {ex!r}")
+                layer.raster = None
+                layer.canvas_patches = []
+                layer.height_map = None
+            self._redo_forget(stroke)
+            stroke.flow = flow
+            marks.append(stroke)
+        else:
+            stroke.flow = flow
+            layer.raster = None
+            layer.canvas_patches = []
+            layer.height_map = None
+            self._invalidate_line_caches()
+        self._layer_redraw_timer.start()
+
     def _halo_settle_start(self, stroke, size_px):
         """💦 After the pen-up the water goes on working: the stroke's bleed on the
         card (the live halo, from the finished GPU stroke's texture) spreads from
@@ -20648,6 +22087,13 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         bakes its halo (_halo_settle_finish). As Rebelle's wet paint: it moves
         after you lift the pen, it does not pop in. True when it settles so
         (a GPU stroke on the GPU canvas, not a brush blend); else bake now."""
+        if self._flow_start(stroke):
+            return True         # 🌊 it flows instead (and is baked when dry)
+        if self._flow_wanted():
+            # (it could not this time - a brush blend, effects over it: then it
+            # lies as drawn. Never the wide blurred bleed in its place.)
+            self.__dict__.pop('_last_gpu_overlay', None)
+            return True
         halo = self.__dict__.get('_live_halo')
         last = self.__dict__.pop('_last_gpu_overlay', None)
         if (halo is None or halo.box is None or last is None or self.__dict__.get('_bb_under') is not None
@@ -20700,6 +22146,13 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         the stroke laid again with it - it is the layer's last mark, so taking it
         off and putting it back goes through the layer's kept patches, not the
         whole layer again."""
+        if self.__dict__.get('_flow') is not None:
+            try:
+                self._flow_finish_now()         # 🌊 the flowing paint, baked where it is
+            except Exception as ex:
+                import traceback
+                print(f"🌊 flow finish failed: {ex!r}\n{traceback.format_exc()}")
+                self.__dict__.pop('_flow', None)
         try:
             self._halo_settle_finish_now()
         except Exception as ex:
@@ -20749,6 +22202,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 layer.raster = None
                 layer.canvas_patches = []
                 layer.height_map = None
+            self._redo_forget(stroke)
             stroke.halo = halo
             marks.append(stroke)
         else:
@@ -20862,7 +22316,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         later, it would blend with whatever is there by then instead.)
         True when kept."""
         live = getattr(self, '_flat_live', None)
-        render = self._finished_render(trail, stamps)
+        render = self._tile_fx_render(self._finished_render(trail, stamps))
         self._blend_under = None
         if render is None:
             return False
@@ -20924,13 +22378,13 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         part = image.copy(box).convertToFormat(QImage.Format_ARGB32_Premultiplied)
         return (QTransform(to_screen), part, box.topLeft())
 
-    def _finished_render(self, trail, stamps):
+    def _finished_render(self, trail, stamps, keep=False):
         """The flat stroke just drawn, as the live buffers have it: (view
         transform, image, top-left), or None. Laying all its stamps again for
         the redraw after the pen lifts took tens of ms, for the same pixels."""
         gflat = self.__dict__.get('_gpu_flat')
         if gflat is not None:
-            return self._gpu_flat_finished(trail, stamps)
+            return self._gpu_flat_finished(trail, stamps, keep=keep)
         live = self._flat_live
         self._flat_live = None
         if live is None or getattr(self, '_stamp_to_screen', None) is None:
@@ -20959,6 +22413,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             return False
         if self.__dict__.get('_pic_nofx') and self.__dict__.get('_gpu_display'):
             return False        # ✨ the effects are the GPU canvas's pass: the stroke goes under it there
+        if self._fx_paint_over() or self._gpu_display_ok():
+            return False        # (never on the CPU while the graphics card shows the view)
         return (self.active_layer.effects and self._any_effect_on()
                 and self.lines_visible and self.image_visible and self.current_image
                 and not is_video_file(self.current_image)
@@ -21146,9 +22602,15 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 live_hairs = (self._flat_live if self._flat_live is not None
                               else getattr(self.__dict__.get('_gpu_flat'), 'model', None))
                 stroke.gpu_render = self.__dict__.get('_gpu_flat') is not None
-                stroke.render = (self._finished_render(trail, stamps)
-                                 or self._live_stroke_render(trail, stamps))
-                if (self.wet_canvas and stroke.render is not None
+                ahead_layer = self.active_layer if self._card_ahead_wanted(trail) else None
+                made = self._finished_render(trail, stamps, keep=ahead_layer is not None)
+                if isinstance(made, dict):
+                    stroke.pending = made       # 🎮 on the card: laid into its layer there (below)
+                else:
+                    stroke.render = made or self._live_stroke_render(trail, stamps)
+                if stroke.gpu_render and trail.settings['mode'] == 'history':
+                    stroke.render = self._history_render(stroke.render, trail.settings['mix'] / 100.0)
+                if (self._wet_applies(stroke.texture) and stroke.render is not None
                         and trail.settings['mode'] == 'paint'):
                     # 💦 bled into the wet canvas (the brush size in the render's px) - after
                     # the water has spread for a moment where the card shows it spreading
@@ -21160,6 +22622,16 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                     stroke.stamps = live_hairs.stamped(list(stroke.stamps))
                 self.drawn_free_strokes.append(stroke)
                 self._undo_stack.append('free_stroke')
+                if stroke.pending is not None:
+                    done = False
+                    try:
+                        done = self._card_lay(ahead_layer, stroke)
+                    except Exception as e:
+                        import traceback
+                        print(f"🎮 stroke not laid on the card, the usual way: {e!r}\n{traceback.format_exc()}")
+                        self._card_ahead_failed = True
+                    if not done:
+                        self._card_render(stroke)       # read back now: the pen-up as it was
             self.apply_tool_cursor()    # the outline turns back to the pen's lean
         elif (self.current_stroke is not None and len(self.current_stroke) > 1
                 and self.__dict__.get('_bb_under') is not None and self._bake_brush_blend(None, None)):
@@ -21197,6 +22669,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         self.__dict__.pop('_last_gpu_overlay', None)
         self._erase_live = None
         self._bb_under = self._bb_preview = None
+        self._hist_under = None
+        self._tile_fx = None
         self.stroke_update_timer.stop()
         self.drawing_cache = None
         self.temp_stroke_overlay = None
@@ -21392,6 +22866,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
 
     def undo_last_line(self):
         """Remove the most recently added annotation in chronological order."""
+        if self.__dict__.get('_flow') is not None:
+            self._halo_settle_finish()      # 🌊 (paint still flowing: baked first, then undone whole)
         # Cancel a half-drawn free line first (no stack entry for an uncommitted line).
         if self.current_line_start is not None:
             self.current_line_start = None
@@ -21460,9 +22936,9 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         return redo
 
     def _after_undo_redo(self):
-        if hasattr(self, '_lut_process_cache'):
-            self._lut_process_cache.clear()
-        self.enhancement_cache.clear()
+        # (the picture through its effects is NOT thrown away: it holds the picture
+        # before any mark goes on - its key has no paint in it - and making it again
+        # was an effects pass on the CPU at every undo and redo: 160 ms with edges on)
         self.scaled_cache.clear()
         if self.current_image:
             self.display_image(self.current_image)
@@ -21660,6 +23136,8 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
     def paint_dot_grid(self, painter):
         """The ∴ dot grid and the ✛ cross grid, those on, onto *painter*
         (canvas / label coordinates)."""
+        if self.canvas_mask and self.current_image and not self._guides_off_for_video():
+            self.paint_canvas_mask(painter)         # the paint past the canvas's edges, hidden
         if self.canvas_weave and self.current_image and not self._guides_off_for_video():
             self.paint_canvas_weave(painter)        # 🧵 the canvas's texture, under the guides
         if self.show_wet_paint and self.current_image and not self._guides_off_for_video():
@@ -21806,6 +23284,79 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             gpu.update()
         self.status.showMessage(f"⌜ Corner marks {'on' if on else 'off'}", 2500)
 
+    # -- the paint past the canvas's edges, hidden -------------------------------
+    #
+    # A brush stroke runs on past the sheet's edge, and what lies out there shows
+    # on the surround (darker, over the black). With this on, everything outside
+    # the canvas - and, in Studio, outside the picture beside it - is covered
+    # with the surround's own colour, as a mat over a painting: the paint is
+    # still there (a view setting - nothing is cut off, saving is as before).
+    # Drawn over the stroke being laid too, so it never shows out there.
+
+    @property
+    def canvas_mask(self):
+        v = self.__dict__.get('_canvas_mask')
+        if v is None:
+            if self.__dict__.get('_settings') is None:
+                return False
+            v = self._canvas_mask = str(self._setting("canvas_mask", "false")).lower() in ("true", "1")
+        return v
+
+    def set_canvas_mask(self, on):
+        self._canvas_mask = bool(on)
+        self._settings.setValue("canvas_mask", "true" if on else "false")
+        self.image_label.update()
+        gpu = self.__dict__.get('_gpu_canvas')
+        if gpu is not None and gpu.active:
+            gpu._full = True
+            gpu.update()
+        self.status.showMessage("Paint past the canvas's edges: " + ("hidden" if on else "shown"), 2500)
+
+    def toggle_canvas_mask(self):
+        self.set_canvas_mask(not self.canvas_mask)
+
+    def _sheet_regions(self):
+        """The canvas - in Studio the painting and the picture - as
+        (x, y, w, h) on the sheet, or None."""
+        try:
+            uw, uh = self._sheet_unrotated()
+        except Exception:
+            return None
+        regions = [(0, 0, uw, uh)]
+        if getattr(self, 'studio_mode', False):
+            parts = self._export_parts()
+            if 'painting' in parts and 'picture' in parts:
+                regions = [(r.x(), r.y(), r.width(), r.height())
+                           for r in (parts['painting'], parts['picture'])]
+        return regions
+
+    def paint_canvas_mask(self, painter):
+        from PySide6.QtGui import QPainterPath
+        to_screen = self._fill_screen_mapper()
+        regions = self._sheet_regions()
+        if to_screen is None or not regions:
+            return
+        outside = QPainterPath()
+        outside.setFillRule(Qt.OddEvenFill)
+        label = self.image_label
+        outside.addRect(QRectF(-2, -2, label.width() + 4, label.height() + 4))
+        try:
+            dpr = float(label.devicePixelRatioF()) or 1.0
+        except Exception:
+            dpr = 1.0
+        for rx, ry, rw, rh in regions:
+            # (on whole device pixels: the canvas's own edge, not half a pixel of mat over it)
+            corners = [to_screen(x, y) for x, y in ((rx, ry), (rx + rw, ry), (rx + rw, ry + rh), (rx, ry + rh))]
+            hole = QPainterPath()
+            hole.addPolygon(QPolygonF([QPointF(round(c.x() * dpr) / dpr, round(c.y() * dpr) / dpr) for c in corners]))
+            hole.closeSubpath()
+            outside = outside.subtracted(hole)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setPen(Qt.NoPen)
+        painter.fillPath(outside, self._canvas_brush())
+        painter.restore()
+
     def paint_corner_marks(self, painter):
         to_screen = self._fill_screen_mapper()
         if to_screen is None:
@@ -21923,6 +23474,12 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
     def set_wet_canvas(self, on):
         self._wet_canvas_on = bool(on)
         self._settings.setValue("wet_canvas", self._wet_canvas_on)
+        if not on and self.wet_flow:
+            # (Flow is the wet canvas's: left lit on a dry sheet it reads as water still in play)
+            self._wet_flow_on = False
+            self._settings.setValue("wet_flow", False)
+        if not on:
+            self._halo_settle_finish()      # what was still running is laid where it is
         self.status.showMessage("💦 Wet canvas: paint stays wet and bleeds into the canvas as you lift "
                                 "the pen (Water: how far)" if on else "💦 The canvas is dry again", 4000)
         self._sync_real_paint()
@@ -22520,6 +24077,10 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         corners.setCheckable(True)
         corners.setChecked(self.corner_marks)
         corners.toggled.connect(self.set_corner_marks)
+        mat = menu.addAction("▣ Hide the paint past the canvas's edges (Ctrl+Shift+M)")
+        mat.setCheckable(True)
+        mat.setChecked(self.canvas_mask)
+        mat.toggled.connect(self.set_canvas_mask)
         fit = menu.addAction("⊞ Fit to the canvas (start and end on its corners)")
         fit.setCheckable(True)
         fit.setChecked(self.cross_grid_fit)
@@ -22738,7 +24299,13 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             fill = getattr(layer, 'fill', None)
             if fill is not None and QColor(fill).rgb() == old.rgb():
                 layer.fill = QColor(color)
-        if not self._recolour_sketch(old, color):
+        if self.studio_mode and self.current_image and old.rgb() != color.rgb():
+            # the Studio canvas is part of the sheet the view is made from: made again
+            self._studio_kept = None
+            self.clear_lut_cache()
+            self._invalidate_line_caches()
+            self.display_image(self.current_image)
+        elif not self._recolour_sketch(old, color):
             self._layer_redraw_timer.start()
         self._sync_real_paint()
 
@@ -22962,7 +24529,9 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         # ◧✨← the canvas shows the picture through the effects (a study to
         # start from); kept while the picture and the effects stay the same.
         study = self._fx_projected() and self._any_effect_on()
-        key = (base.cacheKey(), self._fx_settings_sig() if study else None)
+        # (the sheet's colour in the key: kept by the picture alone, the canvas stayed
+        # the colour it was first made in whatever was picked afterwards)
+        key = (base.cacheKey(), self._fx_settings_sig() if study else None, tuple(self._CANVAS_FILL))
         kept = self._studio_kept
         if kept is not None and kept[0] == key:
             return kept[1]
@@ -23227,8 +24796,9 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         self._project_picture = self.current_image
         self._project_saved_marks = self._marks_signature()
         self._settings.setValue("project_dir", os.path.dirname(path))
+        self._remember_project(path)
         self._update_title()
-        self.status.showMessage(f"💼 Saved {os.path.basename(path)}", 4000)
+        self.status.showMessage(f"💼 Saved {os.path.abspath(path)}", 6000)
         return True
 
     def open_project(self, path=None):
@@ -23254,6 +24824,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         self._project_picture = self.current_image
         self._project_saved_marks = self._marks_signature()
         self._settings.setValue("project_dir", os.path.dirname(path))
+        self._remember_project(path)
         self._update_title()
         self.status.showMessage(f"💼 Opened {os.path.basename(path)}", 4000)
         return True
@@ -26862,8 +28433,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         path = self.current_image
         if (label is None or pic is None or pic.isNull() or not path
                 or is_video_file(path) or is_animated_image(path) or is_audio_file(path)
-                or getattr(self, '_pdf_doc', None) is not None or self._frame_timer.isActive()
-                or self._picture_look() != (100, 'Normal') or self._sel is not None):
+                or getattr(self, '_pdf_doc', None) is not None or self._frame_timer.isActive()):
             return None
         if not self.image_visible and any(
                 layer.visible and layer.blend != 'Normal' and layer.has_content() for layer in self.layers):
@@ -26892,7 +28462,17 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             sheet_tf.scale(original_size.width() * sx / 16.0, original_size.height() * sy / 16.0)
             items.append((solid[1], sheet_tf, 1.0, None, None))
         if self.image_visible:
-            items.append((pic, pic_tf, 1.0, None, None))
+            # (the picture's own opacity and blend mode, here too: with either set
+            # the whole view left the graphics card - 50 ms a pen event, 0.3 s a pen-up)
+            look_opacity, look_blend = self._picture_look()
+            if look_blend != 'Normal' and look_blend in BLEND_MODES:
+                kept = self.__dict__.get('_gpu_pic_image')
+                if kept is None or kept[0] != pic.cacheKey():
+                    kept = self._gpu_pic_image = (pic.cacheKey(), pic.toImage().convertToFormat(
+                        QImage.Format_ARGB32_Premultiplied))
+                items.append((kept[1], pic_tf, look_opacity / 100.0, BLEND_MODES[look_blend], None))
+            else:
+                items.append((pic, pic_tf, look_opacity / 100.0, None, None))
         # ✨ the effects as the canvas's own pass (see _gpu_fx_spec): the
         # layers with ✨ on go under it, the others over it
         fx = self._gpu_fx_spec() if self.__dict__.get('_pic_nofx') else None
@@ -26914,13 +28494,15 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 marks = list(self._ordered_marks(layer))
                 paint = [(kind, m) for kind, m in marks if not self._is_guide(kind, m)]
                 guides_all += [(kind, m) for kind, m in marks if self._is_guide(kind, m)]
-                canvas, rect, k = self._layer_canvas(layer, paint)
+                canvas, rect, k = self._layer_canvas(layer, paint, ahead_ok=(target == 'canvas'))
                 mode = BLEND_MODES[layer.blend] if layer.blend != 'Normal' else None
                 window = self.__dict__.get('_gpu_canvas') if target == 'canvas' else self.__dict__.get('_gpu_view')
                 hm = getattr(layer, 'height_map', None) if layer.impasto else None
                 # ⛰ lit on the graphics card from its thickness map (every
                 # frame, nothing on the CPU) - a Normal layer whose map is there
-                on_gpu = (hm is not None and mode is None and hm.get('packed') is not None
+                # (in a blend mode too: lit there into a picture, and that blended -
+                # GpuView._impasto_picture)
+                on_gpu = (hm is not None and hm.get('packed') is not None
                           and hm['canvas'] == (canvas.cacheKey() >> 32)
                           and not (window is not None and window.__dict__.get('_impasto_failed')))
                 source = self._canvas_lit(layer, canvas, k) if (layer.impasto and not on_gpu) else canvas
@@ -26964,19 +28546,9 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             # decided as each frame is drawn: the scene outlives the pen-down)
             items.append((None, QTransform(), 1.0, None, {'draw': self._gpu_stroke_under_fx}))
             items.append((None, QTransform(), 1.0, None,
-                          {'fx': fx, 'rect': pic_tf.mapRect(QRectF(0, 0, pic.width(), pic.height()))}))
+                          {'fx': fx, 'rect': self._gpu_fx_rect(
+                              view, pic_tf.mapRect(QRectF(0, 0, pic.width(), pic.height())))}))
         items += over
-        if self._fx_layers_on() and not fx_pass:
-            # ◧ the picture with its paint through the effects, over it all
-            # but the guides (see _studio_fx_patch)
-            patch = self._studio_fx_patch() if self._gpu_fx_patch_ok() else None
-            if patch is None:
-                return None
-            image, where = patch
-            patch_tf = QTransform()
-            patch_tf.translate(where.x(), where.y())
-            patch_tf.scale(where.width() / image.width(), where.height() / image.height())
-            items.append((image, patch_tf * to_view, 1.0, None, None))
         notes = (self.__dict__.get('_canvas_notes') or {}).get(target)
         if notes:
             for serial in [s_ for s_ in notes if s_ not in seen]:
@@ -27087,6 +28659,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 from random_image_viewer.widgets.gpu_view import GpuCanvasWindow
                 gpu = self._gpu_canvas = GpuCanvasWindow(self, self.image_label)
                 gpu.live_merge = self._live_merge   # a blended layer takes its stroke in (see _blend_layer)
+                gpu.live_merge_tooth = self._live_merge_tooth   # ... and a toothed Normal one (_draw_layer_texture)
             except Exception as e:
                 print(f"🎮 GPU canvas off: {e}")
                 gpu = None
@@ -27110,7 +28683,10 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         if not (self.has_marks() or getattr(self, 'free_draw_mode', False)
                 or getattr(self, 'fill_mode', None) or getattr(self, 'line_drawing_mode', False)
                 or getattr(self, 'horizontal_line_drawing_mode', False)
-                or getattr(self, 'free_line_drawing_mode', False)):
+                or getattr(self, 'free_line_drawing_mode', False)
+                # (a bare picture with effects the canvas's own pass can do: its
+                # sliders move at no cost there too - see _gpu_fx_spec)
+                or self._gpu_fx_ok()):
             return False
         path = self.current_image
         if (is_video_file(path) or is_audio_file(path) or getattr(self, '_video_playing', False)
@@ -27124,10 +28700,18 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         # (paint under the effects: the plain way - but in ◧ Studio with the
         # effects on the picture only, the picture's part laid over as one
         # patch, see _studio_fx_patch)
-        if ((self._fx_layers_on() and not self._gpu_fx_patch_ok() and not self._gpu_fx_ok())
-                or getattr(self, 'crop_mode', False) or getattr(self, 'select_mode', False)
-                or getattr(self, 'eraser_mode', False)
-                or getattr(self, 'color_snap_mode', False) or self._sel is not None
+        # (paint under effects: the canvas's own pass, or - effects it cannot do - the
+        # paint over them, _fx_paint_over. Never the CPU's patch: that is gone.)
+        # (crop and select - and a selection being moved - stay on the card too: their
+        # frames, the dimming, the selection's picture following the pointer are drawn
+        # over it by _gpu_tool_overlay. On the plain canvas every pointer move was the
+        # whole view put together by the CPU.)
+        if (getattr(self, 'eraser_mode', False)
+                # (not the eyedropper: it reads the view's own frame - _view_pixmap makes
+                # it when the canvas is ahead - and only needs the cursor. Sent to the
+                # plain canvas for the time of a pick, the whole painting changed under
+                # the cursor: the window's resolution, the canvas's tooth laid the CPU's
+                # way, flowing paint fixed where it was)
                 or self.current_erase_stroke):
             return False
         if (getattr(self, 'is_drawing_free_stroke', False) and self._brush_erasing()
@@ -27163,6 +28747,14 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                     p.setPen(QPen(colour, width, Qt.SolidLine, Qt.SquareCap))
                     p.drawLine(*self._hairline_points(p, ends, width))
         label.paint_tool_overlay(p)
+        frame = self._crop_screen_rect()
+        if frame is not None:
+            label._paint_crop_frame(frame, p)       # ✂ the crop frame, the rest dimmed
+            p.setClipping(False)
+            if area is not None:
+                p.setClipRect(area)
+        if self._sel is not None or self._sel_lasso:
+            self.paint_selection_overlay(p)         # ⬚ the selection and its frame
         if self.mask_mode and self._mask_view is not None:
             # 🎭 the colour mask in red (drawn on the plain canvas only, it
             # sat hidden under this one wherever there was paint - ◧ Studio)
@@ -27256,17 +28848,83 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             self._cpu_frame_stale = False
         return self.image_label.pixmap()
 
+    def _live_merge_tooth(self, gpu, layer_image, area):
+        """For GpuView._draw_layer_texture: the paint to lay into *layer_image*
+        (a Normal layer drawn with the canvas's tooth) before the tooth - the
+        GPU stroke being drawn on it, or its last stroke's paint still flowing -
+        as (texture id, w, h, stroke px per canvas px, x0, y0, alpha). So the
+        stroke looks while it is drawn (and while it flows) as it will in its
+        layer: toothed on its own it did not - a thin white glaze over red
+        showed nothing until the pen lifted and the next stroke fixed it.
+        None otherwise (the overlay draws it, _gpu_overlay)."""
+        label = self.image_label
+        pm = label.pixmap()
+        if pm is None or pm.isNull():
+            return None
+        dpr = pm.devicePixelRatio() or 1.0
+        sw, sh = pm.width() / dpr, pm.height() / dpr
+        x0, y0 = (label.width() - sw) // 2, (label.height() - sh) // 2
+
+        def on(layer):
+            canvas = (layer.raster or {}).get('image') if layer is not None else None
+            return (canvas is not None and (canvas.cacheKey() >> 32) == (layer_image.cacheKey() >> 32)
+                    and not layer.impasto and layer.visible and getattr(layer, 'blend', 'Normal') == 'Normal')
+
+        flowing = self.__dict__.get('_flow')
+        if flowing is not None:
+            if flowing['view'] != self._flow_view_key() or not on(flowing.get('layer')):
+                return None
+            sim = flowing['sim']
+            sim.wait()
+            return (sim.texture_id, sim.w, sim.h, sim.w / max(1.0, sw), x0, y0, 1.0)
+        live = self.live_stroke_overlay()
+        gflat = self.__dict__.get('_gpu_flat')
+        if (live is None or gflat is None or live[2] is not None or self.__dict__.get('_erase_live')
+                or self._brush_erasing() or self.__dict__.get('_bb_under') is not None
+                or self.__dict__.get('_live_halo') is not None and self._live_halo.box is not None
+                # (History, and an effect under the brush: the stroke is only their coverage, in
+                # the brush colour - the overlay's shader puts the picture in its place. Laid in
+                # here it showed as plain brush colour until the pen lifted)
+                or self.__dict__.get('_hist_under') is not None or self.__dict__.get('_tile_fx') is not None
+                or not on(self.active_layer)):
+            return None
+        if hasattr(gflat, 'wait'):
+            gflat.wait()
+        ow, oh = gflat.overlay_size
+        # stroke px per canvas px from the stroke's own buffer: the card's texture may be
+        # bigger than it (its buffers only grow - a bigger window earlier), and counted by
+        # the texture's width the stroke was drawn shrunk towards the top-left corner
+        k = live[0].width() / max(1.0, sw)
+        return (gflat.overlay_texture_id, ow, oh, k, x0, y0, getattr(self, '_live_ink_alpha', 1.0))
+
     def _live_merge(self, gpu, layer_image, area):
         """For GpuView._blend_layer: the stroke being drawn, when it is on
         *layer_image* (the active layer's image, in a blend mode), as
         (texture id, w, h, stroke px per canvas px, x0, y0, alpha) - to be
-        laid into the layer before it is blended. None otherwise."""
+        laid into the layer before it is blended. None otherwise. Its last
+        stroke's paint still flowing (🌊 _flow) is laid in the same way."""
+        flowing = self.__dict__.get('_flow')
+        if flowing is not None:
+            fl = flowing.get('layer')
+            fcanvas = (fl.raster or {}).get('image') if fl is not None else None
+            pm_ = self.image_label.pixmap()
+            if (fcanvas is None or (fcanvas.cacheKey() >> 32) != (layer_image.cacheKey() >> 32)
+                    or flowing['view'] != self._flow_view_key() or pm_ is None or pm_.isNull()
+                    or fl.impasto or not fl.visible):
+                return None
+            dpr_ = pm_.devicePixelRatio() or 1.0
+            sw_, sh_ = pm_.width() / dpr_, pm_.height() / dpr_
+            sim = flowing['sim']
+            sim.wait()
+            return (sim.texture_id, sim.w, sim.h, sim.w / max(1.0, sw_), (self.image_label.width() - sw_) // 2,
+                    (self.image_label.height() - sh_) // 2, 1.0)
         live = self.live_stroke_overlay()
         if live is None:
             return None
         image, _opacity, mode = live
         layer = self.active_layer
-        if mode is None or layer.impasto or not layer.visible or self.__dict__.get('_erase_live'):
+        if (mode is None or layer.impasto or not layer.visible or self.__dict__.get('_erase_live')
+                or self.__dict__.get('_hist_under') is not None):       # (History: see _live_merge_tooth)
             return None
         canvas = (layer.raster or {}).get('image')
         if canvas is None or (canvas.cacheKey() >> 32) != (layer_image.cacheKey() >> 32):
@@ -27283,7 +28941,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         gflat = self.__dict__.get('_gpu_flat')
         if gflat is not None:
             ow, oh = gflat.overlay_size
-            return (gflat.overlay_texture_id, ow, oh, ow / max(1.0, sw), x0, y0, ink)
+            return (gflat.overlay_texture_id, ow, oh, k, x0, y0, ink)       # (k: see _live_merge_tooth)
         # the CPU's stroke buffer: a premultiplied copy kept beside it, the
         # piece redrawn this frame brought over and sent up (not all of it)
         kept = self.__dict__.get('_live_mirror')
@@ -27342,6 +29000,25 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                 if not (hspec is not None and gpu.draw_texture_toothed(
                         p, shalo.texture_id, shalo.w, shalo.h, to_canvas, settle['opacity'], area, hspec)):
                     gpu.draw_texture_id(p, shalo.texture_id, shalo.w, shalo.h, to_canvas, settle['opacity'], area)
+        flowing = self.__dict__.get('_flow')
+        if (flowing is not None and gpu is not None and flowing['view'] == self._flow_view_key()
+                and not gpu.__dict__.get('_live_merged')):       # (else laid into its layer: _live_merge_tooth)
+            # 🌊 the last stroke's paint, still running: in its place among the layers
+            pm = label.pixmap()
+            if pm is not None and not pm.isNull():
+                sim = flowing['sim']
+                dpr = pm.devicePixelRatio() or 1.0
+                sw, sh = pm.width() / dpr, pm.height() / dpr
+                fx0, fy0 = (label.width() - sw) // 2, (label.height() - sh) // 2
+                fk = sim.w / max(1.0, sw)
+                sim.wait()
+                ft = QTransform(1.0 / fk, 0, 0, 1.0 / fk, fx0, fy0)
+                # on the canvas's threads, as the stroke was while it was drawn and as its
+                # layer will show it: drawn plain, it changed look at the pen-up and again dry
+                fspec = self._tooth_spec_stroke(sim.w, sim.h)
+                if not (fspec is not None and gpu.draw_texture_toothed(
+                        p, sim.texture_id, sim.w, sim.h, ft, flowing['opacity'], area, fspec)):
+                    gpu.draw_texture_id(p, sim.texture_id, sim.w, sim.h, ft, flowing['opacity'], area)
         if live is not None and gflat is None and self._gl_live_shown(flat_live):
             # 🎮 Smear / Push on the card: drawn from their own texture
             gflat = flat_live._gl
@@ -27392,6 +29069,30 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
                         live = None
                     elif gpu.draw_texture_id(p, gflat.overlay_texture_id, ow, oh, to_canvas, opacity, area):
                         live = None     # (the shader would not: the stroke as it is, blended at pen-up)
+                elif self.__dict__.get('_tile_fx') is not None:
+                    # an effect under the brush (Noise, Distort): its picture through the stroke
+                    fxs = self._tile_fx
+                    shown = fxs['tiles'].image
+                    if gpu.draw_brush_blend(p, gflat.overlay_texture_id, (ow, oh),
+                                            (shown.width(), shown.height()), shown, fxs['note'], to_canvas,
+                                            opacity, 1.0, ('under',), area):
+                        live = None
+                    elif gpu.draw_texture_id(p, gflat.overlay_texture_id, ow, oh, to_canvas, opacity, area):
+                        live = None
+                elif self.__dict__.get('_hist_under') is not None:
+                    # 🕘 History: the picture through the stroke, on the card
+                    hist = self._hist_under
+                    note = self.__dict__.get('_hist_note')
+                    if note is None:
+                        note = self._hist_note = {'key': None, 'rects': [], 'all': True, 'mip': False}
+                    keep = 1.0 - max(0.0, min(1.0, self.brush_settings.get('mix', 0) / 100.0))
+                    if gpu.draw_brush_blend(p, gflat.overlay_texture_id, (ow, oh),
+                                            (hist.width(), hist.height()), hist, note, to_canvas,
+                                            opacity, getattr(self, '_live_ink_alpha', 1.0),
+                                            ('history', keep), area):
+                        live = None
+                    elif gpu.draw_texture_id(p, gflat.overlay_texture_id, ow, oh, to_canvas, opacity, area):
+                        live = None
                 else:
                     # 🧵 on the canvas's threads as it is laid (the layer is
                     # toothed on the card too: no change when the pen lifts)
@@ -28891,6 +30592,12 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
         # Set default folder if it exists
         default_folder = r"Y:\_REFERENCES_MAIN"
         start_dir = default_folder if os.path.exists(default_folder) else ""
+        # ... or beside the folder opened last (its parent: the next one is usually a neighbour)
+        for last in self.recent_folders():
+            parent = os.path.dirname(last.rstrip("\\/"))
+            if parent and os.path.isdir(parent):
+                start_dir = parent
+                break
         
         add = self._wants_add()
         title = ("Add Folders to the Current List" if add else "Select Image Folders") + \
@@ -28905,6 +30612,121 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             # Mixed playlist: images, videos, GIFs, and PDF/EPUB/CBR all walk
             # through the same Next/Previous flow.
             self._load_playlist(folders, source="from folder dialog", append=add)
+
+    # -- 📂 recent folders -----------------------------------------------------
+    #
+    # Every folder opened (the dialog, a drop, this list itself) is remembered,
+    # newest first, in the settings - so the same folder is one click away the
+    # next time the app starts, not a walk through the dialog.
+
+    _RECENT_FOLDERS_MAX = 15
+
+    def recent_folders(self):
+        try:
+            got = json.loads(self._setting("recent_folders", "[]") or "[]")
+        except (TypeError, ValueError):
+            got = []
+        return [f for f in got if isinstance(f, str) and f]
+
+    def _remember_folders(self, paths):
+        """*paths* just opened (files and / or folders): the folders among them -
+        a file's own folder for a file - go to the top of the recent list."""
+        new = []
+        for path in paths or ():
+            try:
+                folder = path if os.path.isdir(path) else os.path.dirname(path)
+                folder = os.path.normpath(os.path.abspath(folder)) if folder else ''
+            except (TypeError, ValueError, OSError):
+                continue
+            if folder and folder not in new:
+                new.append(folder)
+        if not new or self.__dict__.get('_settings') is None:
+            return
+        seen = {os.path.normcase(f) for f in new}
+        rest = [f for f in self.recent_folders() if os.path.normcase(f) not in seen]
+        self._settings.setValue("recent_folders", json.dumps((new + rest)[:self._RECENT_FOLDERS_MAX]))
+
+    def recent_projects(self):
+        try:
+            got = json.loads(self._setting("recent_projects", "[]") or "[]")
+        except (TypeError, ValueError):
+            got = []
+        return [f for f in got if isinstance(f, str) and f]
+
+    def _remember_project(self, path):
+        """An Ova project just saved or opened: to the top of the recent list (a
+        project is not a folder of pictures - the folders' list never held it)."""
+        try:
+            path = os.path.normpath(os.path.abspath(path))
+        except (TypeError, ValueError, OSError):
+            return
+        if self.__dict__.get('_settings') is None:
+            return
+        rest = [f for f in self.recent_projects() if os.path.normcase(f) != os.path.normcase(path)]
+        self._settings.setValue("recent_projects", json.dumps(([path] + rest)[:self._RECENT_FOLDERS_MAX]))
+
+    def open_recent_project(self, path):
+        if not os.path.isfile(path):
+            self.status.showMessage(f"Not there now: {path}", 4000)
+            return
+        self.open_project(path)
+
+    def show_recent_folders(self):
+        """📂 the folders opened lately in a list under the button: click one to
+        open it (Ctrl held, or ➕ add mode: added to the current list)."""
+        from PySide6.QtWidgets import QMenu
+        from PySide6.QtGui import QCursor
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        projects = self.recent_projects()
+        for path in projects:
+            # (the saved paintings first: the file's name, then where it is)
+            act = menu.addAction(("💼  %s    —  %s" % (os.path.basename(path), os.path.dirname(path))).replace("&", "&&"))
+            act.setToolTip(path)
+            if os.path.isfile(path):
+                act.triggered.connect(lambda _on=False, f=path: self.open_recent_project(f))
+            else:
+                act.setEnabled(False)
+                act.setToolTip(path + "  (not there now)")
+        if projects:
+            menu.addSeparator()
+        folders = self.recent_folders()
+        for i, folder in enumerate(folders):
+            name = os.path.basename(folder.rstrip("\\/")) or folder
+            parent = os.path.dirname(folder.rstrip("\\/"))
+            # (the folder's own name first - what is looked for - then where it is)
+            text = f"{name}    —  {parent}" if parent else name
+            act = menu.addAction(("&%d  " % (i + 1) if i < 9 else "    ") + text.replace("&", "&&"))
+            act.setToolTip(folder)
+            if os.path.isdir(folder):
+                act.triggered.connect(lambda _on=False, f=folder: self.open_recent_folder(f))
+            else:
+                act.setEnabled(False)       # (a drive not plugged in, a folder moved: kept, greyed)
+                act.setToolTip(folder + "  (not there now)")
+        if not folders:
+            menu.addAction("No folder opened yet").setEnabled(False)
+        menu.addSeparator()
+        menu.addAction("Open another folder ...  (Ctrl+O)").triggered.connect(lambda _on=False: self.choose_folder())
+        if folders or projects:
+            menu.addAction("Clear this list").triggered.connect(lambda _on=False: self._clear_recent_folders())
+        self._recent_menu = menu        # (kept while it is up)
+        btn = self.__dict__.get('recent_btn')
+        if btn is not None and btn.isVisible():
+            menu.popup(btn.mapToGlobal(QPoint(0, btn.height())))
+        else:
+            menu.popup(QCursor.pos())
+
+    def open_recent_folder(self, folder):
+        if not os.path.isdir(folder):
+            self.status.showMessage(f"Not there now: {folder}", 4000)
+            return
+        self._load_playlist([folder], source="from the recent folders", append=self._wants_add())
+
+    def _clear_recent_folders(self):
+        if self.__dict__.get('_settings') is not None:
+            self._settings.setValue("recent_folders", "[]")
+            self._settings.setValue("recent_projects", "[]")
+        self.status.showMessage("Recent folders cleared", 2500)
 
     def toggle_add_mode(self, checked):
         """➕ on: opening or dropping adds to the current list instead of replacing it."""
@@ -29746,6 +31568,7 @@ class RandomImageViewer(MaskToolMixin, FrameToolMixin, QMainWindow):
             )
             return False
 
+        self._remember_folders(paths)       # 📂 (the dialog, a drop, the recent list itself)
         append = append and bool(self._all_items)
         if not append:
             # Adding keeps whatever is on screen; replacing starts afresh.

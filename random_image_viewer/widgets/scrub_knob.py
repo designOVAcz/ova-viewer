@@ -40,6 +40,8 @@ class ScrubKnob(QWidget):
 
     scrubbed = Signal(float, bool)      # value, done (the drag / wheel step ended)
     started = Signal()                  # a drag began (show its preview)
+    clicked = Signal()                  # pressed and let go without a drag, or a right click
+    click_toggles = False               # (only a knob that says so: the jitter's)
 
     D = 34                              # the knob's diameter
     # Room each side: as a round button's (RoundToolButton: D + 4 wide), so
@@ -106,6 +108,10 @@ class ScrubKnob(QWidget):
                 pass
 
     def mousePressEvent(self, event):
+        if event.button() == Qt.RightButton and self.click_toggles:
+            self.clicked.emit()
+            event.accept()
+            return
         if event.button() == Qt.LeftButton:
             self._sync()
             self._press = (event.globalPosition().x(), self._value)
@@ -137,6 +143,8 @@ class ScrubKnob(QWidget):
             self._press, self._dragging = None, False
             if was:
                 self.scrubbed.emit(self._value, True)
+            elif self.click_toggles and self.rect().contains(event.position().toPoint()):
+                self.clicked.emit()
             self.update()
             event.accept()
 
@@ -204,9 +212,18 @@ class JitterKnob(ScrubKnob):
         super().__init__("Jitter", 0, 100, rate=0.4, step=5, parent=parent)
         self.colour = QColor(200, 80, 110)
         self.colour_source = None       # f() -> the brush colour now
-        self.setToolTip("🎲 Colour jitter: drag sideways (Shift: finer) - how far each hair / "
-                        "speck strays from the colour in hue, saturation and value. The Brush "
-                        "panel has each of them on its own")
+        self.on_source = None           # f() -> is the jitter switched on
+        self.click_toggles = True
+        self.setToolTip("🎲 Colour jitter: click to switch it off and on again (its amounts are "
+                        "kept). Drag sideways (Shift: finer) - how far each hair / speck strays "
+                        "from the colour in hue, saturation and value. The Brush panel has each "
+                        "of them on its own")
+
+    def is_on(self):
+        try:
+            return self.on_source is None or bool(self.on_source())
+        except Exception:
+            return True
 
     def set_colour(self, colour):
         self.colour = QColor(colour)
@@ -222,7 +239,21 @@ class JitterKnob(ScrubKnob):
         p.setBrush(self.colour)
         p.drawEllipse(rect)
         amount = self._value / 100.0
-        if amount > 0:
+        on = self.is_on()
+        if amount > 0 and not on:
+            # switched off: the plain colour, a stroke through it - the amount is still there
+            p.save()
+            pen = QPen(QColor(0, 0, 0, 170), 3.2)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            c, k = rect.center(), rect.width() * 0.30
+            p.drawLine(QPointF(c.x() - k, c.y() + k), QPointF(c.x() + k, c.y() - k))
+            pen.setColor(QColor(255, 255, 255, 230))
+            pen.setWidthF(1.4)
+            p.setPen(pen)
+            p.drawLine(QPointF(c.x() - k, c.y() + k), QPointF(c.x() + k, c.y() - k))
+            p.restore()
+        if amount > 0 and on:
             g = QConicalGradient(rect.center(), 90)
             for i in range(13):
                 g.setColorAt(i / 12.0, QColor.fromHsvF((i % 12) / 12.0, 0.85, 1.0))

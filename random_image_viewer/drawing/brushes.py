@@ -50,6 +50,9 @@ DEFAULT_SETTINGS = {
     'hue_jitter': 0,            # % (100 = anywhere on the wheel)
     'sat_jitter': 0,            # %
     'val_jitter': 0,            # %
+    'jitter_on': True,          # False: the colour jitter is switched off, its amounts kept
+    'jitter_settle': 50,        # %: the jitter fades as the brush paints (its colours mix on
+                                # the hairs) and is back with a new colour; 0: it never fades
     'jitter_marks': False,      # lines and shapes get a jittered colour too (one each)
     'lines_paint': True,        # new straight lines / polylines are paint (brushes smudge,
                                 #   blend and cover them); off: guides drawn over the paint
@@ -113,6 +116,11 @@ DEFAULT_SETTINGS = {
     'oil_wet': 35,              # 🛢 Oil: % the brush picks up the wet paint it passes and mixes it in
     'oil_streaks': 35,          # 🛢 ... % the hairs differ - bristle streaks in the paint
     'oil_flat': 70,             # 🛢 ... 0 a round brush, 100 a flat one (a thin line edgeways)
+    'oil_tip': '',              # 🛢 ... its shape: '' the bundle, else a tip's path - the hairs stand where that tip is
+    'hair_tip': '',             # 🖌 Hair brush: the same
+    'charcoal_tip': '',         # ✏ ✎ ✒ ... the dab's shape: '' the stick / point / nib, else a tip's path
+    'pencil_tip': '',
+    'ink_tip': '',
     'water_tip': '',            # 💧 ... the wash's shape: '' round, else a tip's path (a PNG,
                                 #   bristles, dust...) - its wet area takes that tip's shape
     'smear_grab': 70,           # Smear: % how firmly hairs grab paint that stands out
@@ -169,6 +177,7 @@ SPRAY = ':spray'        # the procedural spray: specks drawn as dots, sharp at a
 RAKE = ':rake'          # a rake: tines in a row, dragged into parallel lines (see rake_path)
 SOFT = ':soft'          # a feathered round: solid middle, edge fading by Softness (see soft_path)
 HAIRS = ':hairs'        # 🖌 a procedural hair brush: uneven hairs, frayed ends (see hairs_path)
+HAIR_SIZE_CAP = 400     # 🖌 px: past this the hairs stay this brush's thickness, and multiply (hairs_path b=)
 KNIFE = ':knife'        # 🔪 a palette knife: a hard, flat blade (see _knife_image)
 KNIFE_RELIEF = ':knife_relief'  # 🔪 ⛰ its paint as thickness: ridges at the sides (impasto)
 WATER = ':water'        # 💧 a procedural watercolour wash: wet edges, granulation (see WaterStroke)
@@ -296,6 +305,18 @@ def _speck_tile(rgb):
             _speck_tiles.pop(next(iter(_speck_tiles)))
         _speck_tiles[rgb] = image
     return image
+
+
+SETTLE_STEPS = 24       # steps a settling jitter fades in (see StampTrail._settle_level)
+PARTICLE_STEP = 32      # a particles tuple's number: its set + PARTICLE_STEP x its settle step
+
+
+def particles_step(rgb):
+    """(set, settle step) of a particles colour tuple (see StampTrail)."""
+    n = -rgb[0] - 1
+    if n >= SPECKLED:
+        n -= SPECKLED
+    return n % PARTICLE_STEP, n // PARTICLE_STEP
 
 
 def particles_mean(rgb):
@@ -1245,6 +1266,49 @@ def _hairs_image(hairs=48, vary=50, ragged=40, soft=30, seed=17):
     return QImage(bgra.data, W, H, W * 4, QImage.Format_ARGB32).copy()
 
 
+def _shape_part(settings, key):
+    """'&t=<tip>' (quoted) for a path, when the setting *key* names a tip
+    that can shape a procedural brush (see water_shape_ok); else ''."""
+    shape = settings.get(key) or ''
+    if shape and water_shape_ok(shape):
+        from urllib.parse import quote
+        return "&t=" + quote(shape, safe='')
+    return ''
+
+
+def _shape_of(path):
+    """The tip a procedural brush's *path* is shaped by (its t=), or None."""
+    if '?' not in path:
+        return None
+    for part in path.split('?', 1)[1].split('&'):
+        if part.startswith('t='):
+            from urllib.parse import unquote
+            shape = unquote(part[2:])
+            return shape if water_shape_ok(shape) else None
+    return None
+
+
+def shape_alpha(shape, edge=96):
+    """The tip at *shape* as a (h, w) float32 0..1 mask no bigger than
+    *edge* a side (its largest picture, scaled down), or None."""
+    tip = load_texture(shape) if shape else None
+    if tip is None:
+        return None
+    try:
+        import cv2
+        image = tip._levels[0]
+        mask = _image_array(image.convertToFormat(QImage.Format_ARGB32_Premultiplied))[..., 3]
+        mask = mask.astype(np.float32) / 255.0
+        h, w = mask.shape
+        k = edge / float(max(h, w))
+        if k < 1.0:
+            mask = cv2.resize(mask, (max(1, int(round(w * k))), max(1, int(round(h * k)))),
+                              interpolation=cv2.INTER_AREA)
+        return mask if float(mask.max()) > 0.02 else None
+    except Exception:
+        return None
+
+
 def hairs_path(settings):
     """The Hair brush with its settings, as a path a stroke keeps (the same
     hairs at any zoom): ':hairs?n=<hairs>&v=<vary %>&r=<ragged %>&s=<soft %>&k=<seed>
@@ -1259,7 +1323,15 @@ def hairs_path(settings):
     f = max(0, min(100, int(settings.get('hair_flat', 35))))
     h = max(0, min(100, int(settings.get('hair_shape', 40))))
     x = max(0, min(100, int(settings.get('hair_wet', 0))))
-    return f"{HAIRS}?n={n}&v={v}&r={r}&s={s}&k={k}&w={w}&f={f}&h={h}&x={x}&e=2"
+    path = f"{HAIRS}?n={n}&v={v}&r={r}&s={s}&k={k}&w={w}&f={f}&h={h}&x={x}&e=2"
+    path += _shape_part(settings, 'hair_tip')
+    b = int(settings.get('hair_size', 0) or 0)
+    if b > HAIR_SIZE_CAP:
+        # a big brush: its hairs stay as thick as a HAIR_SIZE_CAP px brush's
+        # and there are more of them (see BristleStroke._make / segments) -
+        # scaled whole, a 1000 px brush laid planks, not hairs
+        path += f"&b={min(b, 4000)}"
+    return path
 
 
 def _hairs_tip(path):
@@ -1277,6 +1349,9 @@ def _hairs_tip(path):
     tip = BrushTexture(path, _hairs_image(values['n'], values['v'], values['r'], values['s'],
                                           seed=values['k']), "Hair brush (procedural)")
     tip.hair_params = dict(values)
+    shape = _shape_of(path)
+    if shape:
+        tip.hair_params['t'] = shape        # the hairs stand where that tip is (BristleStroke._make)
     tip.bristle_engine = int(values.get('e', 0)) >= 2      # see hairs_path
     return tip
 
@@ -1309,21 +1384,34 @@ def _rake_tip(path):
     return tip
 
 
-def _soft_image(softness=60, edge=256):
-    """A feathered round: solid out to (1 - *softness* %) of the radius,
-    then fading smoothly (a cosine, so neither the core nor the rim shows a
-    step) to nothing at the edge. 0 %: a hard disc; 100 %: all feather."""
+SOFT_FULL = 0.65        # Softness (0..1) at which the whole radius fades; past it the fade deepens
+
+
+def _soft_image(softness=60, edge=256, fade=2):
+    """A feathered round: a solid middle, then fading smoothly (a cosine, so
+    neither the core nor the rim shows a step) to nothing at the edge.
+    0 %: a hard disc. *fade* 2: the whole radius fades from SOFT_FULL on,
+    and above it the fade deepens - at 100 % half the paint is gone a
+    third of the way out, the rest a long faint skirt (an airbrush).
+    *fade* 1, the tips of strokes drawn before: solid out to (1 - softness),
+    100 % a plain cosine - half way out still half the paint."""
     soft = max(0.0, min(1.0, softness / 100.0))
     c = (edge - 1) / 2.0
     yy, xx = np.mgrid[0:edge, 0:edge].astype(np.float32)
     r = np.sqrt((xx - c) ** 2 + (yy - c) ** 2) / (edge / 2.0)
-    core = 1.0 - soft
+    power = 1.0
+    if fade >= 2:
+        power = 1.0 + 2.0 * max(0.0, (soft - SOFT_FULL) / (1.0 - SOFT_FULL))
+        width = min(1.0, soft / SOFT_FULL)
+    else:
+        width = soft
+    core = 1.0 - width
     if soft <= 0.0:
         # A hard disc, with a one-pixel antialiased rim.
         alpha = np.clip((1.0 - r) * (edge / 2.0), 0.0, 1.0)
     else:
-        t = np.clip((r - core) / soft, 0.0, 1.0)
-        alpha = 0.5 * (1.0 + np.cos(np.pi * t))
+        t = np.clip((r - core) / width, 0.0, 1.0)
+        alpha = (0.5 * (1.0 + np.cos(np.pi * t))) ** power
         alpha[r >= 1.0] = 0.0
     a8 = (alpha * 255.0 + 0.5).astype(np.uint8)
     bgra = np.empty((edge, edge, 4), np.uint8)
@@ -1334,21 +1422,27 @@ def _soft_image(softness=60, edge=256):
 
 def soft_path(settings):
     """The Soft tip with its Softness, as a path a stroke keeps (so it lays
-    the same feather again later): ':soft?s=<softness %>'."""
+    the same feather again later): ':soft?s=<softness %>&f=2' (f: which
+    fade - see _soft_image; a path without it is a stroke from before)."""
     soft = max(0, min(100, int(settings.get('soft_softness', DEFAULT_SETTINGS['soft_softness']))))
-    return f"{SOFT}?s={soft}"
+    return f"{SOFT}?s={soft}&f=2"
 
 
 def _soft_tip(path):
     """A Soft tip for *path* (see soft_path, or SOFT for the default)."""
-    soft = DEFAULT_SETTINGS['soft_softness']
+    soft, fade = DEFAULT_SETTINGS['soft_softness'], 1
     if '?' in path:
-        try:
-            soft = int(path.split('?', 1)[1].split('=', 1)[1])
-        except (IndexError, ValueError):
-            pass
+        for part in path.split('?', 1)[1].split('&'):
+            try:
+                key, value = part.split('=', 1)
+                if key == 's':
+                    soft = int(value)
+                elif key == 'f':
+                    fade = int(value)
+            except ValueError:
+                pass
     soft = max(0, min(100, soft))
-    tip = BrushTexture(path, _soft_image(soft), f"Soft round ({soft} % feather)")
+    tip = BrushTexture(path, _soft_image(soft, fade=fade), f"Soft round ({soft} % feather)")
     tip.stamp_max = True        # flat strokes: each stamp laid as is (see FlatStroke.add)
     return tip
 
@@ -1383,10 +1477,11 @@ _CHARCOAL_KEYS = (('g', 'charcoal_grain'), ('s', 'charcoal_stick'), ('p', 'charc
 
 def charcoal_path(settings):
     """✏ The Charcoal tip with its settings, as a path a stroke keeps (the
-    same marks again at any zoom): ':charcoal?g=<grain>&s=<stick>&p=<paper>', all %."""
+    same marks again at any zoom): ':charcoal?g=<grain>&s=<stick>&p=<paper>', all %
+    (and '&t=<tip>' with a tip's shape for the dab)."""
     return CHARCOAL + "?" + "&".join(
         f"{k}={max(0, min(100, int(settings.get(name, DEFAULT_SETTINGS[name]))))}"
-        for k, name in _CHARCOAL_KEYS)
+        for k, name in _CHARCOAL_KEYS) + _shape_part(settings, 'charcoal_tip')
 
 
 def _charcoal_image(edge=128, squash=1.6, rough=0.25, holes=0.35):
@@ -1415,12 +1510,21 @@ def _dry_tip(path, keys, kind, name, image, extra=None):
         for part in path.split('?', 1)[1].split('&'):
             try:
                 key, value = part.split('=', 1)
+                if key == 't' and kind == 1 and value.isdigit():
+                    key = 'l'       # (a pencil stroke from before the shapes: t was its tilt)
                 values[key] = max(0, min(100, int(value)))
             except ValueError:
                 pass
-    tip = BrushTexture(path, image, name)
+    shape = _shape_of(path)
+    base = load_texture(shape) if shape else None
+    if base is not None:
+        tip = BrushTexture(path, base._levels[0], f"{name} · {base.name}")
+    else:
+        tip = BrushTexture(path, image, name)
     tip.charcoal = dict(extra or {}, kind=kind,
                         **{setting.split('_', 1)[1]: values[k] / 100.0 for k, setting in keys})
+    if base is not None:
+        tip.charcoal['shape'] = shape       # the dab takes that tip's shape (gpu_charcoal)
     tip.stamp_max = True        # (a stamp laid as it is: never speckled - see StampTrail)
     return tip
 
@@ -1439,7 +1543,7 @@ def _charcoal_tip(path):
 # (Bleed), pooled darker where it dried (Rim), a light touch skipping the
 # paper's valleys (Dry).
 
-_PENCIL_KEYS = (('h', 'pencil_hard'), ('g', 'pencil_grain'), ('t', 'pencil_tilt'))
+_PENCIL_KEYS = (('h', 'pencil_hard'), ('g', 'pencil_grain'), ('l', 'pencil_tilt'))
 _INK_KEYS = (('b', 'ink_bleed'), ('r', 'ink_rim'), ('d', 'ink_dry'))
 
 
@@ -1449,13 +1553,13 @@ def _dry_path(prefix, keys, settings):
 
 
 def pencil_path(settings):
-    """✎ The Pencil tip with its settings: ':pencil?h=<hard>&g=<grain>&t=<tilt>', all %."""
-    return _dry_path(PENCIL, _PENCIL_KEYS, settings)
+    """✎ The Pencil tip with its settings: ':pencil?h=<hard>&g=<grain>&l=<tilt>', all %."""
+    return _dry_path(PENCIL, _PENCIL_KEYS, settings) + _shape_part(settings, 'pencil_tip')
 
 
 def ink_path(settings):
     """✒ The Ink tip with its settings: ':ink?b=<bleed>&r=<rim>&d=<dry>', all %."""
-    return _dry_path(INK, _INK_KEYS, settings)
+    return _dry_path(INK, _INK_KEYS, settings) + _shape_part(settings, 'ink_tip')
 
 
 def _pencil_tip(path):
@@ -1497,10 +1601,16 @@ _OIL_KEYS = (('x', 'oil_wet'), ('v', 'oil_streaks'), ('f', 'oil_flat'))
 
 
 def oil_path(settings):
-    """🛢 The Oil brush with its settings: ':oil?x=<wet>&v=<streaks>&f=<flat>', all %."""
-    return OIL + "?" + "&".join(
+    """🛢 The Oil brush with its settings: ':oil?x=<wet>&v=<streaks>&f=<flat>', all %
+    (and b=<brush px> past HAIR_SIZE_CAP, see hairs_path)."""
+    path = OIL + "?" + "&".join(
         f"{k}={max(0, min(100, int(settings.get(name, DEFAULT_SETTINGS[name]))))}"
         for k, name in _OIL_KEYS)
+    path += _shape_part(settings, 'oil_tip')
+    b = int(settings.get('hair_size', 0) or 0)
+    if b > HAIR_SIZE_CAP:
+        path += f"&b={min(b, 4000)}"
+    return path
 
 
 def _oil_tip(path):
@@ -1511,12 +1621,13 @@ def _oil_tip(path):
         for part in path.split('?', 1)[1].split('&'):
             try:
                 key, value = part.split('=', 1)
-                values[key] = max(0, min(100, int(value)))
+                values[key] = max(0, min(4000 if key == 'b' else 100, int(value)))
             except ValueError:
                 pass
     hairs = hairs_path({'hair_count': 120, 'hair_vary': int(10 + 0.5 * values['v']), 'hair_ragged': 15,
                         'hair_soft': 20, 'hair_seed': 41, 'hair_width': 40, 'hair_flat': values['f'],
-                        'hair_shape': 15, 'hair_wet': values['x']})
+                        'hair_shape': 15, 'hair_wet': values['x'], 'hair_size': values.get('b', 0),
+                        'hair_tip': _shape_of(path) or ''})
     tip = copy.copy(_hairs_tip(hairs))
     tip.path = path
     tip.name = "Oil paint"
@@ -1694,6 +1805,12 @@ class StampTrail:
             self.settings['flat'] = False
         if getattr(texture, 'bristle_engine', False):
             self.settings['flat'] = True    # 🖌 bristles are laid as one stroke (BristleStroke)
+            b = int((getattr(texture, 'hair_params', None) or {}).get('b', 0) or 0)
+            if b > HAIR_SIZE_CAP:
+                # a big brush: stamps as far apart in px as a HAIR_SIZE_CAP px
+                # brush's, so the hairs follow the stroke in curves, not in
+                # straight pieces a tenth of the brush long
+                self.settings['spacing'] = self.settings['spacing'] * HAIR_SIZE_CAP / float(b)
         if getattr(texture, 'charcoal', None):
             # ✏ charcoal: one stroke, the peaks it caught (GL_MAX - going over
             # the same spot adds little), stamps close enough for an even drag
@@ -1724,7 +1841,28 @@ class StampTrail:
         self._rng = random.Random(seed)
         self._alpha = color.alphaF()
         self._palette = self._jitter_palette(color)
-        self._stroke_rgb = self._rng.choice(self._palette)
+        # The jitter settles: a brush just dipped carries its colours apart;
+        # as it paints they mix on the hairs, and the stroke comes out more
+        # and more the one colour. 'jitter_settle' %: how fast (brush widths
+        # of painting that leave 1/e of it: 1000 / %); 'jitter_fresh': what
+        # the strokes before left of it (the app's, since the colour changed).
+        self._base_rgb = color.rgb() & 0xFFFFFF
+        self._settle_sizes = 0.0
+        self._fresh0 = 1.0
+        if len(self._palette) > 1:
+            try:
+                settle = max(0.0, float(self.settings.get('jitter_settle', 0) or 0))
+                self._fresh0 = max(0.0, min(1.0, float(self.settings.get('jitter_fresh', 1.0))))
+            except (TypeError, ValueError):
+                settle = 0.0
+            if settle > 0.0:
+                self._settle_sizes = 1000.0 / settle
+            else:
+                self._fresh0 = 1.0
+        self._worn = 0.0        # brush widths painted this stroke
+        self._settle_at = None  # where the last stamp was laid
+        self._settled_sets = {}
+        self._stroke_rgb = self._settled(self._rng.choice(self._palette), self._settle_level())
         # 'streaks': colour varies across the tip and runs on along the stroke,
         # like loaded bristles - bands of a few streaks each, picked once.
         self._streaks = None
@@ -1801,6 +1939,37 @@ class StampTrail:
                                    (PALETTE_SIZE, 3))
         out = np.round(jitter_rgb(base_rgb, hj, sj, vj, u[:, 0], u[:, 1], u[:, 2]) * 255).astype(int)
         return [int((r << 16) | (g << 8) | b) for r, g, b in out]     # (OKLCH, see jitter_rgb)
+
+    def fresh(self):
+        """How much of the colour jitter is left now, 1 all .. 0 none."""
+        if self._settle_sizes <= 0.0:
+            return 1.0
+        return self._fresh0 * math.exp(-self._worn / self._settle_sizes)
+
+    def _settle_level(self):
+        """The jitter's fade as a step, 0 (all of it) .. SETTLE_STEPS (none):
+        in steps, so a stroke's colours come from a few sets, not a new one
+        per stamp."""
+        if self._settle_sizes <= 0.0:
+            return 0
+        return min(SETTLE_STEPS, int(round((1.0 - self.fresh()) * SETTLE_STEPS)))
+
+    def _settled(self, rgb, level):
+        """Colour *rgb* at settle step *level*: that far back to the brush's own."""
+        return _mix(rgb, self._base_rgb, level / SETTLE_STEPS) if level else rgb
+
+    def _settled_particles(self, rgb, level):
+        """Particles tuple *rgb* at settle step *level* (its number says so)."""
+        if getattr(self.texture, 'bristle_engine', False):
+            rgb = self._particles[0]    # (the hairs are dealt their colours from one set: BristleStroke)
+        if not level:
+            return rgb
+        key = (rgb[0], level)
+        out = self._settled_sets.get(key)
+        if out is None:
+            out = self._settled_sets[key] = ((rgb[0] - PARTICLE_STEP * level,)
+                                             + tuple(self._settled(c, level) for c in rgb[1:]))
+        return out
 
     def _picture_direction(self, sx, sy):
         """A screen direction as a picture one (unit vector), or None."""
@@ -2037,9 +2206,18 @@ class StampTrail:
             opacity *= pressure_opacity(pressure)
         if self._paint_load > 0.0:
             opacity *= self._loaded(x, y, self._stamp_size(pressure), opacity)
-        rgb = self._rng.choice(self._palette) if s['jitter_per_stamp'] is True else self._stroke_rgb
+        level = 0
+        if self._settle_sizes > 0.0:
+            if self._settle_at is not None:
+                self._worn += math.hypot(x - self._settle_at[0], y - self._settle_at[1]) / max(self._size, 1e-6)
+            self._settle_at = (x, y)
+            level = self._level = self._settle_level()
+        rgb = (self._settled(self._rng.choice(self._palette), level) if s['jitter_per_stamp'] is True
+               else self._stroke_rgb)
         if self._particles is not None:
             rgb = self._rng.choice(self._particles)
+            if self._settle_sizes > 0.0:
+                rgb = self._settled_particles(rgb, level)
         size = self._stamp_size(pressure)
         if s.get('size_jitter'):
             size *= 1.0 - self._rng.random() * s['size_jitter'] / 100.0
@@ -2157,6 +2335,14 @@ class StampTrail:
         its own spot across the tip, so a smudge pulls the colours under the
         whole width along side by side."""
         colours = self._streaks
+        level = self.__dict__.get('_level', 0)
+        if level:
+            # (the jitter settling: the bands that far back to the brush's own colour)
+            key = ('streaks', level)
+            settled = self._settled_sets.get(key)
+            if settled is None:
+                settled = self._settled_sets[key] = [self._settled(c, level) for c in colours]
+            colours = settled
         s = self.settings
         if self._sampler is not None:
             if self._streak_axis == 0:
@@ -4161,8 +4347,57 @@ class BristleStroke(FlatStroke):
         return [s[:5] + ((self.PER_HAIR,) + c,) + tuple(s[6:]) for s, c in zip(stamps, self.recorded)]
 
     @staticmethod
+    def _hair_scale(params):
+        """A big brush (hairs_path b=, past HAIR_SIZE_CAP): how much bigger
+        than the cap (1.0 for any other)."""
+        b = int(params.get('b', 0) or 0)
+        return max(1.0, b / float(HAIR_SIZE_CAP)) if b > HAIR_SIZE_CAP else 1.0
+
+    @staticmethod
+    def _on_shape(shape, n, rng):
+        """*n* hairs standing on the tip at *shape*: (u across, v along - the
+        brush is 1 wide -, reach 0 middle .. 1 edge, density 0..1 the tip's own
+        strength there), or None. Spread evenly over where the tip is, denser
+        where it is denser: many candidates drawn by its alpha, then the
+        farthest from those already chosen, one after another."""
+        mask = shape_alpha(shape) if shape else None
+        if mask is None:
+            return None
+        h, w = mask.shape
+        weight = (mask ** 1.5).ravel().astype(np.float64)
+        total = weight.sum()
+        if total <= 0:
+            return None
+        m = min(weight.size, max(n * 8, 64))
+        idx = rng.choice(weight.size, size=m, replace=True, p=weight / total)
+        ys, xs = np.divmod(idx, w)
+        px = xs + rng.random(m)
+        py = ys + rng.random(m)
+        side = float(max(w, h))
+        cu = (px - w / 2.0) / side
+        cv_ = (py - h / 2.0) / side
+        # farthest point first: the hairs spread, none bunched
+        chosen = [int(np.argmin(np.hypot(cu - np.average(cu), cv_ - np.average(cv_))))]
+        dist = np.hypot(cu - cu[chosen[0]], cv_ - cv_[chosen[0]])
+        for _ in range(1, n):
+            k = int(np.argmax(dist))
+            chosen.append(k)
+            dist = np.minimum(dist, np.hypot(cu - cu[k], cv_ - cv_[k]))
+        chosen = np.array(chosen)
+        u, v = cu[chosen], cv_[chosen]
+        # (left to right, as the bundle's hairs are numbered: streaks and bands go across)
+        order = np.argsort(u, kind='stable')
+        u, v, chosen = u[order], v[order], chosen[order]
+        far = np.hypot(u - u.mean(), v - v.mean())
+        reach = np.clip(far / max(1e-6, far.max()), 0.0, 1.0)
+        density = mask[np.clip(ys[chosen], 0, h - 1), np.clip(xs[chosen], 0, w - 1)]
+        return u, v, reach, np.clip(density / max(1e-6, float(mask.max())), 0.0, 1.0)
+
+    @staticmethod
     def _make(params, n_hint=None):
         n = max(2, min(400, int(params.get('n', 48))))
+        # a big brush: more hairs, each as thick as the cap's (see segments)
+        n = max(2, min(400, int(round(n * BristleStroke._hair_scale(params)))))
         vary = max(0, min(100, int(params.get('v', 50)))) / 100.0
         ragged = max(0, min(100, int(params.get('r', 40)))) / 100.0
         soft = max(0, min(100, int(params.get('s', 30)))) / 100.0
@@ -4184,11 +4419,17 @@ class BristleStroke(FlatStroke):
             u = (np.arange(n) + 0.5) / n - 0.5 + (rng.random(n) - 0.5) * vary / n
         reach = np.clip(np.hypot(u, v / max(1e-3, 1.0 - flat)) * 2.0 if flat < 0.999
                         else np.abs(u) * 2.0, 0.0, 1.0)                 # 0 middle .. 1 edge
+        density = None
+        placed = BristleStroke._on_shape(params.get('t'), n, rng)
+        if placed is not None:
+            # A tip's shape: the hairs stand where that tip is (a fan, a filbert, a
+            # worn stub, a split brush) - Flatness has no say then
+            u, v, reach, density = placed
         return {
             'u': u,
             'v': v,
             'thick': width * (1.0 + vary * 0.9 * (rng.random(n) - 0.5)),
-            'strength': 1.0 - vary * 0.5 * rng.random(n),
+            'strength': (1.0 - vary * 0.5 * rng.random(n)) * (1.0 if density is None else 0.45 + 0.55 * density),
             # the pressure a hair needs to touch: the middle ones first
             'contact': np.clip(0.03 + 0.72 * reach ** 1.4 + ragged * 0.25 * (rng.random(n) - 0.4),
                                0.0, 0.95),
@@ -4273,16 +4514,27 @@ class BristleStroke(FlatStroke):
                 colours = [c for c in rgb[1:] if isinstance(c, int)] or [0xFFFFFF]
                 rng = np.random.default_rng(104729 + n)
                 dealt = [0] * n
+                which = [0] * n
                 order = np.argsort(np.round(np.asarray(u) * 4 * n))       # (across, a hair's breadth apart)
                 j = 0
                 while j < n:
-                    colour = colours[int(rng.integers(0, len(colours)))]
+                    pick = int(rng.integers(0, len(colours)))
                     run = int(rng.integers(1, 4))
                     for idx in order[j:j + run]:
-                        dealt[int(idx)] = colour
+                        dealt[int(idx)] = colours[pick]
+                        which[int(idx)] = pick
                     j += run
                 dealt = self._dealt = dealt
+                self._dealt_which = (particles_step(rgb)[0], len(colours), which)
             base = list(dealt)
+            # The jitter settling (StampTrail): a later stamp of the same set
+            # brings that set's colours nearer the brush's own - each hair
+            # keeps its place in the set, so it fades, it does not jump.
+            dealt_set, count, which = self.__dict__.get('_dealt_which') or (None, 0, None)
+            if which is not None and len(which) == n and particles_step(rgb) != (dealt_set, 0):
+                colours = [c for c in rgb[1:] if isinstance(c, int)]
+                if particles_step(rgb)[0] == dealt_set and len(colours) == count:
+                    base = [colours[k] for k in which]
         else:
             base = self._colours(rgb, u)
         return base
@@ -4304,6 +4556,7 @@ class BristleStroke(FlatStroke):
         if self._hairs is None:
             self._hairs = self._make(params)
         hairs = self._hairs
+        hair_size = 1.0 / self._hair_scale(params)      # (a big brush: its hairs as thick as the cap's)
         u, v, lag = hairs['u'], hairs['v'], hairs['lag']
         n = len(u)
         scale = math.sqrt(abs(view.determinant())) or 1.0
@@ -4402,7 +4655,7 @@ class BristleStroke(FlatStroke):
         axis = hairs['axis'] + angle
         along = np.abs(np.cos(axis) * nx + np.sin(axis) * ny)
         across = np.sqrt(np.clip(1.0 - along * along, 0.0, 1.0))
-        width = hairs['thick'] * size * scale * np.hypot(hairs['long'] * along, across)
+        width = hairs['thick'] * size * hair_size * scale * np.hypot(hairs['long'] * along, across)
         thin = width < 0.8                  # thinner than a pixel: fainter instead
         alpha = np.where(thin, alpha * width / 0.8, alpha)
         width = np.where(thin, 0.8, width)
@@ -4895,15 +5148,19 @@ class WaterStroke:
         Ts = np.where(T <= 0.0031308, T * 12.92, 1.055 * np.power(T, 1 / 2.4) - 0.055)
         a = np.clip(1.0 - Ts.min(axis=1), 0.0, 1.0)
         pre = np.clip(a[:, None] - (1.0 - Ts), 0.0, 1.0)        # C·a = a - (1 - Ts)
-        # Body: the pigment also covers, under the glaze - an opaque share rising with the
-        # density (full from d = 1). A pure glaze lets all of a white or pale pigment's light
+        # Body: a share of the pigment covers instead of glazing, rising with the density
+        # (full from d = 1). A pure glaze lets all of a white or pale pigment's light
         # through: white laid nothing at all (as real watercolour, which has no white - but a
         # painter reaches for white). With body it lays as gouache does.
+        # The covering share shows the pen colour itself (Ts: that colour at d = 1, deeper
+        # where the pigment pools) IN PLACE of that share of the glaze. It used to be laid
+        # UNDER the whole glaze - the colour filtered through itself: darker and more
+        # saturated than the one picked, even on white paper, and more so the more Body.
         body = float((self.params or {}).get('body', DEFAULT_SETTINGS['water_body'] / 100.0))
         if body > 0.0:
-            b = body * np.clip(d, 0.0, 1.0) * (1.0 - a)
-            pre = np.clip(pre + rgb[None, :] * b[:, None], 0.0, 1.0)
-            a = np.clip(a + b, 0.0, 1.0)
+            b = (body * np.clip(d, 0.0, 1.0))[:, None]
+            pre = np.clip(pre * (1.0 - b) + Ts * b, 0.0, 1.0)
+            a = np.clip(a * (1.0 - b[:, 0]) + b[:, 0], 0.0, 1.0)
         table = np.empty((self._GLAZE_STEPS, 4), np.uint8)
         table[:, 0] = np.rint(pre[:, 2] * 255)
         table[:, 1] = np.rint(pre[:, 1] * 255)
@@ -5170,3 +5427,108 @@ def _paint_spray(painter, texture, stamps, to_display, clip=None):
         painter.setOpacity((k % 16) / 8.0)
         painter.drawPoints(QPolygonF([QPointF(xs[i], ys[i]) for i in range(a, b)]))
     painter.restore()
+
+
+# -- an effect under the brush, made once a tile --------------------------------
+#
+# Noise and Distort show what is under the brush changed - and what a pixel
+# becomes depends only on where it is (the grain's tile, the glitch's bands
+# are tied to the place), not on the stroke. NoiseStroke.compose worked it
+# out again for the whole changed piece at every frame: with a 400 px brush
+# 15-17 ms a pen event. Here each 128 px tile is made once, when the brush
+# first comes near it, into an image the size of the view; the brush's
+# coverage is laid on the graphics card like any stroke's and the canvas shows
+# this image through it (GpuView.draw_brush_blend, mode 'under').
+
+
+class EffectTiles:
+    """*make*(QRect) -> premultiplied ARGB32 QImage of that piece of the
+    effect; .image: the effect, filled where fill() was asked."""
+
+    TILE = 128
+
+    def __init__(self, size, make, into=None):
+        self.make = make
+        if (into is not None and into.size() == size
+                and into.format() == QImage.Format_ARGB32_Premultiplied):
+            self.image = into       # (the last stroke's: every tile shown is made anew first)
+        else:
+            self.image = QImage(size, QImage.Format_ARGB32_Premultiplied)
+            self.image.fill(0)
+        self.done = set()
+
+    def fill(self, rect):
+        """The tiles *rect* touches made, those not made yet: their QRects."""
+        rect = rect.intersected(self.image.rect())
+        if rect.isEmpty():
+            return []
+        T = self.TILE
+        todo = [(tx, ty) for ty in range(rect.top() // T, rect.bottom() // T + 1)
+                for tx in range(rect.left() // T, rect.right() // T + 1) if (tx, ty) not in self.done]
+        if not todo:
+            return []
+        # tiles side by side as one piece, rows of the same reach as one: the effect
+        # has a cost per call (its own grain laid out for the piece), and a brush
+        # coming to new ground asks for a whole column or row of tiles at once
+        self.done.update(todo)
+        runs = []                       # [tx0, tx1, ty0, ty1], inclusive
+        for tx, ty in todo:             # (in rows, left to right)
+            if runs and runs[-1][2] == ty and runs[-1][3] == ty and runs[-1][1] == tx - 1:
+                runs[-1][1] = tx
+            else:
+                runs.append([tx, tx, ty, ty])
+        blocks = []
+        for run in runs:
+            for blk in blocks:
+                if blk[0] == run[0] and blk[1] == run[1] and blk[3] == run[2] - 1:
+                    blk[3] = run[3]
+                    break
+            else:
+                blocks.append(run)
+        made = []
+        p = QPainter(self.image)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        for tx0, tx1, ty0, ty1 in blocks:
+            local = QRect(tx0 * T, ty0 * T, (tx1 - tx0 + 1) * T, (ty1 - ty0 + 1) * T).intersected(self.image.rect())
+            p.drawImage(local.topLeft(), self.make(local))
+            made.append(local)
+        p.end()
+        return made
+
+
+def _image_view(image):
+    """A premultiplied ARGB32 QImage's pixels as (h, w, 4) BGRA uint8, not
+    copied (the image must outlive it, unchanged)."""
+    w, h, line = image.width(), image.height(), image.bytesPerLine()
+    return np.frombuffer(image.constBits(), np.uint8, count=line * h).reshape(h, line)[:, :w * 4].reshape(h, w, 4)
+
+
+def noise_tiles(before, amount, kind='film', size=1, colour=0, into=None, seed=None):
+    """NoiseStroke's grain over *before* (the view under the stroke), by tiles."""
+    from random_image_viewer.drawing import noise
+    amount = max(0.0, min(1.0, float(amount)))
+    size, colour = max(1, int(size)), int(colour)
+    seed = int(np.random.default_rng().integers(1 << 30)) if seed is None else int(seed)
+
+    def make(local):
+        out = noise.apply_premultiplied(_image_array(before.copy(local)), amount, kind, size, colour, seed,
+                                        origin=(local.x(), local.y()))
+        return _array_image(out)
+    return EffectTiles(before.size(), make, into)
+
+
+def distort_tiles(before, amount, kind='slices', size=14, shift=40, split=0, into=None, seed=None):
+    """DistortStroke's displaced pixels of *before*, by tiles."""
+    from random_image_viewer.drawing import distort
+    amount = max(0.0, min(1.0, float(amount)))
+    size, shift, split = max(1, int(size)), max(0, int(shift)), max(0, int(split))
+    seed = int(np.random.default_rng().integers(1 << 30)) if seed is None else int(seed)
+    src = _image_view(before)
+
+    def make(local):
+        out = distort.apply_premultiplied(src, (local.x(), local.y(), local.width(), local.height()),
+                                          amount, kind, size, shift, split, seed)
+        return _array_image(np.ascontiguousarray(out).astype(np.uint8, copy=False))
+    tiles = EffectTiles(before.size(), make, into)
+    tiles.before = before           # (kept: src reads its memory)
+    return tiles

@@ -33,13 +33,16 @@ try:
 except Exception:           # pragma: no cover
     cv2 = None
 
+# (what a layer gets when Impasto is ticked - the user's own choice, 2026-12-16: a
+# low relief with a clear rim, lit from below, matt. Before: 50 / 60 / 35 / 6 / 225 / 25.
+# A layer keeps the settings it was given: these are only where it starts.)
 DEFAULTS = {
-    'depth': 50,        # % how high the paint stands
-    'grooves': 60,      # % bristle grooves / streak relief
-    'edges': 35,        # % raised rim along stroke edges
+    'depth': 35,        # % how high the paint stands
+    'grooves': 0,       # % bristle grooves / streak relief
+    'edges': 62,        # % raised rim along stroke edges
     'edge_width': 6,    # picture px: how wide that rim is
-    'light': 225,       # degrees the light comes from (0 right, 90 below, 225 top left)
-    'gloss': 25,        # % wet highlight
+    'light': 91,        # degrees the light comes from (0 right, 90 below, 225 top left)
+    'gloss': 0,         # % wet highlight
 }
 
 SHINE = 40.0            # highlight tightness

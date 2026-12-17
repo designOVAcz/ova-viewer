@@ -70,7 +70,18 @@ internal class DragTiles(private val doc: PaintDoc, private val layer: PaintLaye
     fun ensure(x0: Int, y0: Int, x1: Int, y1: Int) {
         val a = (max(0, x0) / T); val b = (min(w - 1, x1) / T)
         val c = (max(0, y0) / T); val d = (min(h - 1, y1) / T)
-        for (ty in c..d) for (tx in a..b) if (!loaded[ty * tw + tx]) load(tx, ty)
+        // tiles side by side in a row read as one piece (a brush coming to new ground asks
+        // for a whole block of them: one composite a run, not one a 64 px tile)
+        for (ty in c..d) {
+            var tx = a
+            while (tx <= b) {
+                if (loaded[ty * tw + tx]) { tx++; continue }
+                var end = tx
+                while (end + 1 <= b && !loaded[ty * tw + end + 1]) end++
+                load(tx, ty, end - tx + 1)
+                tx = end + 1
+            }
+        }
     }
 
     /** The tile under one pixel read in (for samples that wander, as Push's). */
@@ -79,10 +90,10 @@ internal class DragTiles(private val doc: PaintDoc, private val layer: PaintLaye
         if (!loaded[t]) load(x / T, y / T)
     }
 
-    private fun load(tx: Int, ty: Int) {
-        loaded[ty * tw + tx] = true
+    private fun load(tx: Int, ty: Int, count: Int = 1) {
+        for (i in 0 until count) loaded[ty * tw + tx + i] = true
         val x = tx * T; val y = ty * T
-        val cw = min(T, w - x); val ch = min(T, h - y)
+        val cw = min(T * count, w - x); val ch = min(T, h - y)
         val comp = doc.readComposite(x, y, cw, ch)
         for (j in 0 until ch) System.arraycopy(comp, j * cw, work, (y + j) * w + x, cw)
         layer.bitmap.getPixels(own, y * w + x, w, x, y, cw, ch)

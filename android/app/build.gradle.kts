@@ -102,4 +102,8 @@ dependencies {
     implementation("me.saket.telephoto:zoomable-image-coil3:0.14.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // The checks (src/debug: the desktop .ova parity check, the GL dab benchmark) run through
+    // OvaTestRunner, an Instrumentation of the debug build's own - no test library. See
+    // android/GUIDE.md, "Checks on the emulator".
 }

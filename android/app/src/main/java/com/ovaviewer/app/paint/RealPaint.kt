@@ -91,6 +91,8 @@ object RealPaint {
         scale = p.getInt("scale", 100); wetCanvas = p.getBoolean("wetCanvas", false); water = p.getInt("water", 50)
     }
 
+    /** Drying and paint load set for a measurement (the debug build's benchmarks): in memory only, nothing kept. */
+    internal fun setForBench(dry: Int, loaded: Int) { dryS = dry; load = loaded }
     fun changeDry(s: Int) { dryS = s; prefs?.edit()?.putInt("dry", s)?.apply(); if (s == 0) wetView = false }
     fun changeLoad(v: Int) { load = v; prefs?.edit()?.putInt("load", v)?.apply() }
     fun changeWeave(k: String) { weave = k; prefs?.edit()?.putString("weave", k)?.apply(); canvasGen++ }
@@ -302,9 +304,20 @@ class WetClock(private val w: Int, private val h: Int) {
         val t = now()
         val cx0 = ((x - r) / cell).toInt().coerceIn(0, gw - 1); val cx1 = ((x + r) / cell).toInt().coerceIn(0, gw - 1)
         val cy0 = ((y - r) / cell).toInt().coerceIn(0, gh - 1); val cy1 = ((y + r) / cell).toInt().coerceIn(0, gh - 1)
-        val rr = r / cell
-        for (cy in cy0..cy1) for (cx in cx0..cx1) {
-            if (hypot(cx + 0.5f - x / cell, cy + 0.5f - y / cell) <= rr + 0.5f) clock[cy * gw + cx] = t
+        // the disc row by row: each row's span worked out once and filled. (Every cell asked
+        // on its own - its distance, a square root - was 21 000 of them for a 525 px brush, at
+        // every point of the finger's way: 13.5 ms of each touch event on a phone, the whole
+        // of what a big bristle stroke cost. The same cells.)
+        val reach = r / cell + 0.5f
+        val xc = x / cell; val yc = y / cell
+        for (cy in cy0..cy1) {
+            val dy = cy + 0.5f - yc
+            val d2 = reach * reach - dy * dy
+            if (d2 < 0f) continue
+            val half = kotlin.math.sqrt(d2)
+            val a = kotlin.math.ceil(xc - half - 0.5f).toInt().coerceAtLeast(cx0)
+            val b = kotlin.math.floor(xc + half - 0.5f).toInt().coerceAtMost(cx1)
+            if (b >= a) java.util.Arrays.fill(clock, cy * gw + a, cy * gw + b + 1, t)
         }
         any = true
     }

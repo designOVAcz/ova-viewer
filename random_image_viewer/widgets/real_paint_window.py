@@ -184,6 +184,24 @@ class RealPaintWindow(QWidget):
         self._water, self._water_value = self._slider(inner, None, 5, 100, 'water',
                                                       "How much water: how far a stroke bleeds",
                                                       lead=self._wet_canvas)
+        # 🌊 Flow: the wet paint goes on moving after the pen lifts - down the
+        # Tilt (the slider beside it: how steep), the way the arrows say
+        self._flow = self._tile("🌊", "Flow", "Wet paint goes on moving after you lift the pen: it "
+                                "runs down the tilt, spreads wet into wet and stops where it dries. "
+                                "Needs the wet canvas and a GPU brush on a Normal layer; the next "
+                                "stroke, an undo or a zoom fixes it where it is")
+        self._flow.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self._flow.setFixedWidth(104)
+        self._flow.toggled.connect(lambda on: self._emit('flow', on))
+        self._tilt, self._tilt_value = self._slider(inner, None, 0, 100, 'tilt',
+                                                    "Tilt: how steep the sheet stands - how fast the wet "
+                                                    "paint runs. 0: flat, it only spreads",
+                                                    lead=self._flow)
+        self._flow_dirs = self._chips(inner, "Runs", ((90, "↓"), (135, "↙"), (180, "←"), (225, "↖"),
+                                                      (270, "↑"), (315, "↗"), (0, "→"), (45, "↘"),
+                                                      (-1, "✳")),
+                                      'flow_angle', "Which way the sheet is tilted: where the wet paint runs. "
+                                      "✳: out from the middle of the picture, every way")
 
         # -- Canvas: the textures in two rows of five, their names in the tips
         self._canvas_title = self._section("Canvas")
@@ -411,6 +429,21 @@ class RealPaintWindow(QWidget):
             self._wet_canvas.setChecked(bool(state.get('wet_canvas')))
             self._water.setEnabled(bool(state.get('wet_canvas')))
             self._set_slider(self._water, self._water_value, state.get('water'))
+            flow = bool(state.get('flow'))
+            self._flow.setChecked(flow)
+            self._tilt.setEnabled(flow)
+            self._set_slider(self._tilt, self._tilt_value, state.get('tilt'))
+            angle = state.get('flow_angle')
+            if angle is not None and angle < 0:
+                near = -1
+            else:
+                angle = 90 if angle is None else angle
+                near = min((a for a in self._flow_dirs if a >= 0),
+                           key=lambda a: min(abs(a - angle), 360 - abs(a - angle)))
+            for a, b in self._flow_dirs.items():
+                b.setEnabled(flow)
+                if a == near and not b.isChecked():
+                    b.setChecked(True)
             colour = state.get('canvas_color')
             if colour:
                 self.colour_button.setStyleSheet(

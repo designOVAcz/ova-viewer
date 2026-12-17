@@ -202,7 +202,10 @@ class _Writer:
                     'stamps': self.enc(o.stamps), 'flat': bool(getattr(o, 'flat', False)),
                     'history': getattr(o, 'history', None), 'erase': bool(getattr(o, 'erase', False)),
                     'pic_width': getattr(o, 'pic_width', None),
-                    'clip': self.enc(getattr(o, 'clip', None))}
+                    'clip': self.enc(getattr(o, 'clip', None)),
+                    # 🌊 its paint as it flowed and dried (still flowing: saved as drawn)
+                    'flow': (self.enc(o.flow) if (getattr(o, 'flow', None) or {}).get('image') is not None
+                             else None)}
         if isinstance(o, RulerLine):
             return {'$': 'ruler', 'v': float(o), 'thickness': o.thickness, 'color': self.enc(o.color)}
         if isinstance(o, QColor):
@@ -298,6 +301,10 @@ class _Reader:
                 stroke.erase = bool(o.get('erase'))
                 stroke.pic_width = o.get('pic_width')
                 stroke.clip = self.dec(o.get('clip'))
+                flow = self.dec(o.get('flow'))
+                if isinstance(flow, dict) and flow.get('image') is not None and flow.get('corners'):
+                    flow['corners'] = [tuple(c) for c in flow['corners']]
+                    stroke.flow = flow
                 return stroke
             raise ValueError(f"unknown mark data: {kind}")
         return o
@@ -348,6 +355,14 @@ def snapshot(viewer, thumbnail=True, patches=True):
     if not picture or not os.path.isfile(picture):
         raise ValueError("no picture open to save a project of")
     label = viewer.image_label
+    # (strokes laid on the graphics card ahead of the layers' images in memory:
+    # the images brought up to them first - what is saved is what memory holds)
+    catch_up = getattr(viewer, '_card_flush', None)
+    if catch_up is not None:
+        try:
+            catch_up()
+        except Exception as e:
+            print(f"\U0001F4BC layer images not caught up before saving: {e!r}")
     layers = []
     for n, layer in enumerate(viewer.layers):
         entry = {k: getattr(layer, k, None) for k in _LAYER_FIELDS}

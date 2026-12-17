@@ -335,6 +335,12 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
     // back from this window (PixelCopy: the app's own window, nothing else on the screen)
     val fxShowNow by rememberUpdatedState(!vm.effects.off && (vm.effects.active || (vm.lut != null && vm.effects.lutStrength > 0f)))
     val hostView = androidx.compose.ui.platform.LocalView.current
+    // (the debug build: what painting costs here, a line a stroke - see PaintPerf)
+    if (com.ovaviewer.app.paint.PaintPerf.on) androidx.compose.runtime.LaunchedEffect(hostView) {
+        generateSequence(hostView.context) { (it as? android.content.ContextWrapper)?.baseContext }
+            .filterIsInstance<android.app.Activity>().firstOrNull()?.window
+            ?.let { com.ovaviewer.app.paint.PaintPerf.attach(it, hostView.context) }
+    }
     var boxInWindow by remember { mutableStateOf(Offset.Zero) }
     /** The colour shown at [p] (the box's px) to [done] - [plain] (the picture's own) when no effects show or it can't be read. */
     fun shownAt(p: Offset, plain: Int, done: (Int) -> Unit) {
@@ -603,9 +609,12 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
                                 draft = ShapeDraft(toolNow, q, q, listOf(q))
                                 return
                             }
+                            val perf0 = System.nanoTime()
                             doc.snapshot(layer)
                             stroke = startStroke(doc, layer, brushNow, colourNow, q.x, q.y, pressure,
                                 unit = doc.width / view.rect(doc).width.coerceAtLeast(1f), timeMs = down.uptimeMillis)
+                            com.ovaviewer.app.paint.PaintPerf.begin(brushNow, layer.impasto, doc.layers.size, doc.width, doc.height,
+                                System.nanoTime() - perf0)
                         }
                         while (true) {
                             val ev = if (mode == 0) {
@@ -628,7 +637,7 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
                                 continue
                             }
                             if (pressed.size >= 2) {
-                                if (mode == 1 && stroke != null) { stroke = null; doc.undo() } // it was a pinch
+                                if (mode == 1 && stroke != null) { stroke = null; doc.undo(); com.ovaviewer.app.paint.PaintPerf.cancel() } // it was a pinch
                                 draft = null
                                 if (mode != 2) { twoFingerStart = pressed[0].uptimeMillis; twoFingerMoved = 0f }
                                 mode = 2
@@ -654,6 +663,7 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
                                 draft = d.copy(b = end, lasso = if (d.tool == PaintTool.LASSO) d.lasso + q else d.lasso)
                             }
                             stroke?.let { s ->
+                                val perf0 = System.nanoTime()
                                 // each point with its own touch time (they come several a frame)
                                 val unit = doc.width / view.rect(doc).width.coerceAtLeast(1f)
                                 for (h in ch.historical) {
@@ -665,6 +675,7 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
                                 s.at(ch.uptimeMillis, unit)
                                 s.moveTo(q.x, q.y, pressureOf(ch))
                                 s.flush()       // shown once for the event's points (see Stroke.flush)
+                                com.ovaviewer.app.paint.PaintPerf.event(ch.uptimeMillis, System.nanoTime() - perf0, ch.historical.size + 1)
                             }
                             ch.consume()
                         }
@@ -676,7 +687,11 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
                                 SystemClock.uptimeMillis() - twoFingerStart < 350L) doc.undo()
                             3 -> loupe?.let { (p, c) -> pickAt(p, c) }
                         }
-                        stroke?.end()
+                        stroke?.let { s ->
+                            val perf0 = System.nanoTime()
+                            s.end()
+                            com.ovaviewer.app.paint.PaintPerf.end(System.nanoTime() - perf0)
+                        }
                         draft?.let { d ->
                             if (d.guide) {
                                 val long = if (d.tool == PaintTool.LASSO) d.lasso.size >= 3 else (d.b - d.a).getDistance() >= 1f
@@ -1115,425 +1130,5 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
             FloatingPanel(onDismiss = { panel = null }, title = titleOf(p),
                 onFloat = { out -> if (out) { panel = null; if (p !in floating) floating.add(p) } }) { panelBody(p) { panel = null } }
         }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun BrushPanel(vm: ViewerViewModel, onReset: () -> Unit) {
-    val b = vm.brush
-    Section("Brush")
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        BrushTip.entries.forEach { t ->
-            FilterChip(selected = b.tip == t, onClick = { vm.brush = b.copy(tip = t); vm.paintTool = PaintTool.FREEHAND }, label = { Text(t.label) })
-        }
-    }
-    Section("Mode")
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        BrushMode.entries.forEach { m ->
-            FilterChip(selected = b.mode == m, onClick = { vm.brush = b.copy(mode = m); vm.paintTool = PaintTool.FREEHAND }, label = { Text(m.label) })
-        }
-    }
-    if (b.mode == BrushMode.PAINT) {
-        Section("Blend")
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            PaintBlend.entries.forEach { m ->
-                FilterChip(selected = b.blend == m, onClick = { vm.brush = b.copy(blend = m) }, label = { Text(m.label) })
-            }
-        }
-    }
-    TypeSettings(vm)
-    val dabs = b.tip != BrushTip.BRISTLES && (b.mode == BrushMode.PAINT || b.mode == BrushMode.ERASE)
-    // the stroke itself, as the desktop's: Smoothing, Firmness, Spacing
-    Section("Stroke")
-    SliderRow("Smoothing", "${(b.smoothing * 100).roundToInt()} %", b.smoothing, 0f..1f) { vm.brush = b.copy(smoothing = it) }
-    SliderRow("Firmness (stylus pressure)", "${b.firmness}", b.firmness.toFloat(), -50f..50f) { vm.brush = b.copy(firmness = it.roundToInt()) }
-    if (dabs) {
-        SliderRow("Spacing", "${(b.spacing * 100).roundToInt()} %", b.spacing, 0.01f..2f) { vm.brush = b.copy(spacing = it) }
-    }
-    if (dabs) {
-        Section("Dabs")
-        SliderRow("Size jitter", "${(b.sizeJitter * 100).roundToInt()} %", b.sizeJitter, 0f..1f) { vm.brush = b.copy(sizeJitter = it) }
-        SliderRow("Scatter", "${(b.scatter * 100).roundToInt()} %", b.scatter, 0f..2f) { vm.brush = b.copy(scatter = it) }
-    }
-    if (b.mode == BrushMode.PAINT || b.mode == BrushMode.FAN) {
-        Section("Colour jitter")
-        SliderRow("Hue ±", "${(b.hueJitter * 100).roundToInt()} %", b.hueJitter, 0f..1f) { vm.brush = b.copy(hueJitter = it) }
-        SliderRow("Saturation ±", "${(b.satJitter * 100).roundToInt()} %", b.satJitter, 0f..1f) { vm.brush = b.copy(satJitter = it) }
-        SliderRow("Value ±", "${(b.valJitter * 100).roundToInt()} %", b.valJitter, 0f..1f) { vm.brush = b.copy(valJitter = it) }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            JitterEach.entries.forEach { e ->
-                val label = if (e == JitterEach.DAB) when (b.tip) {
-                    BrushTip.BRISTLES -> "Each hair"
-                    BrushTip.SPRAY -> "Each speck"
-                    else -> "Each dab"
-                } else e.label
-                FilterChip(selected = b.jitterEach == e, onClick = { vm.brush = b.copy(jitterEach = e) }, label = { Text(label) })
-            }
-            TextButton(onClick = { vm.brush = b.copy(hueJitter = 0f, satJitter = 0f, valJitter = 0f) }) { Text("No jitter") }
-        }
-    }
-    // Pick: on until tapped again, every touch a colour - or one colour and back to painting
-    LabeledRow(if (vm.pickStays) "Pick stays on (tap Pick to stop)" else "Pick: one colour, then paint") {
-        Switch(checked = vm.pickStays, onCheckedChange = vm::changePickStays)
-    }
-    LabeledRow("Show name and info at the top") {
-        Switch(checked = vm.showInfo, onCheckedChange = { vm.toggleInfo(it) })
-    }
-    Text(
-        "The knobs: drag to change; tap Type, Blend or Jitter for all their options (Type: ⚙ for its settings). One finger paints, two fingers zoom and move, " +
-            "a two-finger tap undoes, press and hold picks a colour.",
-        color = Color.Gray, style = MaterialTheme.typography.bodySmall,
-    )
-    TextButton(onClick = onReset) { Text("Fit picture to screen") }
-}
-
-/**
- * The chosen type's own settings - Amount / Strength / Opacity, then Noise's grain, Distort's
- * bands, Smear's drag, Push's ice, Fan's kinds, the hairs, Pick-up, the wash, the spray: in the
- * Brush panel, and right under the type list in the Type knob's box (the user: "where is the
- * submenu to configure the type?").
- */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun TypeSettings(vm: ViewerViewModel) {
-    val b = vm.brush
-    val dabs = b.tip != BrushTip.BRISTLES && (b.mode == BrushMode.PAINT || b.mode == BrushMode.ERASE)
-    Spacer(Modifier.height(8.dp))
-    if (b.mode.movesPaint) {
-        SliderRow(if (b.mode.worksPixels) "Amount" else "Strength", "${(b.strength * 100).roundToInt()} %", b.strength, 0.05f..1f) {
-            vm.brush = b.copy(strength = it)
-        }
-        if (b.mode == BrushMode.NOISE) {
-            // 🌫 as the desktop's: film grain, even, specks; Grain size; Colour
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                NoiseKind.entries.forEach { k ->
-                    FilterChip(selected = b.noiseKind == k, onClick = { vm.brush = b.copy(noiseKind = k) }, label = { Text(k.label) })
-                }
-            }
-            SliderRow("Grain", "${b.noiseSize} px", b.noiseSize.toFloat(), 1f..20f) { vm.brush = b.copy(noiseSize = it.roundToInt()) }
-            SliderRow("Colour", "${(b.noiseColour * 100).roundToInt()} %", b.noiseColour, 0f..1f) { vm.brush = b.copy(noiseColour = it) }
-        }
-        if (b.mode == BrushMode.DISTORT) {
-            // ⚡ as the desktop's: whole-pixel, hard-edged moves - a glitch, not a liquify
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                DistortKind.entries.forEach { k ->
-                    FilterChip(selected = b.distortKind == k, onClick = { vm.brush = b.copy(distortKind = k) }, label = { Text(k.label) })
-                }
-            }
-            SliderRow("Bands", "${b.distortSize} px", b.distortSize.toFloat(), 1f..200f) { vm.brush = b.copy(distortSize = it.roundToInt()) }
-            SliderRow("Shift", "${b.distortShift} px", b.distortShift.toFloat(), 0f..400f) { vm.brush = b.copy(distortShift = it.roundToInt()) }
-            SliderRow("Split (red / blue apart)", "${b.distortSplit} px", b.distortSplit.toFloat(), 0f..40f) {
-                vm.brush = b.copy(distortSplit = it.roundToInt())
-            }
-        }
-        if (b.mode == BrushMode.SMUDGE || b.mode == BrushMode.BLEND) {
-            LabeledRow("Mix like paint (blue + yellow = green)") {
-                Switch(checked = b.pigment, onCheckedChange = { vm.brush = b.copy(pigment = it) })
-            }
-        }
-        if (b.mode == BrushMode.SMEAR) {
-            SliderRow("Drag (how far it carries)", "${(b.smearDrag * 100).roundToInt()} %", b.smearDrag, 0f..1f) { vm.brush = b.copy(smearDrag = it) }
-            SliderRow("Grab (what stands out)", "${(b.smearGrab * 100).roundToInt()} %", b.smearGrab, 0f..1f) { vm.brush = b.copy(smearGrab = it) }
-            SliderRow("Edge (how much it must)", "${(b.smearEdge * 100).roundToInt()} %", b.smearEdge, 0f..1f) { vm.brush = b.copy(smearEdge = it) }
-        }
-        if (b.mode == BrushMode.PUSH) {
-            SliderRow("Ice (cracks as it pushes)", "${(b.ice * 100).roundToInt()} %", b.ice, 0f..1f) { vm.brush = b.copy(ice = it) }
-        }
-    } else {
-        SliderRow("Opacity", "${(b.opacity * 100).roundToInt()} %", b.opacity, 0.05f..1f) { vm.brush = b.copy(opacity = it) }
-    }
-    if (b.mode == BrushMode.FAN) {
-        // 🪭 press, then sweep round: the stroke pivots on where it started
-        Section("Fan")
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            FanKind.entries.forEach { k ->
-                FilterChip(selected = b.fanKind == k, onClick = { vm.brush = b.copy(fanKind = k) }, label = { Text(k.label) })
-            }
-        }
-        Text(
-            "Press, then sweep round: rays, specks, arcs or a solid sweep between where you started and your finger.",
-            color = Color.Gray, style = MaterialTheme.typography.bodySmall,
-        )
-        if (b.fanKind == FanKind.ARCS || b.fanKind == FanKind.SPECKS) {
-            SliderRow("Hairs", "${b.fanHairs}", b.fanHairs.toFloat(), 2f..200f) { vm.brush = b.copy(fanHairs = it.roundToInt()) }
-        }
-        SliderRow("Hair width", "${(b.fanWidth * 100).roundToInt()} %", b.fanWidth, 0.01f..1f) { vm.brush = b.copy(fanWidth = it) }
-        SliderRow("Hole", "${(b.fanInner * 100).roundToInt()} %", b.fanInner, 0f..0.95f) { vm.brush = b.copy(fanInner = it) }
-        SliderRow("Colour vary", "${(b.fanVary * 100).roundToInt()} %", b.fanVary, 0f..1f) { vm.brush = b.copy(fanVary = it) }
-    }
-    if (b.tip == BrushTip.BRISTLES && (b.mode == BrushMode.PAINT || b.mode == BrushMode.ERASE || b.mode == BrushMode.BLEND)) {
-        SliderRow("Hairs", "${b.hairs}", b.hairs.toFloat(), 8f..160f) { vm.brush = b.copy(hairs = it.roundToInt()) }
-        SliderRow("Hair width", "${(b.hairWidth * 1000).roundToInt()} ‰", b.hairWidth, 0.005f..0.08f) { vm.brush = b.copy(hairWidth = it) }
-        if (b.mode == BrushMode.BLEND) {
-            // 🌀 Bristle mix: how fast each hair takes up the colours it passes (low: long streaks)
-            SliderRow("Pick-up (takes up what it passes)", "${(b.wet * 100).roundToInt()} %", b.wet, 0f..1f) { vm.brush = b.copy(wet = it) }
-        }
-        if (b.mode == BrushMode.PAINT) {
-            SliderRow("Wet (picks up paint)", "${(b.wet * 100).roundToInt()} %", b.wet, 0f..1f) { vm.brush = b.copy(wet = it) }
-        }
-    }
-    if (b.tip == BrushTip.TEXTURE && b.mode == BrushMode.BLEND) {
-        // 🌀 Texture mix: how fast the stamps take up the colours they pass (low: a long drag)
-        SliderRow("Pick-up (takes up what it passes)", "${(b.wet * 100).roundToInt()} %", b.wet, 0f..1f) { vm.brush = b.copy(wet = it) }
-    }
-    if (b.tip == BrushTip.WATER && b.mode == BrushMode.PAINT) {
-        // 💧 the wash, as the desktop's Watercolor tip
-        Section("Watercolor")
-        SliderRow("Wet", "${(b.waterWet * 100).roundToInt()} %", b.waterWet, 0f..1f) { vm.brush = b.copy(waterWet = it) }
-        SliderRow("Edges (pooled rim)", "${(b.waterEdge * 100).roundToInt()} %", b.waterEdge, 0f..1f) { vm.brush = b.copy(waterEdge = it) }
-        SliderRow("Granulate", "${(b.waterGrain * 100).roundToInt()} %", b.waterGrain, 0f..1f) { vm.brush = b.copy(waterGrain = it) }
-        SliderRow("Bleed", "${(b.waterBleed * 100).roundToInt()} %", b.waterBleed, 0f..1f) { vm.brush = b.copy(waterBleed = it) }
-        SliderRow("Paper (fine .. rough)", "${(b.waterPaper * 100).roundToInt()} %", b.waterPaper, 0f..1f) { vm.brush = b.copy(waterPaper = it) }
-        // body: the pigment covers as well as glazes - 0 a pure glaze (white lays nothing), 100 gouache
-        SliderRow("Body (covers, white paints)", "${(b.waterBody * 100).roundToInt()} %", b.waterBody, 0f..1f) { vm.brush = b.copy(waterBody = it) }
-    }
-    if (b.tip == BrushTip.SPRAY && dabs) {
-        Section("Spray")
-        SliderRow("Density", "${b.sprayDensity}", b.sprayDensity.toFloat(), 10f..800f) {
-            vm.brush = b.copy(sprayDensity = it.roundToInt())
-        }
-        SliderRow("Spread (cloud = size ×)", "× ${b.spraySpread}", b.spraySpread.toFloat(), 1f..SPRAY_SPREAD_MAX.toFloat()) {
-            vm.brush = b.copy(spraySpread = it.roundToInt())
-        }
-        SliderRow("Speck size", "${"%.1f".format(b.spraySpeck)} px", b.spraySpeck, 0.5f..10f) { vm.brush = b.copy(spraySpeck = it) }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun LayersPanel(doc: PaintDoc, onBake: () -> Unit = {}, onEdges: () -> Unit = {},
-                        allow: (com.ovaviewer.app.Feature) -> Boolean = { true }) {
-    Section("Layers")
-    Text("Tap a layer to paint on it. The eye shows or hides it.", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
-    Spacer(Modifier.height(4.dp))
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {   // (wraps on a narrow panel / big font)
-        // 👁 all at once: the picture (and the effects on it) without the paint, then the same back
-        OutlinedButton(onClick = { doc.toggleAllLayers() }) {
-            if (doc.allLayersHidden) Icon(Icons.Filled.Visibility, null) else Icon(Icons.Filled.VisibilityOff, null)
-            Spacer(Modifier.width(6.dp))
-            Text(if (doc.allLayersHidden) "Show layers" else "Hide all", maxLines = 1, softWrap = false)
-        }
-        // ⤓ the selected layer into the one below (Undo splits them)
-        OutlinedButton(onClick = { doc.mergeDown() }, enabled = doc.active > 0) {
-            Icon(Icons.Filled.KeyboardArrowDown, null)
-            Spacer(Modifier.width(6.dp))
-            Text("Merge down", maxLines = 1, softWrap = false)
-        }
-    }
-    // 📸 the effects burnt in: the picture as it looks through them, a layer of its own
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {   // (wraps on a narrow panel / big font)
-        OutlinedButton(onClick = onBake) {
-            Text("📸  Effects → new layer", maxLines = 1, softWrap = false)
-        }
-        // ⌇ the picture's edges alone on a layer of their own (in Studio: over the canvas,
-        // where the picture's are) - set its opacity to check the painting against them
-        OutlinedButton(onClick = onEdges) {
-            Text("⌇  Edges", maxLines = 1, softWrap = false)
-        }
-    }
-    Spacer(Modifier.height(8.dp))
-    // top layer first, as in a paint program
-    for (i in doc.layers.indices.reversed()) {
-        val l = doc.layers[i]
-        val selected = i == doc.active
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .padding(vertical = 3.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (selected) Color(0x336FB8FF) else Color(0x14FFFFFF))
-                .clickable { doc.active = i }
-                .padding(horizontal = 8.dp, vertical = 4.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { l.visible = !l.visible; doc.touched() }) {
-                    if (l.visible) Icon(Icons.Filled.Visibility, "Hide layer")
-                    else Icon(Icons.Filled.VisibilityOff, "Show layer", tint = Color.Gray)
-                }
-                Text(l.name, Modifier.weight(1f), color = if (selected) Color.White else Color.LightGray)
-                IconButton(onClick = { doc.moveLayer(i, up = true) }, enabled = i < doc.layers.lastIndex) {
-                    Icon(Icons.Filled.KeyboardArrowUp, "Move up")
-                }
-                IconButton(onClick = { doc.moveLayer(i, up = false) }, enabled = i > 0) {
-                    Icon(Icons.Filled.KeyboardArrowDown, "Move down")
-                }
-                IconButton(onClick = { doc.removeLayer(i) }) { Icon(Icons.Filled.Delete, "Delete layer") }
-            }
-            if (selected) {
-                SliderRow("Opacity", "${(l.opacity * 100).roundToInt()} %", l.opacity, 0f..1f) { l.opacity = it; doc.touched() }
-                // how the layer mixes with what is under it (the desktop's layer blend modes)
-                Text("Blend: ${l.blend.label}", style = MaterialTheme.typography.bodyMedium)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    PaintBlend.entries.forEach { m ->
-                        FilterChip(selected = l.blend == m, onClick = { l.blend = m; doc.touched() }, label = { Text(m.short) })
-                    }
-                }
-                // ⛰ the paint with body, lit like relief
-                LabeledRow("Impasto (paint with body)") {
-                    Switch(checked = l.impasto, onCheckedChange = {
-                        if (!it || allow(com.ovaviewer.app.Feature.IMPASTO)) { l.impasto = it; doc.touched() }
-                    })
-                }
-                if (l.impasto) {
-                    SliderRow("Depth", "${(l.impastoDepth * 100).roundToInt()} %", l.impastoDepth, 0.05f..1f) { l.impastoDepth = it }
-                    SliderRow("Gloss", "${(l.impastoGloss * 100).roundToInt()} %", l.impastoGloss, 0f..1f) { l.impastoGloss = it }
-                }
-            }
-        }
-    }
-    // the picture (or the sketch's canvas) at the bottom, with its own eye
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(vertical = 3.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(Color(0x0AFFFFFF))
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconButton(onClick = { doc.backgroundVisible = !doc.backgroundVisible; doc.touched() }) {
-            if (doc.backgroundVisible) Icon(Icons.Filled.Visibility, "Hide the picture")
-            else Icon(Icons.Filled.VisibilityOff, "Show the picture", tint = Color.Gray)
-        }
-        // the name, and under it (hidden) what the paint is shown and saved on - on its own
-        // line, so a long one never squeezes the name
-        Column(Modifier.weight(1f)) {
-            Text(
-                if (doc.isSketch || doc.isStudio) "Canvas" else "Picture",
-                color = Color.Gray,
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 1,
-            )
-            if (!doc.backgroundVisible) Text(
-                "hidden · on ${doc.backdrop.label.lowercase()}",
-                color = Color.Gray, style = MaterialTheme.typography.labelSmall, maxLines = 1,
-            )
-        }
-        // behind the paint with the picture hidden (also in the saved file): black, white or
-        // transparent - a tap takes the next
-        IconButton(onClick = {
-            doc.backdrop = Backdrop.entries[(doc.backdrop.ordinal + 1) % Backdrop.entries.size]
-            doc.touched()
-        }) { BackdropDot(doc.backdrop) }
-    }
-    Spacer(Modifier.height(6.dp))
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {   // (wraps on a narrow panel / big font)
-        OutlinedButton(onClick = { doc.addLayer() }) {
-            Icon(Icons.Filled.Add, null)
-            Spacer(Modifier.width(6.dp))
-            Text("New layer")
-        }
-        TextButton(onClick = {
-            doc.activeLayer?.let { doc.snapshot(it); it.bitmap.eraseColor(0); doc.touched() }
-        }) { Text("Clear layer") }
-    }
-    Text(
-        "Save (top right) writes the picture with the visible layers to Pictures/Ova Viewer.",
-        color = Color.Gray, style = MaterialTheme.typography.bodySmall,
-    )
-}
-
-/** A light grey checkerboard in [r]: where nothing is painted. */
-private fun DrawScope.drawChecker(r: Rect) = clipRect(r.left, r.top, r.right, r.bottom) {
-    drawRect(Color(0xFFBDBDBD), r.topLeft, r.size)
-    val cell = 16f
-    val x0 = maxOf(r.left, 0f); val y0 = maxOf(r.top, 0f)
-    val x1 = minOf(r.right, size.width); val y1 = minOf(r.bottom, size.height)
-    var y = r.top + kotlin.math.floor((y0 - r.top) / cell) * cell
-    while (y < y1) {
-        var x = r.left + kotlin.math.floor((x0 - r.left) / cell) * cell
-        while (x < x1) {
-            val odd = (((x - r.left) / cell).toInt() + ((y - r.top) / cell).toInt()) % 2 == 1
-            if (odd) drawRect(Color(0xFFE6E6E6), Offset(x, y), androidx.compose.ui.geometry.Size(cell, cell))
-            x += cell
-        }
-        y += cell
-    }
-}
-
-/** Draws [doc]'s visible layers into [r] (used by the viewer over the picture). */
-fun DrawScope.drawPaintLayers(doc: PaintDoc, r: Rect) {
-    if (r.isEmpty) return
-    val off = IntOffset(r.left.roundToInt(), r.top.roundToInt())
-    val size = IntSize(r.width.roundToInt().coerceAtLeast(1), r.height.roundToInt().coerceAtLeast(1))
-    for (l in doc.layers) {
-        if (l.visible && l.opacity > 0f) drawImage(l.shown, dstOffset = off, dstSize = size, alpha = l.opacity, blendMode = l.blend.compose)
-    }
-}
-
-/** A line or shape being drawn, in picture pixels. */
-data class ShapeDraft(val tool: PaintTool, val a: Offset, val b: Offset, val lasso: List<Offset>, val guide: Boolean = false)
-
-private fun Offset.toPointF() = PointF(x, y)
-private fun PointF.toOffset() = Offset(x, y)
-
-/** The draft's preview on screen: a thin light line with a dark edge; a fill shown faintly. */
-private fun DrawScope.drawDraft(d: ShapeDraft, r: Rect, scale: Float, fill: Boolean, colour: Color) {
-    fun sc(p: Offset) = Offset(r.left + p.x * scale, r.top + p.y * scale)
-    val a = sc(d.a); val b = sc(d.b)
-    val path = Path().apply {
-        when (d.tool) {
-            PaintTool.LINE -> { moveTo(a.x, a.y); lineTo(b.x, b.y) }
-            PaintTool.RECT -> addRect(Rect(minOf(a.x, b.x), minOf(a.y, b.y), maxOf(a.x, b.x), maxOf(a.y, b.y)))
-            PaintTool.ELLIPSE -> addOval(Rect(minOf(a.x, b.x), minOf(a.y, b.y), maxOf(a.x, b.x), maxOf(a.y, b.y)))
-            PaintTool.LASSO -> if (d.lasso.isNotEmpty()) {
-                val f = sc(d.lasso[0]); moveTo(f.x, f.y)
-                for (p in d.lasso.drop(1)) { val q = sc(p); lineTo(q.x, q.y) }
-                close()
-            }
-            PaintTool.FREEHAND, PaintTool.TRANSFORM -> Unit
-        }
-    }
-    if (fill && d.tool.takesFill) drawPath(path, colour.copy(alpha = 0.35f))
-    drawPath(path, Color.Black.copy(alpha = 0.6f), style = Stroke(3f))
-    drawPath(path, Color.White, style = Stroke(1.5f))
-}
-
-/** A guide line: the shape in its colour, 1 px on screen, with a faint dark edge to read on light paint. */
-private fun DrawScope.drawGuideMark(g: GuideMark, r: Rect, scale: Float) {
-    fun sc(x: Float, y: Float) = Offset(r.left + x * scale, r.top + y * scale)
-    val a = sc(g.a.x, g.a.y); val b = sc(g.b.x, g.b.y)
-    val path = Path().apply {
-        when (g.tool) {
-            PaintTool.LINE -> { moveTo(a.x, a.y); lineTo(b.x, b.y) }
-            PaintTool.RECT -> addRect(Rect(minOf(a.x, b.x), minOf(a.y, b.y), maxOf(a.x, b.x), maxOf(a.y, b.y)))
-            PaintTool.ELLIPSE -> addOval(Rect(minOf(a.x, b.x), minOf(a.y, b.y), maxOf(a.x, b.x), maxOf(a.y, b.y)))
-            PaintTool.LASSO -> if (g.lasso.isNotEmpty()) {
-                val f = sc(g.lasso[0].x, g.lasso[0].y); moveTo(f.x, f.y)
-                for (p in g.lasso.drop(1)) { val q = sc(p.x, p.y); lineTo(q.x, q.y) }
-                close()
-            }
-            PaintTool.FREEHAND, PaintTool.TRANSFORM -> Unit
-        }
-    }
-    clipRect(r.left, r.top, r.right, r.bottom) {
-        drawPath(path, Color(g.colour or (0xFF shl 24)), style = Stroke(1f))
-    }
-}
-
-/** One impasto lighting at a time (it keeps scratch arrays). */
-private object ImpastoWork { val mutex = kotlinx.coroutines.sync.Mutex() }
-
-/** The backdrop button's face: a black or white disc, or a checkered one for transparent. */
-@Composable
-private fun BackdropDot(b: Backdrop) {
-    Canvas(Modifier.size(22.dp)) {
-        val r = size.minDimension / 2
-        val c = Offset(size.width / 2, size.height / 2)
-        when (b) {
-            Backdrop.BLACK -> drawCircle(Color.Black, r, c)
-            Backdrop.WHITE -> drawCircle(Color.White, r, c)
-            Backdrop.TRANSPARENT -> {
-                val clip = Path().apply { addOval(Rect(c, r)) }
-                clipPath(clip) {
-                    val n = 4; val cell = size.width / n
-                    for (y in 0 until n) for (x in 0 until n) {
-                        drawRect(if ((x + y) % 2 == 0) Color(0xFFBBBBBB) else Color(0xFF666666), Offset(x * cell, y * cell), Size(cell, cell))
-                    }
-                }
-            }
-        }
-        drawCircle(Color(0xAAFFFFFF), r, c, style = Stroke(1.5f))
     }
 }

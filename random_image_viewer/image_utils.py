@@ -71,7 +71,7 @@ _SRT_TIME_RE = re.compile(
 )
 _SRT_TAG_RE = re.compile(r'<[^>]+>')
 
-SUBTITLE_EXTENSIONS = ('.srt', '.vtt')
+SUBTITLE_EXTENSIONS = ('.srt', '.vtt', '.idx')     # (.idx: VobSub, its pictures in the .sub beside it - see vobsub.py)
 
 # What may follow the video's name in a subtitle's: a language or a note -
 # "clip.en.vtt", "clip_eng.srt", "clip English.vtt", "clip [English SDH].srt",

@@ -122,6 +122,7 @@ internal class Damaging(private val inner: Stroke, private val layer: PaintLayer
     private fun around(x: Float, y: Float, work: () -> Unit) {
         val bmp = layer.bitmap
         if (bmp.generationId != layer.knownGen) layer.damageFull = true
+        if (bmp.generationId != layer.undoGen) layer.undoWhole = true      // (changed unseen: undo keeps it all)
         work()
         val ax = if (lx.isNaN()) x else lx; val ay = if (lx.isNaN()) y else ly
         layer.damage((min(ax, x) - m).toInt(), (min(ay, y) - m).toInt(), (max(ax, x) + m).toInt(), (max(ay, y) + m).toInt())
@@ -136,6 +137,7 @@ internal class Damaging(private val inner: Stroke, private val layer: PaintLayer
     override fun flush() {
         val bmp = layer.bitmap
         if (bmp.generationId != layer.knownGen) layer.damageFull = true
+        if (bmp.generationId != layer.undoGen) layer.undoWhole = true
         inner.flush()
         if (fx1 >= fx0) layer.damage((fx0 - m).toInt(), (fy0 - m).toInt(), (fx1 + m).toInt(), (fy1 + m).toInt())
         layer.knownGen = bmp.generationId

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: the checks in src/debug (OvaTestRunner - the desktop .ova parity check,
+     the GL dab benchmark), run with
+       adb shell am instrument -w [-e check parity|bench] com.ovaviewer.app/com.ovaviewer.app.OvaTestRunner
+     An Instrumentation of the app's own: no test library, no second APK. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <instrumentation
+        android:name="com.ovaviewer.app.OvaTestRunner"
+        android:targetPackage="com.ovaviewer.app"
+        android:label="Ova Viewer checks" />
+</manifest>

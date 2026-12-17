@@ -69,6 +69,24 @@ class PaintLayer(name: String, val bitmap: Bitmap) {
     internal fun damage(x0: Int, y0: Int, x1: Int, y1: Int) {
         if (x0 < dx0) dx0 = x0; if (y0 < dy0) dy0 = y0; if (x1 > dx1) dx1 = x1; if (y1 > dy1) dy1 = y1
         if (x0 < lx0) lx0 = x0; if (y0 < ly0) ly0 = y0; if (x1 > lx1) lx1 = x1; if (y1 > ly1) ly1 = y1
+        if (x0 < ux0) ux0 = x0; if (y0 < uy0) uy0 = y0; if (x1 > ux1) ux1 = x1; if (y1 > uy1) uy1 = y1
+        undoGen = bitmap.generationId      // (told: the pixels are as they are now inside what was told)
+    }
+
+    // -- undo: the layer as it was when the step under way began (see PaintDoc.snapshot) --------
+    /** The layer's pixels as of the last undo step: what a step's patch is cut from. */
+    internal var shadow: Bitmap? = null
+    /** The bitmap's generation the shadow holds (another: the shadow is stale, copied again). */
+    internal var shadowGen = -1
+    /** The bitmap's generation after the last change told through [damage] in this step. */
+    internal var undoGen = -1
+    /** A change in this step nobody told the place of: the step keeps the whole layer. */
+    internal var undoWhole = false
+    /** Where this step's changes are, as told. */
+    internal var ux0 = Int.MAX_VALUE; internal var uy0 = Int.MAX_VALUE; internal var ux1 = -1; internal var uy1 = -1
+    internal fun undoBegin() {
+        undoGen = bitmap.generationId; undoWhole = false
+        ux0 = Int.MAX_VALUE; uy0 = Int.MAX_VALUE; ux1 = -1; uy1 = -1
     }
     internal fun clearDamage() { damageFull = false; dx0 = Int.MAX_VALUE; dy0 = Int.MAX_VALUE; dx1 = -1; dy1 = -1 }
 }
@@ -161,6 +179,8 @@ class PaintDoc(
     fun removeLayer(index: Int) {
         applyTransform()
         val l = layers.getOrNull(index) ?: return
+        closeStep()
+        l.shadow?.recycle(); l.shadow = null; l.shadowGen = -1
         undoStack.removeAll { it is UndoStep.Pixels && it.layer === l }
         undoStack.removeAll { it is UndoStep.Merge && it.lower === l }
         canUndo = undoStack.isNotEmpty()
@@ -179,9 +199,76 @@ class PaintDoc(
         version++
     }
 
+    /*
+     * Undo keeps the patch a step changed, not the layer. Each layer painted on has a shadow:
+     * its pixels as of the last step. A step is opened here, before the change, and holds
+     * nothing; it is closed when the next thing happens to the undo stack (the next stroke's
+     * snapshot, an undo, a merge ...): the patch is then cut from the shadow where the change
+     * was told (PaintLayer.damage - the same boxes the screen's tiles go by, a margin round
+     * them) and the shadow brought up to the layer there. A change nobody told the place of
+     * (the bitmap's generation moved on unseen: a shape, a clear, a transform, Fan) keeps the
+     * whole layer, as every step did before.
+     * (A copy of the whole layer at every pen-down was 16 MB at 2048 px - copied before the
+     * first dab, fifteen of them kept: 240 MB.)
+     */
+    private var open: PaintLayer? = null
+
     /** Keeps the layer as it is now, so the next change can be undone. */
     fun snapshot(layer: PaintLayer) {
-        push(UndoStep.Pixels(layer, layer.bitmap.copy(Bitmap.Config.ARGB_8888, false)))
+        closeStep()
+        val gen = layer.bitmap.generationId
+        val sh = layer.shadow?.takeIf { !it.isRecycled }
+        if (sh == null) {
+            layer.shadow = layer.bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        } else if (layer.shadowGen != gen) {
+            // (changed since by something that was no step: an undo, a merge, drying)
+            Canvas(sh).drawBitmap(layer.bitmap, 0f, 0f, SRC)
+        }
+        layer.shadowGen = gen
+        layer.undoBegin()
+        open = layer
+        canUndo = true
+    }
+
+    /** The last kept step's size in bytes (the debug build's undo check reports it). */
+    internal fun lastUndoBytes(): Long = when (val s = undoStack.lastOrNull()) {
+        is UndoStep.Pixels -> s.saved.byteCount.toLong(); is UndoStep.Merge -> s.saved.byteCount.toLong(); else -> 0L
+    }
+
+    /** Where the open step changed [l], or null: nothing; the whole layer when it is not known. */
+    private fun changedRect(l: PaintLayer): android.graphics.Rect? {
+        val gen = l.bitmap.generationId
+        if (gen == l.shadowGen) return null
+        val whole = l.undoWhole || gen != l.undoGen || l.ux1 <= l.ux0 || l.uy1 <= l.uy0
+        val r = if (whole) android.graphics.Rect(0, 0, width, height)
+        else android.graphics.Rect(l.ux0 - UNDO_PAD, l.uy0 - UNDO_PAD, l.ux1 + UNDO_PAD, l.uy1 + UNDO_PAD)
+        return if (r.intersect(0, 0, width, height)) r else null
+    }
+
+    /** The step under way becomes a patch on the stack (see [snapshot]). */
+    private fun closeStep() {
+        val l = open ?: return
+        open = null
+        val sh = l.shadow?.takeIf { !it.isRecycled } ?: return
+        val r = changedRect(l)
+        if (r == null) { canUndo = undoStack.isNotEmpty(); return }      // (nothing was changed: no step)
+        val saved = Bitmap.createBitmap(sh, r.left, r.top, r.width(), r.height())
+            .let { if (it === sh) sh.copy(Bitmap.Config.ARGB_8888, false) else it }
+        Canvas(sh).apply { clipRect(r); drawBitmap(l.bitmap, 0f, 0f, SRC) }
+        l.shadowGen = l.bitmap.generationId
+        push(UndoStep.Pixels(l, saved, r.left, r.top))
+    }
+
+    /** [patch] put back at ([x], [y]) of [l] - and of its shadow, which is the layer again then. */
+    private fun putBack(l: PaintLayer, patch: Bitmap, x: Int, y: Int, src: android.graphics.Rect? = null) {
+        val dst = android.graphics.Rect(x, y, x + (src?.width() ?: patch.width), y + (src?.height() ?: patch.height))
+        Canvas(l.bitmap).drawBitmap(patch, src, dst, SRC)
+        l.rev++
+        l.damageFull = true         // (the screen's tiles: all of it again)
+        l.litWhole = true
+        val sh = l.shadow?.takeIf { !it.isRecycled && it !== patch }
+        if (sh != null) Canvas(sh).drawBitmap(patch, src, dst, SRC)
+        l.shadowGen = if (sh != null || l.shadow === patch) l.bitmap.generationId else -1
     }
 
     /** A guide line added (undone like a stroke). */
@@ -193,6 +280,7 @@ class PaintDoc(
     }
 
     fun clearGuides() {
+        closeStep()
         guideMarks.clear()
         undoStack.removeAll { it is UndoStep.Guide }
         canUndo = undoStack.isNotEmpty()
@@ -200,8 +288,11 @@ class PaintDoc(
     }
 
     private fun push(step: UndoStep) {
+        closeStep()
         undoStack.addLast(step)
-        while (undoStack.size > 15) {
+        // (patches are small: more steps than the fifteen whole layers were, within the same memory at most)
+        fun bytes() = undoStack.sumOf { when (it) { is UndoStep.Pixels -> it.saved.byteCount.toLong(); is UndoStep.Merge -> it.saved.byteCount.toLong(); else -> 0L } }
+        while (undoStack.size > UNDO_STEPS || (undoStack.size > 3 && bytes() > UNDO_BYTES)) {
             when (val old = undoStack.removeFirst()) {
                 is UndoStep.Pixels -> old.saved.recycle()
                 is UndoStep.Merge -> old.saved.recycle()
@@ -221,6 +312,7 @@ class PaintDoc(
         applyTransform()
         val upper = layers[index]
         val lower = layers[index - 1]
+        closeStep()
         val saved = lower.bitmap.copy(Bitmap.Config.ARGB_8888, false)
         undoStack.removeAll { it is UndoStep.Pixels && it.layer === upper }
         val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG).apply {
@@ -307,11 +399,19 @@ class PaintDoc(
     fun undo() {
         // (a transform under way ends: undo puts the layer back as it was before it)
         xf?.src?.recycle(); xf = null; transforming = false
+        open?.let { l ->
+            // the step still under way (a stroke just drawn): the layer back from its shadow
+            open = null
+            val sh = l.shadow?.takeIf { !it.isRecycled }
+            val r = if (sh != null) changedRect(l) else null
+            if (sh != null && r != null) putBack(l, sh, r.left, r.top, r)
+            canUndo = undoStack.isNotEmpty()
+            version++
+            return
+        }
         when (val step = undoStack.removeLastOrNull() ?: return) {
             is UndoStep.Pixels -> {
-                step.layer.rev++
-                step.layer.bitmap.eraseColor(0)
-                Canvas(step.layer.bitmap).drawBitmap(step.saved, 0f, 0f, null)
+                putBack(step.layer, step.saved, step.x, step.y)
                 step.saved.recycle()
             }
             UndoStep.Guide -> guideMarks.removeLastOrNull()
@@ -335,6 +435,53 @@ class PaintDoc(
      * ARGB pixels of [x, y, w, h], opaque.
      */
     fun readComposite(x: Int, y: Int, w: Int, h: Int, upTo: Int = active): IntArray {
+        if (!compositeByHand && w * h >= 64) return readCompositeDrawn(x, y, w, h, upTo)
+        return readCompositeByHand(x, y, w, h, upTo)
+    }
+
+    private var scratch: Bitmap? = null
+    private val scratchPaint = Paint()
+    private val scratchSrc = android.graphics.Rect()
+    private val scratchDst = android.graphics.Rect()
+
+    /**
+     * [readComposite] put together by the platform's own drawing (Skia, native) into a small
+     * scratch bitmap - the picture, then each layer at its opacity in its blend mode, as
+     * [flatten] saves them - and read out once. By hand (below) it was a Kotlin loop over
+     * every pixel of every layer: the brushes that work on what is under them (Smudge, Mix,
+     * Smear, Push, Noise, Distort, a blend mode, Watercolor) read tile after tile so before
+     * their first dab showed - 30-130 ms at a pen-down with a 200 px brush on a phone.
+     * The two agree to a level or two (rounding).
+     */
+    @Synchronized
+    private fun readCompositeDrawn(x: Int, y: Int, w: Int, h: Int, upTo: Int): IntArray {
+        var s = scratch
+        if (s == null || s.isRecycled || s.width < w || s.height < h) {
+            s?.recycle()
+            s = Bitmap.createBitmap(maxOf(w, s?.width ?: 0, 256), maxOf(h, s?.height ?: 0, 256), Bitmap.Config.ARGB_8888)
+            scratch = s
+        }
+        val c = Canvas(s!!)
+        scratchSrc.set(x, y, x + w, y + h)
+        scratchDst.set(0, 0, w, h)
+        val p = scratchPaint
+        p.alpha = 255
+        p.blendMode = android.graphics.BlendMode.SRC
+        c.drawBitmap(source, scratchSrc, scratchDst, p)
+        for (li in 0..upTo.coerceAtMost(layers.lastIndex)) {
+            val l = layers[li]
+            if (!l.visible || l.opacity <= 0f) continue
+            p.alpha = (l.opacity.coerceIn(0f, 1f) * 255).toInt()
+            p.blendMode = l.blend.platform
+            c.drawBitmap(l.bitmap, scratchSrc, scratchDst, p)
+        }
+        val out = IntArray(w * h)
+        s.getPixels(out, 0, w, 0, 0, w, h)
+        return out
+    }
+
+    /** [readComposite] worked out pixel by pixel here (one pixel, and what the checks compare with). */
+    internal fun readCompositeByHand(x: Int, y: Int, w: Int, h: Int, upTo: Int = active): IntArray {
         val out = IntArray(w * h)
         source.getPixels(out, 0, w, x, y, w, h)
         val tmp = IntArray(w * h)
@@ -361,6 +508,33 @@ class PaintDoc(
             }
         }
         return out
+    }
+
+    /**
+     * One pixel of [readComposite] - the same arithmetic - with nothing allocated: for a brush
+     * that asks about a few points (the wet bristles: one a hair), not an area.
+     */
+    fun compositeAt(x: Int, y: Int, upTo: Int = active): Int {
+        var d = source.getPixel(x, y)
+        for (li in 0..upTo.coerceAtMost(layers.lastIndex)) {
+            val l = layers[li]
+            if (!l.visible || l.opacity <= 0f) continue
+            val s = l.bitmap.getPixel(x, y)
+            val a = ((s ushr 24) * l.opacity).toInt()
+            if (a == 0) continue
+            val ia = 255 - a
+            var sr = (s shr 16) and 255; var sg = (s shr 8) and 255; var sb = s and 255
+            if (l.blend != PaintBlend.NORMAL) {
+                sr = (blendChannel(l.blend, ((d shr 16) and 255) / 255f, sr / 255f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+                sg = (blendChannel(l.blend, ((d shr 8) and 255) / 255f, sg / 255f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+                sb = (blendChannel(l.blend, (d and 255) / 255f, sb / 255f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            }
+            val r = (sr * a + ((d shr 16) and 255) * ia) / 255
+            val g = (sg * a + ((d shr 8) and 255) * ia) / 255
+            val b = (sb * a + (d and 255) * ia) / 255
+            d = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        return d
     }
 
     fun colourAt(x: Int, y: Int): Int =
@@ -425,9 +599,19 @@ class PaintDoc(
     }
 }
 
+private val SRC = Paint().apply { xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC) }
+/** Round what a step was told it changed: kept and put back that much wider (the tips' soft rims). */
+private const val UNDO_PAD = 24
+private const val UNDO_STEPS = 40
+private const val UNDO_BYTES = 96L * 1024 * 1024
+
+/** [PaintDoc.readComposite] by the Kotlin loop, as it was (the debug build's benchmark compares the two). */
+@Volatile internal var compositeByHand = false
+
 /** One step back: a layer's pixels as they were, or the last guide line. */
 private sealed interface UndoStep {
-    class Pixels(val layer: PaintLayer, val saved: Bitmap) : UndoStep
+    /** [saved]: the layer's pixels as they were, of the piece at ([x], [y]) the step changed. */
+    class Pixels(val layer: PaintLayer, val saved: Bitmap, val x: Int = 0, val y: Int = 0) : UndoStep
     data object Guide : UndoStep
     /** ⤓ A merge down: the lower layer's pixels before it, and the upper layer taken in (at [index]). */
     class Merge(val lower: PaintLayer, val saved: Bitmap, val upper: PaintLayer, val index: Int) : UndoStep

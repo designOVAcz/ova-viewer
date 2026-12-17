@@ -264,6 +264,82 @@ class GpuView(QOpenGLWidget):
             except RuntimeError:
                 pass
 
+    _grabbing = False       # grab_items under way: 'clear' on nothing, True on the background
+    _grab_fbo = 0           # ... the framebuffer it draws into (0: the window's)
+
+    def grab_items(self, keep, clear=False, size=None):
+        """The scene's items that *keep*(item) says, drawn off screen as they
+        are on it (lit, toothed, blended, through the effects pass) - a QImage
+        in real pixels, premultiplied; None when it cannot. *clear*: on
+        nothing, not on the background. For what a brush reads from under it
+        (main_window._sample_view): put together on the CPU that was the
+        layers laid again, an impasto layer lit there - 0.2 s at the pen-down
+        of every brush that picks up, blends, smears or pushes paint. The
+        textures are the ones already on the card; nothing shown changes."""
+        if self.failed or not self.active:
+            return None
+        saved = (self._items, self._overlay, self.on_top, self._panels, self._full, self._area,
+                 getattr(self, 'busy_note', None), getattr(self, '_area_dev', None),
+                 getattr(self, '_live_merged', False), getattr(self, '_fx_missed', False))
+        fbo = None
+        try:
+            from PySide6.QtOpenGL import QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat, QOpenGLPaintDevice
+            self._items = [item for item in self._items if keep(item)]
+            self._overlay, self.on_top, self._panels, self.busy_note = None, None, [], None
+            self._full = True
+            self._grabbing = 'clear' if clear else True
+            self.makeCurrent()
+            dpr = self.devicePixelRatioF()
+            dw, dh = self._device_size(self.width(), self.height(), dpr)
+            fmt = QOpenGLFramebufferObjectFormat()
+            fmt.setAttachment(QOpenGLFramebufferObject.CombinedDepthStencil)
+            fbo = QOpenGLFramebufferObject(dw, dh, fmt)
+            if not fbo.isValid():
+                raise RuntimeError("no framebuffer")
+            fbo.bind()
+            self._grab_fbo = fbo.handle()
+            self.context().functions().glViewport(0, 0, dw, dh)
+            device = QOpenGLPaintDevice(dw, dh)
+            device.setDevicePixelRatio(dpr)
+            self._paint_scene(QPainter(device))
+            if size is not None and (size.width(), size.height()) != (dw, dh):
+                # (*size*: wanted that big - the stroke buffer's pixels, not the screen's
+                # real ones: scaled here on the card, and the smaller picture read back.
+                # Read back whole and scaled in memory it was 7.7 million pixels twice.)
+                small = QOpenGLFramebufferObject(size.width(), size.height())
+                if small.isValid():
+                    QOpenGLFramebufferObject.blitFramebuffer(
+                        small, QRect(0, 0, size.width(), size.height()), fbo, QRect(0, 0, dw, dh),
+                        0x4000, 0x2601)         # GL_COLOR_BUFFER_BIT, GL_LINEAR
+                    image = small.toImage()
+                    small.release()
+                    del small
+                else:
+                    image = fbo.toImage()
+            else:
+                image = fbo.toImage()
+        except Exception as e:
+            print(f"\U0001F3AE reading the canvas for the brush failed: {e!r}")
+            image = None
+        finally:
+            self._grabbing = False
+            self._grab_fbo = 0
+            try:
+                if fbo is not None:
+                    fbo.release()
+                    del fbo
+                self.doneCurrent()
+            except Exception:
+                pass
+            (self._items, self._overlay, self.on_top, self._panels, self._full, self._area,
+             self.busy_note, self._area_dev, self._live_merged, missed) = saved
+            if missed != getattr(self, '_fx_missed', False):
+                self._fx_missed = missed
+        if image is None or image.isNull() or self.failed:
+            return None
+        from PySide6.QtGui import QImage
+        return image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+
     def set_scene(self, background, items, overlay=None):
         """*items*: (QImage | QPixmap | None, QTransform, opacity, mode, fill)
         drawn in order - an image through its transform, or (image None)
@@ -348,7 +424,11 @@ class GpuView(QOpenGLWidget):
         self._full = True
 
     def paintGL(self):
-        p = QPainter(self)
+        self._paint_scene(QPainter(self))
+
+    def _paint_scene(self, p):
+        """The scene drawn with *p*: on the window (paintGL) or into a
+        framebuffer off screen (grab_items)."""
         self._live_merged = False       # set by _blend_layer when it took the stroke this frame
         area = None if self._full else self._area
         if self._full or area is None:
@@ -380,9 +460,16 @@ class GpuView(QOpenGLWidget):
                 # a ladder of grey lines through a GPU stroke.
                 eps = 1e-3 / dpr
                 p.setClipRect(area.adjusted(eps, eps, -eps, -eps))
-            p.fillRect(self.rect(), self._background)
+            if self._grabbing == 'clear':
+                # (a layer alone on nothing: see grab_items)
+                p.setCompositionMode(QPainter.CompositionMode_Source)
+                p.fillRect(self.rect(), QColor(0, 0, 0, 0))
+                p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+            else:
+                p.fillRect(self.rect(), self._background)
             p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-            self._painted = {image.cacheKey() for image, *_r in self._items if image is not None}
+            if not self._grabbing:
+                self._painted = {image.cacheKey() for image, *_r in self._items if image is not None}
             for image, transform, opacity, mode, fill in self._items:
                 p.save()
                 p.setTransform(transform)
@@ -434,7 +521,8 @@ class GpuView(QOpenGLWidget):
             self.failed = True
         finally:
             p.end()
-        self._drop_unused_textures()
+        if not self._grabbing:
+            self._drop_unused_textures()
 
     # -- layers kept on the graphics card --------------------------------
     #
@@ -445,6 +533,173 @@ class GpuView(QOpenGLWidget):
     # mipmaps, so a zoomed-out view is smooth rather than grainy.
 
     _textures_failed = False
+
+    # -- a stroke laid into its layer on the card -------------------------------
+    #
+    # At the pen-up the stroke is a texture (the GPU brush's) and its layer is a
+    # texture: laid one into the other here, nothing is read back or sent up
+    # while the pen waits. The layer's image in memory catches up afterwards
+    # (main_window._card_catch_up) and is told its texture has that paint already.
+    # A wide stroke's pen-up was the stroke read back, burnt in, its box sent up
+    # again, the relief made and packed and sent up: 60-150 ms.
+
+    _LAY_FRAG = """
+        uniform sampler2D dstTex;       // the layer's texture (or its packed thickness map)
+        uniform sampler2D srcTex;       // the stroke, premultiplied
+        uniform vec2 boxOrigin;         // the piece worked on: its top-left, layer px
+        uniform vec2 boxSize;
+        uniform vec2 dstSize;
+        uniform vec2 srcSize;
+        uniform vec3 rowX;              // layer px -> stroke px
+        uniform vec3 rowY;
+        uniform int kind;               // 0: the stroke over the layer; 1: its relief into the map
+        uniform float o1;               // relief: how much of what is under it is levelled
+        uniform float o2;               // relief: the stroke's thickness
+        void main() {
+            vec2 P = boxOrigin + tc * boxSize;
+            vec4 d = TEX(dstTex, P / dstSize);
+            vec2 q = vec2(dot(rowX, vec3(P, 1.0)), dot(rowY, vec3(P, 1.0)));
+            vec4 s = vec4(0.0);
+            if (q.x >= 0.0 && q.y >= 0.0 && q.x <= srcSize.x && q.y <= srcSize.y)
+                s = TEX(srcTex, q / srcSize);
+            if (kind == 0) {
+                OUT = s + d * (1.0 - s.a);
+                return;
+            }
+            // the thickness: 16 bits as R (high) and G (low) - main_window._pack_height;
+            // levelled where the stroke covers, the stroke laid over (_lay_height_render)
+            float H = (d.r * 65280.0 + d.g * 255.0) / 65535.0;
+            H *= 1.0 - s.a * o1;
+            H = s.a * o2 + H * (1.0 - s.a * o2);
+            float v = floor(clamp(H, 0.0, 1.0) * 65535.0 + 0.5);
+            float hi = floor(v / 256.0);
+            OUT = vec4(hi / 255.0, (v - hi * 256.0) / 255.0, 0.0, 1.0);
+        }
+    """
+
+    _card_seq = 0
+
+    def card_rev(self, image):
+        """The number lay_on_card last gave *image*'s texture, or None: never
+        painted into on the card, or sent up whole from memory since."""
+        return (self.__dict__.get('_card_revs') or {}).get(image.cacheKey() >> 32)
+
+    def _card_rev(self, *images):
+        """How often each of *images*' textures was painted into on the card
+        (lay_on_card): the image itself did not change then, so whatever is
+        kept by its cacheKey (the lit impasto picture) is kept by this too."""
+        revs = self.__dict__.get('_card_revs') or {}
+        return tuple(revs.get(im.cacheKey() >> 32, 0) for im in images)
+
+    def lay_on_card(self, image, note, stroke_tex, stroke_size, to_image, relief=None, sync=None):
+        """Texture *stroke_tex* (*stroke_size*: its w, h; row 0 = top,
+        premultiplied) laid into *image*'s texture through *to_image* (stroke
+        px -> image px): over it - or, *relief* = (levelled, thickness), as
+        thickness into a packed thickness map. *note*: the image's (it must be
+        up to date: nothing waiting to go up). *sync*: the stroke's fence.
+        The QRect of the image changed (empty: none of it), or None when it
+        cannot - then nothing was changed."""
+        if self.failed or not self.active or getattr(self, '_lay_failed', False):
+            return None
+        if image.format() != image.Format.Format_ARGB32_Premultiplied or note is None:
+            return None
+        serial = image.cacheKey() >> 32
+        kept = (getattr(self, '_textures', None) or {}).get(serial)
+        w, h = image.width(), image.height()
+        if (kept is None or kept[1] != (w, h) or note.get('all') or note.get('rects')
+                or note.get('key') != image.cacheKey()):
+            return None
+        back, ok = to_image.inverted()
+        if not ok:
+            return None
+        sw, sh = stroke_size
+        box = to_image.mapRect(QRectF(0, 0, sw, sh)).toAlignedRect().adjusted(-1, -1, 1, 1).intersected(
+            QRect(0, 0, w, h))
+        if box.isEmpty():
+            return box
+        from PySide6.QtGui import QMatrix4x4, QTransform
+        from PySide6.QtOpenGL import QOpenGLFramebufferObject
+        GL_TEXTURE_2D, GL_TEXTURE0, GL_BLEND, GL_SCISSOR_TEST, GL_DEPTH_TEST = 0x0DE1, 0x84C0, 0x0BE2, 0x0C11, 0x0B71
+        GL_LINEAR, GL_CLAMP = 0x2601, 0x812F
+        done = False
+        try:
+            self.makeCurrent()
+            f = self.context().functions()
+            if sync is not None:
+                from random_image_viewer.drawing import gpu_paint
+                gpu_paint.shared().wait_gpu(sync)       # (the stroke's last draws, before it is sampled here)
+            kit = self.__dict__.get('_lay_kit')
+            if kit is None:
+                kit = self._lay_kit = self._quad_program('lay', self._LAY_FRAG)
+            prog, vao, _buf = kit
+            temp = self.__dict__.get('_lay_temp')
+            if temp is None or temp.width() < box.width() or temp.height() < box.height():
+                tw = max(box.width(), temp.width() if temp is not None else 256)
+                th = max(box.height(), temp.height() if temp is not None else 256)
+                self._lay_temp = None
+                temp = self._lay_temp = QOpenGLFramebufferObject(tw, th)
+                if not temp.isValid():
+                    raise RuntimeError("no framebuffer")
+            tex = kept[0]
+            temp.bind()
+            f.glViewport(0, 0, box.width(), box.height())
+            f.glDisable(GL_BLEND)
+            f.glDisable(GL_SCISSOR_TEST)
+            f.glDisable(GL_DEPTH_TEST)
+            f.glActiveTexture(GL_TEXTURE0 + 1)
+            f.glBindTexture(GL_TEXTURE_2D, int(stroke_tex))
+            for name, value in ((0x2801, GL_LINEAR), (0x2800, GL_LINEAR), (0x2802, GL_CLAMP), (0x2803, GL_CLAMP)):
+                f.glTexParameteri(GL_TEXTURE_2D, name, value)
+            f.glActiveTexture(GL_TEXTURE0)
+            f.glBindTexture(GL_TEXTURE_2D, tex.textureId())
+            prog.bind()
+            prog.setUniformValue("matrix", QMatrix4x4(QTransform(2.0, 0, 0, 2.0, -1.0, -1.0)))
+            prog.setUniformValue1i("dstTex", 0)
+            prog.setUniformValue1i("srcTex", 1)
+            prog.setUniformValue("boxOrigin", float(box.x()), float(box.y()))
+            prog.setUniformValue("boxSize", float(box.width()), float(box.height()))
+            prog.setUniformValue("dstSize", float(w), float(h))
+            prog.setUniformValue("srcSize", float(sw), float(sh))
+            prog.setUniformValue("rowX", float(back.m11()), float(back.m21()), float(back.dx()))
+            prog.setUniformValue("rowY", float(back.m12()), float(back.m22()), float(back.dy()))
+            prog.setUniformValue1i("kind", 0 if relief is None else 1)
+            prog.setUniformValue1f("o1", float(relief[0]) if relief is not None else 0.0)
+            prog.setUniformValue1f("o2", float(relief[1]) if relief is not None else 0.0)
+            vao.bind()
+            f.glDrawArrays(0x0005, 0, 4)                # GL_TRIANGLE_STRIP
+            vao.release()
+            prog.release()
+            # ... and that piece into the layer's own texture (the framebuffer read is the temp one)
+            f.glBindTexture(GL_TEXTURE_2D, tex.textureId())
+            f.glCopyTexSubImage2D(GL_TEXTURE_2D, 0, box.x(), box.y(), 0, 0, box.width(), box.height())
+            f.glActiveTexture(GL_TEXTURE0 + 1)
+            f.glBindTexture(GL_TEXTURE_2D, 0)
+            f.glActiveTexture(GL_TEXTURE0)
+            f.glBindTexture(GL_TEXTURE_2D, 0)
+            tex._mips_stale = True
+            # (a number never used before: whoever laid this can tell later whether
+            # the texture still is what it left - a texture sent up whole again from
+            # memory loses its number, see _layer_texture)
+            revs = self.__dict__.setdefault('_card_revs', {})
+            GpuView._card_seq += 1
+            revs[serial] = GpuView._card_seq
+            if len(revs) > 256:
+                for old in [k for k in revs if k not in self._textures]:
+                    del revs[old]
+            done = True
+        except Exception as e:
+            print(f"\U0001F3AE a stroke laid into its layer on the card: off ({e!r})")
+            self._lay_failed = True
+        finally:
+            try:
+                self.context().functions().glBindFramebuffer(0x8D40, self.defaultFramebufferObject())
+                self.doneCurrent()
+            except Exception:
+                pass
+        if not done:
+            return None
+        self._full = True
+        return box
 
     def _layer_texture(self, image, note):
         """*image*'s texture, brought up to date (see _canvas_note)."""
@@ -464,6 +719,7 @@ class GpuView(QOpenGLWidget):
         if full:
             if kept is not None:
                 kept[0].destroy()
+            (self.__dict__.get('_card_revs') or {}).pop(serial, None)   # (as memory has it, from here)
             tex = QOpenGLTexture(QOpenGLTexture.Target2D)
             tex.setFormat(QOpenGLTexture.RGBA8_UNorm)
             tex.setSize(w, h)
@@ -520,7 +776,18 @@ class GpuView(QOpenGLWidget):
                 spec = note.get('tooth')
                 if spec is not None and not self._tooth_failed:
                     try:
-                        self._draw_toothed(image, tex, spec, transform, opacity, area)    # 🧵
+                        # the stroke being drawn on this very layer (or its paint still
+                        # flowing), if it is: (texture id, w, h, k, x0, y0, alpha)
+                        live = None
+                        merge = getattr(self, 'live_merge_tooth', None)
+                        if merge is not None:
+                            try:
+                                live = merge(self, image, area)
+                            except Exception as e:
+                                print(f"\U0001F3AE live stroke not laid into its layer: {e}")
+                        self._draw_toothed(image, tex, spec, transform, opacity, area, live=live)    # 🧵
+                        if live is not None:
+                            self._live_merged = True        # (the overlay leaves it out this frame)
                         return True
                     except Exception as e:
                         print(f"🧵 Tooth on the graphics card off: {e}")
@@ -818,8 +1085,30 @@ class GpuView(QOpenGLWidget):
     _TOOTH_FRAG = """
         uniform sampler2D colour;
         uniform float opacity;
+        // the stroke being drawn on this layer (or its paint still flowing): laid
+        // into the layer first, the canvas's tooth then over both at once - as the
+        // layer shows them once the stroke is part of it. Toothed on its own, a
+        // thin glaze vanished and a nearly solid stroke went solid while drawn,
+        // and both changed look when they were laid (see _draw_layer_texture).
+        uniform sampler2D live;
+        uniform int hasLive;
+        uniform vec2 liveSize;      // its size (stroke px)
+        uniform float liveK;        // stroke px per canvas px
+        uniform vec2 liveOrigin;    // canvas coords of its top-left
+        uniform float liveAlpha;
+        uniform float dpr;
+        uniform vec2 dstSize;
         vec4 toothed(vec2 uv) {
-            return tooth(TEXB(colour, uv, 0.0), uv) * opacity;
+            vec4 c = TEXB(colour, uv, 0.0);
+            if (hasLive == 1) {
+                vec2 cp = vec2(gl_FragCoord.x, dstSize.y - gl_FragCoord.y) / dpr;
+                vec2 lu = (cp - liveOrigin) * liveK / liveSize;
+                if (lu.x >= 0.0 && lu.y >= 0.0 && lu.x <= 1.0 && lu.y <= 1.0) {
+                    vec4 t = TEXB(live, lu, 0.0) * liveAlpha;
+                    c = t + c * (1.0 - t.a);
+                }
+            }
+            return tooth(c, uv) * opacity;
         }
     """
 
@@ -924,9 +1213,10 @@ class GpuView(QOpenGLWidget):
             self._tooth_failed = True
             return False
 
-    def _draw_toothed(self, image, tex, spec, transform, opacity, area):
+    def _draw_toothed(self, image, tex, spec, transform, opacity, area, live=None):
         """The layer's texture *tex* drawn with the canvas's tooth (see above)
-        through *transform*, at *opacity*. Native painting must be on."""
+        through *transform*, at *opacity*. Native painting must be on. *live*:
+        the stroke laid into it first (see _TOOTH_FRAG), or None."""
         from PySide6.QtGui import QMatrix4x4
         GL_TEXTURE_2D, GL_TEXTURE0, GL_BLEND, GL_SCISSOR_TEST = 0x0DE1, 0x84C0, 0x0BE2, 0x0C11
         GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_TRIANGLE_STRIP = 1, 0x0303, 0x0005
@@ -954,12 +1244,31 @@ class GpuView(QOpenGLWidget):
         prog.setUniformValue1i("colour", 0)
         self._bind_tooth(prog, spec)
         prog.setUniformValue1f("opacity", float(opacity))
+        if live is not None:
+            ltid, lw, lh, lk, lx, ly, la = live
+            f.glActiveTexture(GL_TEXTURE0 + 2)
+            f.glBindTexture(GL_TEXTURE_2D, int(ltid))
+            f.glActiveTexture(GL_TEXTURE0)
+            prog.setUniformValue1i("live", 2)
+            prog.setUniformValue1i("hasLive", 1)
+            prog.setUniformValue("liveSize", float(lw), float(lh))
+            prog.setUniformValue1f("liveK", float(lk))
+            prog.setUniformValue("liveOrigin", float(lx), float(ly))
+            prog.setUniformValue1f("liveAlpha", float(la))
+            prog.setUniformValue1f("dpr", float(dpr))
+            prog.setUniformValue("dstSize", float(dw), float(dh))
+        else:
+            prog.setUniformValue1i("hasLive", 0)
         self._blend_vao.bind()
         f.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
         self._blend_vao.release()
         prog.release()
         if dev is not None:
             f.glDisable(GL_SCISSOR_TEST)
+        if live is not None:
+            f.glActiveTexture(GL_TEXTURE0 + 2)
+            f.glBindTexture(GL_TEXTURE_2D, 0)
+            f.glActiveTexture(GL_TEXTURE0)
         self._unbind_tooth()
 
     def _tooth_of(self, note):
@@ -1049,7 +1358,8 @@ class GpuView(QOpenGLWidget):
                 dpr = self.devicePixelRatioF()
                 dw, dh = self._device_size(self.width(), self.height(), dpr)
                 serial = image.cacheKey() >> 32
-                key = (image.cacheKey(), imp['packed'].cacheKey(), dw, dh, round(dpr, 4),
+                key = (image.cacheKey(), imp['packed'].cacheKey(), self._card_rev(image, imp['packed']),
+                       dw, dh, round(dpr, 4),
                        tuple(round(v, 9) for v in (transform.m11(), transform.m12(), transform.m13(),
                                                    transform.m21(), transform.m22(), transform.m23(),
                                                    transform.m31(), transform.m32(), transform.m33())),
@@ -1088,7 +1398,8 @@ class GpuView(QOpenGLWidget):
                     self._impasto_fbo_failed = True
                     fbo = None
                 finally:
-                    f.glBindFramebuffer(0x8D40, self.defaultFramebufferObject())   # GL_FRAMEBUFFER
+                    # (back to what is being drawn into: the window, or grab_items' own)
+                    f.glBindFramebuffer(0x8D40, self._grab_fbo or self.defaultFramebufferObject())   # GL_FRAMEBUFFER
                 cache[serial] = (key, fbo)
                 if fbo is None:
                     self._impasto_lit(image, imp, tex, htex, transform, opacity, area, dw, dh, dpr,
@@ -1163,12 +1474,25 @@ class GpuView(QOpenGLWidget):
         uniform sampler2D under;
         uniform vec2 strokeScale;   // the stroke's size / its texture's (it may be bigger)
         uniform float ink;
+        uniform float hist;         // History: how much of the picture shows (1 - the tint)
         void main() {
             vec4 s = TEX(stroke, tc * strokeScale);
             if (s.a < 0.5 / 255.0) discard;
             s *= ink;
             vec4 d = TEX(under, tc);
             vec3 sc = s.a > 0.0 ? s.rgb / s.a : vec3(0.0);
+            if (mode == 98) {
+                // an effect under the brush (Noise, Distort): its picture where the stroke is
+                OUT = clamp(d * s.a, 0.0, 1.0) * opacity;
+                return;
+            }
+            if (mode == 99) {
+                // History (FlatStroke.compose): the picture's own pixels over the
+                // brush colour, cut by the stroke's coverage
+                vec3 c = sc * (1.0 - hist * d.a) + d.rgb * hist;
+                OUT = clamp(vec4(c * s.a, s.a), 0.0, 1.0) * opacity;
+                return;
+            }
             vec3 dc = d.a > 0.0 ? d.rgb / d.a : vec3(0.0);
             vec3 b = vec3(one(sc.r, dc.r), one(sc.g, dc.g), one(sc.b, dc.b));
             vec4 o = vec4((1.0 - s.a) * d.rgb + (1.0 - d.a) * s.rgb + s.a * d.a * b,
@@ -1248,7 +1572,13 @@ class GpuView(QOpenGLWidget):
         *note* as for a layer) at *ink*, laid over what is drawn at *opacity*
         through *transform* (stroke px -> canvas coords), clipped to *area*.
         False when it cannot."""
-        code = self._blend_id(mode)
+        hist = 0.0
+        if isinstance(mode, tuple) and mode[0] == 'history':
+            code, hist = 99, float(mode[1])
+        elif isinstance(mode, tuple) and mode[0] == 'under':
+            code = 98
+        else:
+            code = self._blend_id(mode)
         if code is None or self._brush_blend_failed:
             return False
         from PySide6.QtGui import QMatrix4x4, QTransform
@@ -1289,6 +1619,7 @@ class GpuView(QOpenGLWidget):
                 prog.setUniformValue("strokeScale", float(w) / max(1, stroke_size[0]),
                                      float(h) / max(1, stroke_size[1]))
                 prog.setUniformValue1f("ink", float(ink))
+                prog.setUniformValue1f("hist", hist)
                 prog.setUniformValue1f("opacity", float(opacity))
                 prog.setUniformValue1i("mode", int(code))
                 self._brush_blend_vao.bind()
@@ -1307,6 +1638,64 @@ class GpuView(QOpenGLWidget):
             print(f"\U0001F3AE Brush blend off on the GPU (the CPU blends): {e}")
             self._brush_blend_failed = True
             return False
+
+    def _impasto_picture(self, image, note, tex, transform, opacity):
+        """For _blend_layer (native painting begun): the impasto layer
+        *image* lit from its thickness map, with its tooth, at *opacity*, as a
+        framebuffer of the window's size (row 0 at the top) - or None: not an
+        impasto layer, or it could not. Kept while nothing about it changes."""
+        imp = note.get('impasto') if isinstance(note, dict) else None
+        if imp is None or getattr(self, '_impasto_failed', False):
+            return None
+        try:
+            from PySide6.QtOpenGL import QOpenGLTexture, QOpenGLFramebufferObject
+            hnote = imp['note']
+            pending = any(n.get('all') or n.get('rects') or n.get('key') != img.cacheKey()
+                          for n, img in ((note, image), (hnote, imp['packed'])))
+            htex = self._layer_texture(imp['packed'], hnote)
+            if htex is None:
+                return None
+            if getattr(htex, '_mips_stale', True):
+                htex.generateMipMaps()
+                htex._mips_stale = False
+            if htex.minificationFilter() != QOpenGLTexture.LinearMipMapLinear:
+                htex.setMinificationFilter(QOpenGLTexture.LinearMipMapLinear)
+            dpr = self.devicePixelRatioF()
+            dw, dh = self._device_size(self.width(), self.height(), dpr)
+            serial = image.cacheKey() >> 32
+            key = (image.cacheKey(), imp['packed'].cacheKey(), self._card_rev(image, imp['packed']),
+                   dw, dh, round(dpr, 4),
+                   tuple(round(v, 9) for v in (transform.m11(), transform.m12(), transform.m13(),
+                                               transform.m21(), transform.m22(), transform.m23(),
+                                               transform.m31(), transform.m32(), transform.m33())),
+                   round(float(opacity), 5), tuple(sorted(imp['uniforms'].items())),
+                   self._tooth_key(note.get('tooth')))
+            cache = self.__dict__.setdefault('_blend_lit', {})
+            kept = cache.get(serial)
+            if kept is not None and kept[0] == key and not pending:
+                return kept[1]
+            fbo = kept[1] if kept is not None else None
+            if fbo is None or fbo.width() != dw or fbo.height() != dh:
+                fbo = QOpenGLFramebufferObject(dw, dh)
+                if not fbo.isValid():
+                    return None
+            f = self.context().functions()
+            fbo.bind()
+            try:
+                f.glDisable(0x0C11)                     # GL_SCISSOR_TEST: all of it
+                f.glClearColor(0.0, 0.0, 0.0, 0.0)
+                f.glClear(0x4000)                       # GL_COLOR_BUFFER_BIT
+                self._impasto_lit(image, imp, tex, htex, transform, opacity, None, dw, dh, dpr,
+                                  flip=True, tooth=self._tooth_of(note))
+            finally:
+                f.glBindFramebuffer(0x8D40, self._grab_fbo or self.defaultFramebufferObject())   # GL_FRAMEBUFFER
+            while len(cache) > 6:
+                cache.pop(next(iter(cache)))
+            cache[serial] = (key, fbo)
+            return fbo
+        except Exception as e:
+            print(f"\u26F0 an impasto layer in a blend mode not lit on the graphics card: {e!r}")
+            return None
 
     def _blend_layer(self, p, image, note, transform, opacity, mode, area):
         """Draw a layer's image in blend mode *mode* (a QPainter
@@ -1334,6 +1723,11 @@ class GpuView(QOpenGLWidget):
                 # (zoomed out: its mipmaps made now - sampled unmade, a layer
                 # in Overlay, Multiply ... came out empty, gone from view)
                 self._sharp_filter(tex, transform)
+                # ⛰ an impasto layer in a blend mode: lit here first (its thickness
+                # map, the canvas's tooth), into a picture of the screen - and that
+                # is what is blended. (It was lit on the CPU, the whole layer at
+                # every pen-up and undo: 130 ms, and its tooth there too, 40 ms.)
+                lit = self._impasto_picture(image, note, tex, transform, opacity)
                 # the stroke being drawn on this very layer, if it is (see
                 # RandomImageViewer._live_merge): (texture id, w, h, k, x0, y0, alpha)
                 live = None
@@ -1368,15 +1762,21 @@ class GpuView(QOpenGLWidget):
                 quad = QTransform(image.width(), 0, 0, image.height(), 0, 0)
                 clip = self._clip_space(W, H, dpr)
                 prog.bind()
-                prog.setUniformValue("matrix", QMatrix4x4(quad * transform * clip))
+                if lit is not None:
+                    # (the lit picture: the screen's own pixels, opacity and tooth already in it)
+                    f.glBindTexture(GL_TEXTURE_2D, int(lit.texture()))
+                    prog.setUniformValue("matrix", QMatrix4x4(
+                        QTransform(dw, 0, 0, dh, 0, 0) * QTransform.fromScale(1.0 / dpr, 1.0 / dpr) * clip))
+                else:
+                    prog.setUniformValue("matrix", QMatrix4x4(quad * transform * clip))
                 prog.setUniformValue1i("src", 0)
                 prog.setUniformValue1i("dst", 1)
                 prog.setUniformValue("dstSize", float(dw), float(dh))
-                prog.setUniformValue1f("opacity", float(opacity))
+                prog.setUniformValue1f("opacity", 1.0 if lit is not None else float(opacity))
                 prog.setUniformValue1i("mode", int(code))
                 prog.setUniformValue1i("live", 2)
                 prog.setUniformValue1f("dpr", float(dpr))
-                tooth = self._tooth_of(note)
+                tooth = None if lit is not None else self._tooth_of(note)
                 self._bind_tooth(prog, tooth)
                 if live is not None:
                     tid, lw, lh, lk, lx, ly, la = live
@@ -1430,11 +1830,78 @@ class GpuView(QOpenGLWidget):
     _FX_FRAG = """
 uniform sampler2D dst;          // what is drawn so far (the framebuffer copied)
 uniform sampler2D tables;       // 256 x 2: row 0 contrast + gamma (r = g = b), row 1 curves r, g, b
+uniform sampler3D lut;          // the 3D LUT: x = r, y = g, z = b (trilinear)
 uniform vec2 dstSize;
 uniform float gray;             // 0..1 grey mixed in
 uniform int hasTable;
 uniform int hasCurves;
 uniform float curvesOpacity;
+uniform int hasLut;
+uniform float lutN;             // its size along an axis
+uniform float lutStrength;      // 0..1 mixed in
+uniform int valuesMode;         // -1 off, 0 luma bands, 1 true values (L*)
+uniform int valuesN;
+uniform float tones[10];        // the greys shown, darkest first
+uniform float valuesOpacity;
+uniform int grainKind;          // -1 off, 0 film, 1 even, 2 specks, 3 clouds
+uniform sampler2D grainTile;    // the noise tile (R, or RGB when coloured), repeating
+uniform float grainN;           // its side
+uniform int grainColoured;
+uniform float grainScale;       // film / even / clouds: the field x this, in levels
+uniform float grainCut;         // specks: the field past this is a speck
+uniform float grainK;           // specks: how coloured (0..1)
+uniform float dpr;              // device px per canvas px (the CPU grains the canvas px)
+uniform float viewH;            // the canvas in device px, for the top-left origin
+float toneAt(int i) {
+    // (a constant-indexed walk: GLSL 1.20 / ES 1.00 cannot index a uniform array freely everywhere)
+    for (int k = 0; k < 10; k++) if (k == i) return tones[k];
+    return tones[0];
+}
+vec3 valueFilter(vec3 v) {
+    float L;
+    int band;
+    if (valuesMode == 0) {
+        // luma bands: Rec. 709 on the stored values, N even bands
+        float lum = floor(dot(v, vec3(0.2126, 0.7152, 0.0722)) + 0.5);
+        band = int(floor(lum * float(valuesN) / 256.0));
+    } else {
+        // true values: the sRGB curve undone, luminance in 16 bits, CIE L*
+        vec3 x = v / 255.0;
+        vec3 lin = mix(x / 12.92, pow((x + 0.055) / 1.055, vec3(2.4)), step(0.04045, x));
+        vec3 l16 = floor(lin * 65535.0 + 0.5);
+        float y = floor(dot(l16, vec3(0.2126, 0.7152, 0.0722)) + 0.5) / 65535.0;
+        L = y > 216.0 / 24389.0 ? 116.0 * pow(y, 1.0 / 3.0) - 16.0 : y * 24389.0 / 27.0;
+        band = int(floor(L * float(valuesN - 1) / 100.0 + 0.5));
+    }
+    band = int(clamp(float(band), 0.0, float(valuesN - 1)));
+    vec3 tone = vec3(toneAt(band));
+    return floor(v * (1.0 - valuesOpacity) + tone * valuesOpacity + 0.5);
+}
+vec3 grain(vec3 v) {
+    vec2 p = floor(vec2(gl_FragCoord.x, viewH - gl_FragCoord.y) / dpr);
+    vec4 t = TEX(grainTile, (p + 0.5) / grainN);
+    vec3 n = grainColoured == 1 ? t.rgb : t.rrr;
+    if (grainKind == 2) {
+        // specks: the field's far tails, light and dark
+        float f = n.r;
+        float base; float shift;
+        if (f > grainCut) { base = 255.0; shift = 0.35; }
+        else if (f < -grainCut) { base = 0.0; shift = -0.35; }
+        else return v;
+        if (grainK > 0.0) {
+            vec3 tint = clamp(0.5 + 0.3 * n + shift, 0.0, 1.0) * 255.0;
+            return clamp(floor((1.0 - grainK) * base + grainK * tint + 0.5), 0.0, 255.0);
+        }
+        return vec3(base);
+    }
+    n *= grainScale;
+    if (grainKind == 0) {
+        // film: most in the midtones (the green channel stands for the value)
+        float g = v.g / 255.0;
+        n *= 0.2 + 3.2 * g * (1.0 - g);
+    }
+    return clamp(floor(v + n + 0.5), 0.0, 255.0);
+}
 vec3 lookup(vec3 v, float row) {
     float y = (row + 0.5) / 2.0;
     return vec3(TEX(tables, vec2((v.r + 0.5) / 256.0, y)).r,
@@ -1444,9 +1911,24 @@ vec3 lookup(vec3 v, float row) {
 void main() {
     vec4 c = TEX(dst, gl_FragCoord.xy / dstSize);
     vec3 v = floor(c.rgb * 255.0 + 0.5);
+    if (hasLut == 1) {
+        // the cube sampled at its texel centres: linear filtering interpolates
+        // the 8 corners as the CPU's trilinear does
+        vec3 x = v / 255.0;
+        vec3 l = TEX3(lut, (x * (lutN - 1.0) + 0.5) / lutN).rgb;
+        v = floor((x * (1.0 - lutStrength) + l * lutStrength) * 255.0 + 0.5);
+        v = clamp(v, 0.0, 255.0);
+    }
     if (gray > 0.0) {
-        // Qt's grey (qGray), mixed in as cv2.addWeighted does
-        float g = floor((v.r * 11.0 + v.g * 16.0 + v.b * 5.0) / 32.0);
+        // Qt's grey, mixed in as cv2.addWeighted does. Qt 6 makes Grayscale8 as
+        // the luminance in linear light (sRGB undone, Rec. 709 weights, sRGB
+        // again) - not qGray's (11 r + 16 g + 5 b) / 32, which this was: grey
+        // and near-grey pictures agreed, a pure green came out 127 for the
+        // CPU's 220, and the canvas's pass showed saturated colours darker.
+        vec3 c = v / 255.0;
+        vec3 lin = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+        float lum = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+        float g = floor((lum <= 0.0031308 ? lum * 12.92 : 1.055 * pow(lum, 1.0 / 2.4) - 0.055) * 255.0 + 0.5);
         v = gray >= 1.0 ? vec3(g) : floor(v * (1.0 - gray) + g * gray + 0.5);
     }
     if (hasTable == 1) v = lookup(v, 0.0);
@@ -1454,6 +1936,8 @@ void main() {
         vec3 cv = lookup(v, 1.0);
         v = curvesOpacity >= 1.0 ? cv : floor(v * (1.0 - curvesOpacity) + cv * curvesOpacity + 0.5);
     }
+    if (valuesMode >= 0) v = valueFilter(v);
+    if (grainKind >= 0) v = grain(v);
     OUT = vec4(v / 255.0, 1.0);
 }
 """
@@ -1480,7 +1964,9 @@ void main() {
         head, vin, vout, fin, tex, outv, decl = self._shader_heads()
         vert = (head + f"{vin} vec2 pos;\nuniform mat4 matrix;\n{vout} vec2 tc;\n"
                 "void main() { tc = pos; gl_Position = matrix * vec4(pos, 0.0, 1.0); }\n")
-        frag = head + f"#define TEX {tex}\n#define OUT {outv}\n{fin} vec2 tc;\n{decl}" + frag_body
+        tex3 = "texture" if tex == "texture" else "texture3D"
+        frag = (head + f"#define TEX {tex}\n#define TEX3 {tex3}\n#define OUT {outv}\n{fin} vec2 tc;\n{decl}"
+                + frag_body)
         prog = QOpenGLShaderProgram()
         if not (prog.addShaderFromSourceCode(QOpenGLShader.Vertex, vert)
                 and prog.addShaderFromSourceCode(QOpenGLShader.Fragment, frag)
@@ -1551,6 +2037,51 @@ void main() {
         self._fx_tab = (spec['key'], tex)
         return tex
 
+    def _fx_lut_texture(self, spec):
+        """The 3D texture of *spec*'s LUT ('lut': float32 (N, N, N, 4) numpy
+        array, [b][g][r]; 'lut_key': its file), kept until another is used."""
+        from PySide6.QtOpenGL import QOpenGLTexture
+        kept = getattr(self, '_fx_lut', None)
+        if kept is not None and kept[0] == spec['lut_key']:
+            return kept[1]
+        if kept is not None:
+            kept[1].destroy()
+        arr = spec['lut']
+        n = int(spec['lut_size'])
+        tex = QOpenGLTexture(QOpenGLTexture.Target3D)
+        tex.setFormat(QOpenGLTexture.RGBA32F)
+        tex.setSize(n, n, n)
+        tex.setMipLevels(1)
+        tex.allocateStorage(QOpenGLTexture.RGBA, QOpenGLTexture.Float32)
+        tex.setMinMagFilters(QOpenGLTexture.Linear, QOpenGLTexture.Linear)
+        tex.setWrapMode(QOpenGLTexture.ClampToEdge)
+        tex.setData(QOpenGLTexture.RGBA, QOpenGLTexture.Float32, arr.tobytes())
+        self._fx_lut = (spec['lut_key'], tex)
+        return tex
+
+    def _fx_grain_texture(self, grain):
+        """The noise tile of *grain* (see _gpu_fx_spec: 'tile' float32
+        (n, n, 1 | 3), 'key') as a repeating texture, kept until another."""
+        from PySide6.QtOpenGL import QOpenGLTexture
+        kept = getattr(self, '_fx_grain', None)
+        if kept is not None and kept[0] == grain['key']:
+            return kept[1]
+        if kept is not None:
+            kept[1].destroy()
+        tile = grain['tile']
+        n, channels = tile.shape[0], tile.shape[2]
+        tex = QOpenGLTexture(QOpenGLTexture.Target2D)
+        tex.setFormat(QOpenGLTexture.R32F if channels == 1 else QOpenGLTexture.RGB32F)
+        tex.setSize(n, n)
+        tex.setMipLevels(1)
+        tex.allocateStorage(QOpenGLTexture.Red if channels == 1 else QOpenGLTexture.RGB, QOpenGLTexture.Float32)
+        tex.setMinMagFilters(QOpenGLTexture.Nearest, QOpenGLTexture.Nearest)
+        tex.setWrapMode(QOpenGLTexture.Repeat)
+        tex.setData(QOpenGLTexture.Red if channels == 1 else QOpenGLTexture.RGB, QOpenGLTexture.Float32,
+                    tile.tobytes())
+        self._fx_grain = (grain['key'], tex)
+        return tex
+
     def draw_fx(self, p, spec, rect, area):
         """✨ The point-wise effects of *spec* (gray, table, curves,
         curves_opacity - see RandomImageViewer._gpu_fx_spec) run over what is
@@ -1590,6 +2121,15 @@ void main() {
                 tables = self._fx_tables(spec)
                 f.glActiveTexture(GL_TEXTURE0 + 1)
                 f.glBindTexture(GL_TEXTURE_2D, tables.textureId())
+                lut = spec.get('lut')
+                if lut is not None:
+                    GL_TEXTURE_3D = 0x806F
+                    f.glActiveTexture(GL_TEXTURE0 + 2)
+                    f.glBindTexture(GL_TEXTURE_3D, self._fx_lut_texture(spec).textureId())
+                grain = spec.get('grain')
+                if grain is not None:
+                    f.glActiveTexture(GL_TEXTURE0 + 3)
+                    f.glBindTexture(GL_TEXTURE_2D, self._fx_grain_texture(grain).textureId())
                 f.glActiveTexture(GL_TEXTURE0)
                 f.glEnable(GL_SCISSOR_TEST)
                 f.glScissor(gx, gy, box.width(), box.height())
@@ -1604,11 +2144,38 @@ void main() {
                 prog.setUniformValue1i("hasTable", 1 if spec.get('table') is not None else 0)
                 prog.setUniformValue1i("hasCurves", 1 if spec.get('curves') is not None else 0)
                 prog.setUniformValue1f("curvesOpacity", float(spec.get('curves_opacity', 1.0)))
+                prog.setUniformValue1i("lut", 2)
+                prog.setUniformValue1i("hasLut", 1 if lut is not None else 0)
+                prog.setUniformValue1f("lutN", float(spec.get('lut_size') or 2))
+                prog.setUniformValue1f("lutStrength", float(spec.get('lut_strength') or 0.0))
+                values = spec.get('values')
+                prog.setUniformValue1i("valuesMode", int(values['mode']) if values is not None else -1)
+                if values is not None:
+                    prog.setUniformValue1i("valuesN", int(values['n']))
+                    prog.setUniformValue1f("valuesOpacity", float(values['opacity']))
+                    for i, tone in enumerate(values['tones'][:10]):
+                        prog.setUniformValue1f(f"tones[{i}]", float(tone))
+                prog.setUniformValue1i("grainTile", 3)
+                prog.setUniformValue1i("grainKind", int(grain['kind']) if grain is not None else -1)
+                if grain is not None:
+                    prog.setUniformValue1f("grainN", float(grain['tile'].shape[0]))
+                    prog.setUniformValue1i("grainColoured", 1 if grain['tile'].shape[2] == 3 else 0)
+                    prog.setUniformValue1f("grainScale", float(grain['scale']))
+                    prog.setUniformValue1f("grainCut", float(grain['cut']))
+                    prog.setUniformValue1f("grainK", float(grain['k']))
+                    prog.setUniformValue1f("dpr", float(dpr))
+                    prog.setUniformValue1f("viewH", float(dh))
                 self._fx_vao.bind()
                 f.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
                 self._fx_vao.release()
                 prog.release()
                 f.glDisable(GL_SCISSOR_TEST)
+                if lut is not None:
+                    f.glActiveTexture(GL_TEXTURE0 + 2)
+                    f.glBindTexture(0x806F, 0)
+                if grain is not None:
+                    f.glActiveTexture(GL_TEXTURE0 + 3)
+                    f.glBindTexture(GL_TEXTURE_2D, 0)
                 f.glActiveTexture(GL_TEXTURE0 + 1)
                 f.glBindTexture(GL_TEXTURE_2D, 0)
                 f.glActiveTexture(GL_TEXTURE0)
@@ -1681,6 +2248,10 @@ class GpuCanvasWindow(QOpenGLWindow):
 
     # the scene drawing, shared with GpuView
     set_scene = GpuView.set_scene
+    grab_items = GpuView.grab_items
+    _paint_scene = GpuView._paint_scene
+    _grabbing = False
+    _grab_fbo = 0
     update_area = GpuView.update_area
     _draw_busy = GpuView._draw_busy
     paint_busy = GpuView.paint_busy
@@ -1694,9 +2265,14 @@ class GpuCanvasWindow(QOpenGLWindow):
     _BLEND_FRAG = GpuView._BLEND_FRAG
     _blend_program = GpuView._blend_program
     _blend_layer = GpuView._blend_layer
+    _impasto_picture = GpuView._impasto_picture
     _blend_failed = False
     _BRUSH_BLEND_MAIN = GpuView._BRUSH_BLEND_MAIN
     draw_brush_blend = GpuView.draw_brush_blend
+    _LAY_FRAG = GpuView._LAY_FRAG
+    lay_on_card = GpuView.lay_on_card
+    _card_rev = GpuView._card_rev
+    card_rev = GpuView.card_rev
     _brush_blend_failed = False
     _IMPASTO_FRAG = GpuView._IMPASTO_FRAG
     _TOOTH_FRAG = GpuView._TOOTH_FRAG
@@ -1719,6 +2295,8 @@ class GpuCanvasWindow(QOpenGLWindow):
     _quad_program = GpuView._quad_program
     _dst_texture = GpuView._dst_texture
     _fx_tables = GpuView._fx_tables
+    _fx_lut_texture = GpuView._fx_lut_texture
+    _fx_grain_texture = GpuView._fx_grain_texture
     draw_fx = GpuView.draw_fx
     _fx_failed = False
     _clip_space = staticmethod(GpuView._clip_space)

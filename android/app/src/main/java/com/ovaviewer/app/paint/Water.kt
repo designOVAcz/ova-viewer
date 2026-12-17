@@ -8,6 +8,11 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+/** A big watercolour brush works its wash out pixel by pixel, as before (the debug build's benchmark compares the two). */
+@Volatile internal var coarseOff = false
+/** (benchmark) ns in: the dabs, the cells, the blur, the pixels; pixels laid; flushes */
+internal val waterNs = LongArray(6)
+
 /** Scratch for one watercolour stroke at a time (the wash's area and pigment, the paint before). */
 private object WaterScratch {
     var shape = FloatArray(0); private set
@@ -17,6 +22,9 @@ private object WaterScratch {
     fun ensure(n: Int) {
         if (shape.size < n) { shape = FloatArray(n); load = FloatArray(n); orig = IntArray(n); had = BooleanArray(n) }
     }
+    /** By cells (a big brush): the pigment each cell was last laid with. */
+    var laid = FloatArray(0); private set
+    fun cells(n: Int) { if (laid.size < n) laid = FloatArray(n) }
     // a compose's box: its wet area, blur, paper and blooms (grown as needed, kept)
     var wa = FloatArray(0); private set
     var blur = FloatArray(0); private set
@@ -161,7 +169,195 @@ internal class WaterStroke(
         shape = WaterScratch.shape; load = WaterScratch.load; orig = WaterScratch.orig; had = WaterScratch.had
     }
 
+    // -- a big brush: the wash worked out on a coarser grid ----------------------------------
+    //
+    // The wash's area, its wandering edge, the rim's blur and the pigment are soft things: for
+    // a brush of 100 px and up they are worked out one cell for every f x f pixels (f = 2..6
+    // with the size) and taken between the cells when the paint is laid - which stays pixel by
+    // pixel: the glaze over what is under it, the paper's grain, the dry brush's broken edge.
+    // At every pixel it was the whole of a 641 px brush's box (700 000 px: noise, two blurs,
+    // the glaze) at every touch event: 0.3-1.4 s each on a phone. Under 96 px: as it was (f = 1).
+    private val f = if (r < 48f || coarseOff) 1 else (r / 48f).roundToInt().coerceIn(2, 6)
+    private val Wc = (W + f - 1) / f
+    private val Hc = (H + f - 1) / f
+    private val rimBlurC = max(1, (rimBlur.toFloat() / f).roundToInt())
+    private val laidAt: FloatArray = if (f > 1) { WaterScratch.cells(Wc * Hc); WaterScratch.laid } else FloatArray(0)
+    // since the last flush, row by row of cells: from where to where the wash changed (a dab
+    // moved on changes a crescent - its box is half the dab: laid by the box, a 641 px brush
+    // glazed 370 000 pixels a touch event for a 40 px step)
+    private val rowMin = IntArray(if (f > 1) Hc else 0) { Int.MAX_VALUE }
+    private val rowMax = IntArray(if (f > 1) Hc else 0) { -1 }
+    private var cb0 = Int.MAX_VALUE; private var cb1 = Int.MAX_VALUE; private var cb2 = -1; private var cb3 = -1   // the stroke, cells
+    private var cp0 = Int.MAX_VALUE; private var cp1 = Int.MAX_VALUE; private var cp2 = -1; private var cp3 = -1   // since the last flush
+    private var hx0 = Int.MAX_VALUE; private var hy0 = Int.MAX_VALUE; private var hx1 = -1; private var hy1 = -1   // written, px
+
+    private fun moveCoarse(x: Float, y: Float, pressure: Float) {
+        val t0 = System.nanoTime()
+        try { moveCoarse0(x, y, pressure) } finally { waterNs[0] += System.nanoTime() - t0 }
+    }
+
+    private fun moveCoarse0(x: Float, y: Float, pressure: Float) {
+        var d0 = Int.MAX_VALUE; var d1 = Int.MAX_VALUE; var d2 = -1; var d3 = -1
+        spacer.walk(x, y) { cx, cy ->
+            heading.update(cx, cy)
+            val scale = 0.6f + 0.4f * pressure
+            val rr = reachR * scale
+            val a0 = max(0, ((cx - rr) / f).toInt()); val b0 = max(0, ((cy - rr) / f).toInt())
+            val a1 = min(Wc - 1, ((cx + rr) / f).toInt() + 1); val b1 = min(Hc - 1, ((cy + rr) / f).toInt() + 1)
+            if (a0 > a1 || b0 > b1) return@walk
+            val pig = opacity * (0.5f + 0.5f * pressure)
+            val tip = shapeTip
+            val hc = heading.c; val hs = heading.s
+            for (py in b0..b1) for (px in a0..a1) {
+                val ox = (px + 0.5f) * f - cx; val oy = (py + 0.5f) * f - cy
+                val disc = if (tip != null) tip.at(ox, oy, hc, hs, scale) else {
+                    val d = hypot(ox, oy) / rr
+                    if (d >= 1f) 0f else if (d <= 0.55f) 1f else ((1f - d) / 0.45f).let { it * it * (3f - 2f * it) }
+                }
+                if (disc <= 0f) continue
+                val i = py * Wc + px
+                val p = pig * min(1f, 3f * disc)
+                // laid again where the wash grows, or its pigment by more than a fiftieth since it
+                // was last laid there. (The pressure creeps up from dab to dab: every dab then
+                // "changed" its whole disc by a hair, and the whole disc was laid again at every
+                // touch event - 600 000 pixels of glaze for a crescent of new wash.)
+                val grows = disc > shape[i]
+                if (grows) shape[i] = disc
+                if (p > load[i]) load[i] = p
+                if (grows || load[i] > laidAt[i] + 0.02f) {
+                    if (px < d0) d0 = px; if (px > d2) d2 = px
+                    if (py < d1) d1 = py; if (py > d3) d3 = py
+                    if (px < rowMin[py]) rowMin[py] = px
+                    if (px > rowMax[py]) rowMax[py] = px
+                }
+            }
+        }
+        if (d2 < d0 || d3 < d1) return
+        cb0 = min(cb0, d0); cb1 = min(cb1, d1); cb2 = max(cb2, d2); cb3 = max(cb3, d3)
+        cp0 = min(cp0, d0); cp1 = min(cp1, d1); cp2 = max(cp2, d2); cp3 = max(cp3, d3)
+    }
+
+    private fun flushCoarse() {
+        if (cp2 < cp0 || cp3 < cp1) return
+        val reach = 2 * rimBlurC + 1
+        composeCoarse(max(0, cp0 - 2 * reach), max(0, cp1 - 2 * reach), min(Wc - 1, cp2 + 2 * reach), min(Hc - 1, cp3 + 2 * reach),
+                      max(0, cp0 - reach), max(0, cp1 - reach), min(Wc - 1, cp2 + reach), min(Hc - 1, cp3 + reach))
+        for (y in max(0, cp1)..min(Hc - 1, cp3)) { rowMin[y] = Int.MAX_VALUE; rowMax[y] = -1 }
+        cp0 = Int.MAX_VALUE; cp1 = Int.MAX_VALUE; cp2 = -1; cp3 = -1
+        dirty?.flush()
+    }
+
+    /** As [compose], the wash in cells [x0..x1] x [y0..y1], laid over the pixels of cells [wx0..wx1] x [wy0..wy1]. */
+    private fun composeCoarse(x0: Int, y0: Int, x1: Int, y1: Int, wx0: Int, wy0: Int, wx1: Int, wy1: Int) {
+        val w = x1 - x0 + 1; val h = y1 - y0 + 1
+        if (w < 2 || h < 2) return
+        val fx0 = wx0 * f; val fy0 = wy0 * f
+        val fx1 = min(W - 1, (wx1 + 1) * f - 1); val fy1 = min(H - 1, (wy1 + 1) * f - 1)
+        val ww = fx1 - fx0 + 1; val wh = fy1 - fy0 + 1
+        if (ww <= 0 || wh <= 0) return
+        tiles?.ensure(fx0, fy0, fx1, fy1)
+        WaterScratch.box(max(w * h, ww * wh))
+        val wa = WaterScratch.wa; val dens = WaterScratch.paper; val bloomA = WaterScratch.bloom
+        val hw = 0.04f + 0.24f * wet
+        val dry = 1f - wet
+        val bleedCell = r * 0.9f + 4f
+        val t0 = System.nanoTime()
+        for (j in 0 until h) {
+            val by = (y0 + j + 0.5f) * f
+            val row = (y0 + j) * Wc + x0
+            for (i in 0 until w) {
+                val k = j * w + i
+                val sh = shape[row + i]
+                if (sh <= 0f) { wa[k] = 0f; bloomA[k] = 0.5f; continue }
+                val bx = (x0 + i + 0.5f) * f
+                val b = noise(bx / bleedCell, by / bleedCell, bleedSeed)
+                bloomA[k] = noise(bx / 23f, by / 23f, bleedSeed + 7)
+                val t = 0.5f + 0.36f * bleed * (b - 0.5f) * 2f
+                wa[k] = smooth(t - hw, t + hw, sh)
+            }
+        }
+        val blur = WaterScratch.blur
+        val t1 = System.nanoTime()
+        boxBlur(wa, WaterScratch.tmp, w, h, rimBlurC); boxBlur(WaterScratch.tmp, blur, w, h, rimBlurC)
+        val t2 = System.nanoTime()
+        // the pigment's density in each cell (the paper's grain comes in pixel by pixel, below)
+        for (j in 0 until h) {
+            val row = (y0 + j) * Wc + x0
+            for (i in 0 until w) {
+                val k = j * w + i
+                val a = wa[k]
+                if (i + x0 in wx0..wx1 && j + y0 in wy0..wy1) laidAt[row + i] = load[row + i]
+                dens[k] = if (a <= 0f) 0f else {
+                    val rim = max(0f, (a - blur[k]) * 2f)
+                    load[row + i] * ((1f - 0.38f * edgeAmt) + 2.4f * edgeAmt * rim) * (1f + 0.22f * wet * (bloomA[k] - 0.5f) * 2f) * a
+                }
+            }
+        }
+        val out = WaterScratch.out
+        val toD = (STEPS - 1) / D_MAX
+        val inv = 1f / f
+        val reach = 2 * rimBlurC + 1
+        for (j in 0 until wh) {
+            val py = fy0 + j
+            val v = ((py + 0.5f) * inv - 0.5f - y0).coerceIn(0f, h - 1.001f)
+            val j0 = v.toInt(); val ty = v - j0
+            // this row's pixels to lay: the changed cells' span in the rows as far as the rim's
+            // blur reaches, and that far to both sides (the rest of the box: as it is)
+            var s0 = Int.MAX_VALUE; var s1 = -1
+            if (own != null) {
+                val cy = py / f
+                for (yy in max(0, cy - reach)..min(Hc - 1, cy + reach)) {
+                    if (rowMin[yy] < s0) s0 = rowMin[yy]
+                    if (rowMax[yy] > s1) s1 = rowMax[yy]
+                }
+                if (s1 >= s0) { s0 = (s0 - reach) * f; s1 = (s1 + reach + 1) * f - 1 }
+            } else { s0 = 0; s1 = W }
+            for (i in 0 until ww) {
+                val px = fx0 + i
+                if (px < s0 || px > s1) { out[j * ww + i] = own!![py * W + px]; continue }
+                val u = ((px + 0.5f) * inv - 0.5f - x0).coerceIn(0f, w - 1.001f)
+                val i0 = u.toInt(); val tx = u - i0
+                val g0 = j0 * w + i0
+                val idx = py * W + px
+                val o = j * ww + i
+                var a = lerp2(wa, g0, w, tx, ty)
+                val g = paper(px, py)
+                if (a > 0f && a < 0.98f && dry > 0f) {
+                    // dry brush: where the wash thins out the paper's tooth breaks it - pixel by pixel
+                    // (only in the wash's fading edge, as pixel by pixel it only ever can: between
+                    // cells the shape reads a little low just inside the outline, and single
+                    // pixels of bare paper stood in the dark rim)
+                    val thin = 1f - lerp2(shape, (y0 + j0) * Wc + x0 + i0, Wc, tx, ty)
+                    if (thin > 0f && 1f - g < dry * 0.9f * thin * sqrt(thin) - 0.08f) a = 0f
+                }
+                if (a <= 0.003f) { out[o] = if (had[idx]) orig[idx] else (own?.get(idx) ?: 0); continue }
+                if (!had[idx]) { had[idx] = true; orig[idx] = own?.get(idx) ?: 0 }
+                val d = lerp2(dens, g0, w, tx, ty) * (1f + 1.5f * grain * (0.5f - g))
+                val step = (d.coerceIn(0f, D_MAX) * toD + 0.5f).toInt()
+                out[o] = if (white != null) white[step] else glaze(orig[idx], view!![idx], step)
+            }
+        }
+        val t3 = System.nanoTime()
+        waterNs[1] += t1 - t0; waterNs[2] += t2 - t1; waterNs[3] += t3 - t2; waterNs[4] += ww.toLong() * wh; waterNs[5]++
+        if (fx0 < hx0) hx0 = fx0; if (fy0 < hy0) hy0 = fy0; if (fx1 > hx1) hx1 = fx1; if (fy1 > hy1) hy1 = fy1
+        if (own != null) {
+            for (j in 0 until wh) System.arraycopy(out, j * ww, own, (fy0 + j) * W + fx0, ww)
+            dirty?.addBox(fx0, fy0, fx1, fy1)
+        } else {
+            layer.bitmap.setPixels(out, 0, ww, fx0, fy0, ww, wh)
+            doc.touched()
+        }
+    }
+
     override fun moveTo(x: Float, y: Float, pressure: Float) {
+        if (f > 1) {
+            val m = reachR + margin + 3f
+            val fx = if (segX.isNaN()) x else segX; val fy = if (segX.isNaN()) y else segY
+            tiles?.ensure((min(fx, x) - m).toInt(), (min(fy, y) - m).toInt(), (max(fx, x) + m).toInt(), (max(fy, y) + m).toInt())
+            segX = x; segY = y
+            moveCoarse(x, y, pressure)
+            return
+        }
         val fx = if (segX.isNaN()) x else segX; val fy = if (segX.isNaN()) y else segY
         val m = reachR + margin + 3f
         tiles?.ensure((min(fx, x) - m).toInt(), (min(fy, y) - m).toInt(), (max(fx, x) + m).toInt(), (max(fy, y) + m).toInt())
@@ -209,6 +405,7 @@ internal class WaterStroke(
     private var px0 = Int.MAX_VALUE; private var py0 = Int.MAX_VALUE; private var px1 = -1; private var py1 = -1
 
     override fun flush() {
+        if (f > 1) { flushCoarse(); return }
         if (px1 < px0 || py1 < py0) return
         // laid where it changed and as far round as its rim's blur reaches (two box passes of
         // rb); worked out that far again, so the blur there sees the wash beyond (no seams)
@@ -306,6 +503,34 @@ internal class WaterStroke(
         return top + (bot - top) * ty
     }
 
+    // per density step: the glaze's alpha and body, and - made when a step is first met - what
+    // each of a channel's 256 values of the view becomes under it (the three channels in a row).
+    // Worked out at every pixel it was three look-ups to linear light, three square roots back
+    // and the divisions: most of the 140 ns a pixel a big wash cost on a phone.
+    private val glazeA = FloatArray(STEPS) { 1f - min(tr[it], min(tg[it], tb[it])) }
+    private val glazeBody = FloatArray(STEPS) { bodyAt(it, glazeA[it]) }
+    private val glazeTop = arrayOfNulls<FloatArray>(STEPS)
+
+    private fun topOf(step: Int): FloatArray {
+        // (a table for every fourth step: a wash's soft edge meets nearly all 1024 densities in
+        // its first dab - a table each was 25 ms before the first paint showed; a 256th of the
+        // range apart the colour under the glaze is the same to the eye)
+        val k = step and 3.inv()
+        glazeTop[k]?.let { return it }
+        val a = glazeA[k]
+        // over a view V the layer must add C at alpha a with a C + (1 - a) V = V T, so
+        // C = V (T - (1 - a)) / a per channel (light, linear) - in 0..1 as a >= 1 - T
+        val ia = if (a > 0f) 1f / a else 0f; val na = 1f - a
+        val t = FloatArray(768)
+        for (v in 0..255) {
+            t[v] = srgb((LIN8[v] * (tr[k] - na) * ia).coerceIn(0f, 1f))
+            t[256 + v] = srgb((LIN8[v] * (tg[k] - na) * ia).coerceIn(0f, 1f))
+            t[512 + v] = srgb((LIN8[v] * (tb[k] - na) * ia).coerceIn(0f, 1f))
+        }
+        glazeTop[k] = t
+        return t
+    }
+
     /**
      * The glaze at density step [k] (transmittance colour^d, Beer-Lambert) over [view] - what
      * shows there now, picture and paint - as the colour and alpha that, laid over the layer's
@@ -313,32 +538,37 @@ internal class WaterStroke(
      * green). (The desktop's glaze is exact only over white: a = 1 - min T, C·a = a - (1 - T).)
      */
     private fun glaze(under: Int, view: Int, k: Int): Int {
-        val r = tr[k]; val g = tg[k]; val b = tb[k]
-        val a = 1f - min(r, min(g, b))
-        val bd = bodyAt(k, a)                   // the body: the pigment itself, under the glaze
+        val a = glazeA[k]
+        val bd = glazeBody[k]                   // the body: the pigment itself, under the glaze
         val ta = a + bd
         if (ta <= 0.002f) return under
-        // over a view V the layer must add C at alpha a with a·C + (1 - a)·V = V·T, so
-        // C = V·(T - (1 - a)) / a per channel (light, linear) - in 0..1 as a >= 1 - T
-        val ia = if (a > 0f) 1f / a else 0f; val na = 1f - a
-        val sr = srgb((LIN8[(view shr 16) and 255] * (r - na) * ia).coerceIn(0f, 1f))
-        val sg = srgb((LIN8[(view shr 8) and 255] * (g - na) * ia).coerceIn(0f, 1f))
-        val sb = srgb((LIN8[view and 255] * (b - na) * ia).coerceIn(0f, 1f))
-        val ua = ((under ushr 24) and 255) / 255f
+        val top = topOf(k)
+        val ua = (under ushr 24) * (1f / 255f)
         val nt = 1f - ta
         val oa = ta + ua * nt
-        val io = 1f / oa
-        fun ch(top: Float, p: Float, sh: Int): Int {
-            val u = ((under shr sh) and 255) / 255f
-            return (((top * a + p * bd + u * ua * nt) * io) * 255f + 0.5f).toInt().coerceIn(0, 255)
-        }
-        return ((oa * 255f + 0.5f).toInt().coerceIn(0, 255) shl 24) or (ch(sr, pr, 16) shl 16) or (ch(sg, pg, 8) shl 8) or ch(sb, pb, 0)
+        val io = 255f / oa
+        val un = ua * nt * (1f / 255f)
+        var cr = ((top[(view shr 16) and 255] * a + pr * bd + ((under shr 16) and 255) * un) * io + 0.5f).toInt()
+        var cg = ((top[256 + ((view shr 8) and 255)] * a + pg * bd + ((under shr 8) and 255) * un) * io + 0.5f).toInt()
+        var cb = ((top[512 + (view and 255)] * a + pb * bd + (under and 255) * un) * io + 0.5f).toInt()
+        if (cr > 255) cr = 255; if (cg > 255) cg = 255; if (cb > 255) cb = 255
+        var ca = (oa * 255f + 0.5f).toInt(); if (ca > 255) ca = 255
+        return (ca shl 24) or (cr shl 16) or (cg shl 8) or cb
     }
 
     private fun paper(x: Int, y: Int): Float = paperTile[((y and PaperTile.MASK) shl PaperTile.SHIFT) or (x and PaperTile.MASK)]
 
     override fun end() {
         flush()
+        if (f > 1) {
+            if (cb2 >= cb0) for (y in cb1..cb3) {
+                java.util.Arrays.fill(shape, y * Wc + cb0, y * Wc + cb2 + 1, 0f)
+                java.util.Arrays.fill(load, y * Wc + cb0, y * Wc + cb2 + 1, 0f)
+                java.util.Arrays.fill(laidAt, y * Wc + cb0, y * Wc + cb2 + 1, 0f)
+            }
+            if (hx1 >= hx0) for (y in hy0..hy1) java.util.Arrays.fill(had, y * W + hx0, y * W + hx1 + 1, false)
+            return
+        }
         if (bx1 >= bx0) {
             // (the margin too: compose wrote there from what `had` says)
             for (y in by0..by1) {

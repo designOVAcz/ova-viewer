@@ -1,0 +1,707 @@
+{
+ "version": 1,
+ "generated_by": "tools/gen_brush_defs.py (do not edit by hand)",
+ "tips": [
+  {
+   "id": ":soft",
+   "name": "Soft",
+   "engine": "soft",
+   "settings": [
+    "soft_softness"
+   ]
+  },
+  {
+   "id": ":hairs",
+   "name": "Hair brush",
+   "engine": "bristle",
+   "settings": [
+    "hair_count",
+    "hair_flat",
+    "hair_ragged",
+    "hair_seed",
+    "hair_shape",
+    "hair_soft",
+    "hair_vary",
+    "hair_wet",
+    "hair_width"
+   ]
+  },
+  {
+   "id": ":oil",
+   "name": "Oil paint",
+   "engine": "bristle",
+   "settings": [
+    "oil_flat",
+    "oil_streaks",
+    "oil_wet"
+   ]
+  },
+  {
+   "id": ":water",
+   "name": "Watercolor",
+   "engine": "water",
+   "settings": [
+    "water_bleed",
+    "water_body",
+    "water_edge",
+    "water_grain",
+    "water_paper",
+    "water_tip",
+    "water_wet"
+   ]
+  },
+  {
+   "id": ":charcoal",
+   "name": "Charcoal",
+   "engine": "dry",
+   "settings": [
+    "charcoal_grain",
+    "charcoal_paper",
+    "charcoal_stick"
+   ]
+  },
+  {
+   "id": ":pencil",
+   "name": "Pencil",
+   "engine": "dry",
+   "settings": [
+    "pencil_grain",
+    "pencil_hard",
+    "pencil_tilt"
+   ]
+  },
+  {
+   "id": ":ink",
+   "name": "Ink",
+   "engine": "dry",
+   "settings": [
+    "ink_bleed",
+    "ink_dry",
+    "ink_rim"
+   ]
+  },
+  {
+   "id": ":knife",
+   "name": "Palette knife",
+   "engine": "stamp",
+   "settings": []
+  },
+  {
+   "id": ":bristles",
+   "name": "Bristles",
+   "engine": "stamp",
+   "settings": []
+  },
+  {
+   "id": ":rake",
+   "name": "Rake",
+   "engine": "stamp",
+   "settings": [
+    "rake_tine",
+    "rake_tines",
+    "rake_wobble"
+   ]
+  },
+  {
+   "id": ":dust",
+   "name": "Dust",
+   "engine": "stamp",
+   "settings": []
+  },
+  {
+   "id": ":spray",
+   "name": "Spray",
+   "engine": "spray",
+   "settings": [
+    "spray_density",
+    "spray_speck",
+    "spray_spread"
+   ]
+  }
+ ],
+ "common_settings": [
+  "spacing",
+  "scatter",
+  "size_jitter",
+  "smoothing",
+  "pressure_curve",
+  "flat",
+  "hue_jitter",
+  "sat_jitter",
+  "val_jitter",
+  "jitter_per_stamp",
+  "mode",
+  "brush_blend",
+  "sample",
+  "mix",
+  "pigment"
+ ],
+ "modes": [
+  "paint",
+  "knife",
+  "blend",
+  "smudge",
+  "history",
+  "pick",
+  "erase",
+  "smear",
+  "push",
+  "noise",
+  "distort",
+  "fan"
+ ],
+ "blend_modes": [
+  "Normal",
+  "Multiply",
+  "Screen",
+  "Overlay",
+  "Soft Light",
+  "Hard Light",
+  "Darken",
+  "Lighten",
+  "Color Dodge",
+  "Color Burn",
+  "Difference"
+ ],
+ "size_max_px": 1000,
+ "hair_size_cap_px": 400,
+ "settings": {
+  "texture": {
+   "default": ""
+  },
+  "spacing": {
+   "default": 20,
+   "label": "Spacing",
+   "min": 1,
+   "max": 200,
+   "unit": "%",
+   "help": "Gap between stamps, as a share of their size"
+  },
+  "size_pressure": {
+   "default": true
+  },
+  "opacity_pressure": {
+   "default": true
+  },
+  "angle_mode": {
+   "default": "auto"
+  },
+  "angle": {
+   "default": 0,
+   "label": "Angle",
+   "min": 0,
+   "max": 359,
+   "unit": "°",
+   "help": "Turns every stamp by this much"
+  },
+  "angle_jitter": {
+   "default": 0,
+   "label": "Angle ±",
+   "min": 0,
+   "max": 180,
+   "unit": "°",
+   "help": "Random turn per stamp, either way"
+  },
+  "hue_jitter": {
+   "default": 0,
+   "label": "Hue ±",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Colour jitter: hue - round the colour wheel, value and intensity kept (100 % = anywhere on the wheel)"
+  },
+  "sat_jitter": {
+   "default": 0,
+   "label": "Sat ±",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Colour jitter: saturation (chroma) - more intense, or greyer towards the grey of the same value; never lighter or darker (100 % = grey .. twice as intense)"
+  },
+  "val_jitter": {
+   "default": 0,
+   "label": "Value ±",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Colour jitter: value - lighter or darker, its place on a grey scale, at the same intensity; the same step looks the same on every hue (100 % = black .. white)"
+  },
+  "jitter_marks": {
+   "default": false
+  },
+  "lines_paint": {
+   "default": true
+  },
+  "gradient": {
+   "default": "linear"
+  },
+  "gradient_to": {
+   "default": ""
+  },
+  "line_gradient": {
+   "default": false
+  },
+  "shape_gradient": {
+   "default": false
+  },
+  "shape_texture": {
+   "default": false
+  },
+  "shape_stars": {
+   "default": false
+  },
+  "line_stars": {
+   "default": false
+  },
+  "stars_amount": {
+   "default": 40
+  },
+  "stars_size": {
+   "default": 1
+  },
+  "gradient_mid": {
+   "default": 50
+  },
+  "jitter_per_stamp": {
+   "default": false
+  },
+  "scatter": {
+   "default": 0,
+   "label": "Scatter",
+   "min": 0,
+   "max": 300,
+   "unit": "%",
+   "help": "Throws each stamp off the stroke at random, up to this share of its size (airbrush, dust)"
+  },
+  "size_jitter": {
+   "default": 0,
+   "label": "Size ±",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Each stamp up to this much smaller, at random"
+  },
+  "flat": {
+   "default": true
+  },
+  "mode": {
+   "default": "paint"
+  },
+  "brush_blend": {
+   "default": "Normal"
+  },
+  "sample": {
+   "default": "below"
+  },
+  "mix": {
+   "default": 50
+  },
+  "pigment": {
+   "default": true
+  },
+  "spray_spread": {
+   "default": 1,
+   "label": "Spread",
+   "min": 1,
+   "max": 60,
+   "unit": "×",
+   "help": "Spray: the cloud is the brush size times this - up to 20x (400 px -> 8000 px)"
+  },
+  "spray_density": {
+   "default": 150,
+   "label": "Specks",
+   "min": 1,
+   "max": 20000,
+   "unit": "",
+   "help": "Spray: specks per stamp - few for a sparse dusting, thousands with a big Spread to cover large areas"
+  },
+  "spray_speck": {
+   "default": 2,
+   "label": "Speck",
+   "min": 1,
+   "max": 60,
+   "unit": "px",
+   "help": "Spray: speck size as drawn (screen px); they vary down to about half"
+  },
+  "rake_tines": {
+   "default": 8,
+   "label": "Tines",
+   "min": 2,
+   "max": 40,
+   "unit": "",
+   "help": "Rake: how many tines in the row (the row is the brush size wide)"
+  },
+  "rake_tine": {
+   "default": 45,
+   "label": "Tine",
+   "min": 5,
+   "max": 100,
+   "unit": "%",
+   "help": "Rake: each tine's thickness, as a share of the gap between them - 100 % and they touch"
+  },
+  "rake_wobble": {
+   "default": 25,
+   "label": "Wobble",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Rake: how much the tines differ in size, place and strength, like a worn rake - 0 % lays ruled lines"
+  },
+  "soft_softness": {
+   "default": 60,
+   "label": "Softness",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Soft tip: how much of its radius fades out - 0 % a hard disc, 100 % all feather (an airbrush)"
+  },
+  "hair_count": {
+   "default": 48,
+   "label": "Hairs",
+   "min": 4,
+   "max": 200,
+   "unit": "",
+   "help": "Hair brush: how many hairs across the tip - few for coarse streaks, many for a fine, dense brush"
+  },
+  "hair_vary": {
+   "default": 50,
+   "label": "Vary",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Hair brush: how much the hairs differ in thickness and strength - the gaps and faint hairs run along the stroke as streaks"
+  },
+  "hair_ragged": {
+   "default": 40,
+   "label": "Ragged",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Hair brush: how much the hairs differ in length - a frayed start and end of each stroke"
+  },
+  "hair_soft": {
+   "default": 30,
+   "label": "Hair edge",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Hair brush: hard (0) to soft hair edges"
+  },
+  "hair_seed": {
+   "default": 17,
+   "label": "Brush #",
+   "min": 0,
+   "max": 99,
+   "unit": "",
+   "help": "Hair brush: another number, another brush - the same settings with other hairs"
+  },
+  "hair_width": {
+   "default": 8,
+   "label": "Hair width",
+   "min": 1,
+   "max": 60,
+   "unit": "‰",
+   "help": "Hair brush: each hair's thickness, in ‰ of the brush size (8 ‰ of 108 px: under a pixel - fine hairs). Thinner than a pixel, a hair shows fainter"
+  },
+  "hair_flat": {
+   "default": 35,
+   "label": "Flatness",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Hair brush: 0 a round bundle (the same width whichever way it turns), 100 a flat row of hairs (a thin line when dragged edgeways, like a flat brush)"
+  },
+  "hair_shape": {
+   "default": 40,
+   "label": "Bristle",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Hair brush: each hair's tip - 0 round, up to a long flat dab turned at random: a wide ribbon where it drags broadside, a thin line edgeways (HeavyPaint's bristles)"
+  },
+  "hair_wet": {
+   "default": 0,
+   "label": "Wet",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Hair brush: how much each hair picks up the paint under it and smears it on - wet into wet. 0: clean paint. The colours it picked up stay with the stroke (undo, projects, export)"
+  },
+  "water_wet": {
+   "default": 55,
+   "label": "Wet",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Watercolor: how wet - wet feathers the edge out and the wash dries a little blotchy; dry gives a crisp edge that breaks on the paper's tooth (dry brush)"
+  },
+  "water_edge": {
+   "default": 60,
+   "label": "Edges",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Watercolor: pigment pooled at the rim as it dries - a dark edge, the middle paler (wet edges). 0 %: an even wash"
+  },
+  "water_grain": {
+   "default": 45,
+   "label": "Granulate",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Watercolor: pigment settled into the paper's valleys - a speckled, grainy wash"
+  },
+  "water_bleed": {
+   "default": 40,
+   "label": "Bleed",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Watercolor: how much the edge wanders - an organic, bleeding outline instead of a clean round brush"
+  },
+  "water_paper": {
+   "default": 40,
+   "label": "Paper",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Watercolor: the paper's tooth, from fine (hot press) to coarse (rough). The paper is the same under every stroke, fixed to the picture"
+  },
+  "water_body": {
+   "default": 35,
+   "label": "Body",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Watercolor: how much the pigment covers as well as glazes - 0 % a pure transparent glaze (white and pale colours lay almost nothing, as in real watercolour), higher the paint has body like gouache and white covers"
+  },
+  "charcoal_grain": {
+   "default": 60,
+   "label": "Grain",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Charcoal: how much of the paper shows through - high, it catches only on the paper's peaks (press harder to fill the valleys); low, a solid, smoother black"
+  },
+  "charcoal_stick": {
+   "default": 30,
+   "label": "Stick",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Charcoal: 0 the point of the stick (a line), 100 its side dragged flat - a wide, thin bar turned by the Angle (follow the stroke: across it)"
+  },
+  "charcoal_paper": {
+   "default": 45,
+   "label": "Paper",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Charcoal: the paper's tooth, fine to coarse. The paper is fixed to the picture, the same sheet as Watercolor's - every stroke catches on the same peaks"
+  },
+  "pencil_hard": {
+   "default": 40,
+   "label": "Hard",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Pencil: the lead - 0 a soft, dark one (8B) that fills the paper when pressed, 100 a hard, pale one (4H) that stays grey and grainy"
+  },
+  "pencil_grain": {
+   "default": 45,
+   "label": "Grain",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Pencil: how much of the paper's grain shows through the graphite"
+  },
+  "pencil_tilt": {
+   "default": 0,
+   "label": "Tilt",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Pencil: 0 the point (a line), 100 the lead's side laid flat - a broad band for shading, turned by the Angle"
+  },
+  "ink_bleed": {
+   "default": 20,
+   "label": "Bleed",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Ink: how far the edge creeps into the paper's fibres - 0 a clean, crisp edge"
+  },
+  "ink_rim": {
+   "default": 30,
+   "label": "Rim",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Ink: ink pooled at the edge where it dried, the middle a little paler"
+  },
+  "ink_dry": {
+   "default": 0,
+   "label": "Dry",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Ink: a light touch skips the paper's valleys - a dry pen or brush. Press harder for a solid line"
+  },
+  "oil_wet": {
+   "default": 35,
+   "label": "Wet",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Oil: how much the brush picks up the wet paint it crosses and carries it on - wet into wet, colours mixing on the canvas. 0: clean paint each stroke"
+  },
+  "oil_streaks": {
+   "default": 35,
+   "label": "Streaks",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Oil: how uneven the hairs are - bristle streaks combed into the paint"
+  },
+  "oil_flat": {
+   "default": 70,
+   "label": "Flat",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Oil: 0 a round brush, 100 a flat one - a broad stroke, a thin line when dragged edgeways"
+  },
+  "water_tip": {
+   "default": ""
+  },
+  "smear_grab": {
+   "default": 70,
+   "label": "Grab",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Smear: how firmly each hair grabs paint that stands out from what is around it (a line, a speck, an edge) and carries it along whole - Drag sets how far. 0 %: it only blends what it passes"
+  },
+  "smear_edge": {
+   "default": 25,
+   "label": "Edge",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Smear: how much a colour must stand out to be grabbed. Low: faint detail and soft edges are carried too. High: only strong lines and specks"
+  },
+  "smear_blur": {
+   "default": 20,
+   "label": "Blur",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Smear: how much the hairs also mix what they pass into a soft smudge. 0 %: no blur - only what is grabbed moves"
+  },
+  "push_ice": {
+   "default": 40,
+   "label": "Ice",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Push: how unevenly the pixels move - 0 % a clean liquify push (the paint bends and is shoved along whole), higher cracks it into icy fragments (HeavyPaint's Blur Ice). A textured tip breaks it up more"
+  },
+  "noise_kind": {
+   "default": "film"
+  },
+  "noise_size": {
+   "default": 1,
+   "label": "Grain",
+   "min": 1,
+   "max": 40,
+   "unit": "px",
+   "help": "Noise: the grain's size, in screen pixels as drawn - 1 a fine film grain, bigger a coarse, blotchy one (with Clouds: how big its smallest mottles are)"
+  },
+  "noise_color": {
+   "default": 0,
+   "label": "Colour",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Noise: 0 % grey grain (only lighter and darker), 100 % every colour channel its own (coloured grain, as a digital camera's in the dark)"
+  },
+  "distort_kind": {
+   "default": "slices"
+  },
+  "distort_size": {
+   "default": 14,
+   "label": "Bands",
+   "min": 1,
+   "max": 200,
+   "unit": "px",
+   "help": "Distort: how big the bands and blocks are, in screen pixels as drawn - small for a fine, jittery glitch, big for chunky slabs. Particles: specks a seventh of this (1 px up to 7)"
+  },
+  "distort_shift": {
+   "default": 40,
+   "label": "Shift",
+   "min": 0,
+   "max": 400,
+   "unit": "px",
+   "help": "Distort: how far at most a band or block is moved (screen px). 0: nothing moves (only Split, if any)"
+  },
+  "distort_split": {
+   "default": 0,
+   "label": "Split",
+   "min": 0,
+   "max": 40,
+   "unit": "px",
+   "help": "Distort: red and blue pulled apart sideways - the colour fringes of a broken signal. 0: none"
+  },
+  "fan_kind": {
+   "default": "rays"
+  },
+  "fan_hairs": {
+   "default": 40,
+   "label": "Hairs",
+   "min": 2,
+   "max": 200,
+   "unit": "",
+   "help": "Fan: Arcs - how many hairs, each drawing its own arc; Specks - how many specks each step scatters (more the farther the pen is from the pivot)"
+  },
+  "fan_width": {
+   "default": 8,
+   "label": "Hair width",
+   "min": 1,
+   "max": 100,
+   "unit": "%",
+   "help": "Fan: a hair's (or speck's) thickness, % of the brush size - pen pressure thins it too, as the size"
+  },
+  "fan_inner": {
+   "default": 0,
+   "label": "Hole",
+   "min": 0,
+   "max": 95,
+   "unit": "%",
+   "help": "Fan: how far out from the pivot the hairs start - 0 % they meet in a point, higher leaves the middle empty: a ring, a rainbow"
+  },
+  "fan_vary": {
+   "default": 30,
+   "label": "Colour vary",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Fan: how far each hair's colour strays from the brush colour - 0 % all one colour, higher a fan of near colours, 100 % a rainbow"
+  },
+  "smoothing": {
+   "default": 25,
+   "label": "Smoothing",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Steadies the pen's line: shaky slow lines come out smooth, quick strokes hardly lag. 0 %: the pen's points exactly as they come"
+  },
+  "pressure_curve": {
+   "default": 0,
+   "label": "Firmness",
+   "min": -50,
+   "max": 50,
+   "unit": "",
+   "help": "Pen pressure curve: below 0 a light touch already gives a lot (soft pen), above 0 it takes a firmer press. 0: as the pen reports it"
+  }
+ }
+}
