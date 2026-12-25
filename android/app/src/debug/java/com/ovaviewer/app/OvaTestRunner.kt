@@ -37,6 +37,21 @@ class OvaTestRunner : Instrumentation() {
             "glpath" to { GlPathBench(this).run() },
             "brushcost" to { BrushCostBench(this).run() },
             "glcanvas" to { GlCanvasCheck(this).run() },
+            "dry" to { DryLook(this).run() },
+            "glscreen" to { GlScreenCheck(this).run() },
+            "glbrush" to { GlBrushCheck(this).run() },
+            "drymedia" to { DryMediaLook(this).run() },
+            "recent" to { RecentCheck(this).run() },
+            "palette" to { PaletteCheck(this).run() },
+            "impastolook" to { ImpastoLookCheck(this).run() },
+            "plough" to { PloughCheck(this).run() },
+            "mix" to { MixCheck(this).run() },
+            "sharpen" to { SharpenCheck(this).run() },
+            "jitter" to { JitterCheck(this).run() },
+            "anglejitter" to { AngleJitterCheck(this).run() },
+            "back" to { BackCheck(this).run() },
+            "art" to { ArtCheck(this).run() },
+            "artrecent" to { ArtCheck(this).recent() },
         )
         val report = JSONObject()
         var failed = 0

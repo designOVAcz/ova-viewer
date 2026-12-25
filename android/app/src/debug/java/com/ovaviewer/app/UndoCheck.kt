@@ -35,6 +35,7 @@ class UndoCheck(@Suppress("unused") private val inst: Instrumentation) {
         "bristles" to BrushSettings(tip = BrushTip.BRISTLES),
         "bristles, big" to BrushSettings(tip = BrushTip.BRISTLES, size = 260f),
         "bristles, wet" to BrushSettings(tip = BrushTip.BRISTLES, wet = 0.6f),
+        "bristles, dry" to BrushSettings(tip = BrushTip.BRISTLES, dry = 0.7f),
         "round" to BrushSettings(tip = BrushTip.ROUND),
         "round, scattered" to BrushSettings(tip = BrushTip.ROUND, scatter = 1.5f, sizeJitter = 0.5f),
         "round, Multiply" to BrushSettings(tip = BrushTip.ROUND, blend = PaintBlend.MULTIPLY),
@@ -52,7 +53,9 @@ class UndoCheck(@Suppress("unused") private val inst: Instrumentation) {
         "push" to BrushSettings(mode = BrushMode.PUSH),
         "noise" to BrushSettings(tip = BrushTip.ROUND, mode = BrushMode.NOISE),
         "distort" to BrushSettings(tip = BrushTip.ROUND, mode = BrushMode.DISTORT),
+        "sharpen" to BrushSettings(tip = BrushTip.ROUND, mode = BrushMode.SHARPEN, strength = 1f, sharpenKind = com.ovaviewer.app.paint.SharpenKind.CRISP, sharpenRadius = 12),
         "fan" to BrushSettings(mode = BrushMode.FAN, fanKind = FanKind.RAYS),
+        "water" to BrushSettings(tip = BrushTip.ROUND, mode = BrushMode.WATER, size = 120f),
     )
 
     /** A stroke as the screen feeds one: a snapshot, the points several an event, a flush each event. */

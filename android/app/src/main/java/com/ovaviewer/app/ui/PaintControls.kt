@@ -188,10 +188,15 @@ private data class BrushType(val label: String, val tip: BrushTip, val mode: Bru
 
 private val TYPES = listOf(
     BrushType("Bristle", BrushTip.BRISTLES, BrushMode.PAINT),
+    BrushType("Oil", BrushTip.OIL, BrushMode.PAINT),          // 🛢 the desktop's Oil paint
+    BrushType("Flat", BrushTip.FLAT, BrushMode.PAINT),        // 🟧 the desktop's Flat brush
     BrushType("Round", BrushTip.ROUND, BrushMode.PAINT),
     BrushType("Texture", BrushTip.TEXTURE, BrushMode.PAINT),
     BrushType("Spray", BrushTip.SPRAY, BrushMode.PAINT),
     BrushType("Watercolor", BrushTip.WATER, BrushMode.PAINT),
+    BrushType("Charcoal", BrushTip.CHARCOAL, BrushMode.PAINT),
+    BrushType("Pencil", BrushTip.PENCIL, BrushMode.PAINT),
+    BrushType("Ink", BrushTip.INK, BrushMode.PAINT),
     BrushType("Knife", BrushTip.ROUND, BrushMode.KNIFE),     // 🔪 the palette knife
     BrushType("Smudge", BrushTip.ROUND, BrushMode.SMUDGE),
     BrushType("Mix", BrushTip.ROUND, BrushMode.BLEND),
@@ -203,7 +208,9 @@ private val TYPES = listOf(
     BrushType("Erase", BrushTip.ROUND, BrushMode.ERASE),
     BrushType("Noise", BrushTip.ROUND, BrushMode.NOISE),
     BrushType("Distort", BrushTip.ROUND, BrushMode.DISTORT),
+    BrushType("Sharpen", BrushTip.ROUND, BrushMode.SHARPEN),
     BrushType("Fan", BrushTip.ROUND, BrushMode.FAN),
+    BrushType("Water", BrushTip.ROUND, BrushMode.WATER),      // water alone: re-wets and bleeds
 )
 
 private fun typeIndex(b: BrushSettings): Int =
@@ -220,6 +227,7 @@ private fun BrushType.feature(): com.ovaviewer.app.Feature? = when {
     mode == BrushMode.PUSH -> com.ovaviewer.app.Feature.PUSH
     mode == BrushMode.NOISE -> com.ovaviewer.app.Feature.NOISE
     mode == BrushMode.DISTORT -> com.ovaviewer.app.Feature.DISTORT
+    mode == BrushMode.SHARPEN -> com.ovaviewer.app.Feature.SHARPEN
     mode == BrushMode.FAN -> com.ovaviewer.app.Feature.FAN
     else -> null
 }
@@ -230,7 +238,7 @@ private fun withType(vm: ViewerViewModel, t: BrushType): BrushSettings {
     val tex = if (t.tip == BrushTip.TEXTURE) vm.brush.texture ?: vm.tipFiles.firstOrNull()?.path else vm.brush.texture
     // a brush chosen: painting with it, freehand (a line / shape tool left on kept drawing lines)
     vm.paintTool = PaintTool.FREEHAND
-    return vm.brush.copy(tip = t.tip, mode = t.mode, texture = tex)
+    return vm.brushSwitched(vm.brush.copy(tip = t.tip, mode = t.mode, texture = tex))
 }
 
 // Size: 2..1000 px on a cubed curve (as fine as the old 300 px squared one at the small end;
@@ -379,7 +387,7 @@ fun PaintBar(
         val moves = b.mode.movesPaint
         val amount = if (moves) b.strength else b.opacity
         ScrubKnob(
-            if (b.mode.worksPixels) "Amount" else if (moves) "Strength" else "Opacity",
+            if (b.mode.worksPixels) "Amount" else if (b.mode == BrushMode.WATER) "Wetness" else if (moves) "Strength" else "Opacity",
             "${(amount * 100).roundToInt()}",
             onScrub = { dp ->
                 val now = vm.brush
@@ -689,7 +697,7 @@ fun KnobOptionsBox(vm: ViewerViewModel, kind: KnobOptions, onDone: () -> Unit, m
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 com.ovaviewer.app.paint.JitterEach.entries.forEach { e ->
                     val label = if (e == com.ovaviewer.app.paint.JitterEach.DAB) when (b.tip) {
-                        BrushTip.BRISTLES -> "Each hair"
+                        BrushTip.BRISTLES, BrushTip.OIL, BrushTip.FLAT -> "Each hair"
                         BrushTip.SPRAY -> "Each speck"
                         else -> "Each dab"
                     } else e.label

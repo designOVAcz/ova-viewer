@@ -57,6 +57,24 @@ object RealPaint {
         private set
     var water by mutableIntStateOf(50)
         private set
+    /** 🎮 The painting shown from the graphics card (paint/gl/GlCanvas) where it can be. */
+    var gpuCanvas by mutableStateOf(true)
+        private set
+    fun changeGpuCanvas(on: Boolean) { gpuCanvas = on; prefs?.edit()?.putBoolean("gpuCanvas", on)?.apply() }
+    /** 🧵 The tooth for the card's compositor: the canvas's heights (512 x 512, 0..255), or null with no tooth. */
+    fun toothHeights(): IntArray? = if (toothOn) height(weave) else null
+    /** ... one tile of them in picture px on a [docW] x [docH] painting, and how strongly (applyTooth's g). */
+    fun toothSide(docW: Int, docH: Int): Float = tilePx(weave, max(docW, docH))
+    val toothGain: Float get() = strength / 100f * 1.65f
+    /** A canvas set for a check (the debug build): in memory only, nothing kept. */
+    internal fun setCanvasForBench(context: Context, k: String, toothOn: Boolean, str: Int) {
+        if (assets == null) assets = context.applicationContext.assets
+        weave = k; tooth = toothOn; strength = str; canvasGen++
+    }
+    /** 🎮 ... and the brushes that can lay their strokes there (paint/Card). */
+    var gpuBrushes by mutableStateOf(true)
+        private set
+    fun changeGpuBrushes(on: Boolean) { gpuBrushes = on; prefs?.edit()?.putBoolean("gpuBrushes", on)?.apply() }
     /** Bumped when the canvas, its strength or the tooth change: the layers are shown again. */
     var canvasGen by mutableIntStateOf(0)
         private set
@@ -89,6 +107,7 @@ object RealPaint {
         strength = p.getInt("strength", 55); tooth = p.getBoolean("tooth", true)
         canvasColour = p.getInt("canvasColour", DEFAULT_CANVAS)
         scale = p.getInt("scale", 100); wetCanvas = p.getBoolean("wetCanvas", false); water = p.getInt("water", 50)
+        gpuCanvas = p.getBoolean("gpuCanvas", true); gpuBrushes = p.getBoolean("gpuBrushes", true)
     }
 
     /** Drying and paint load set for a measurement (the debug build's benchmarks): in memory only, nothing kept. */
@@ -194,12 +213,14 @@ object RealPaint {
      * 🧵 The canvas over [rect] (where the painting is, in [canvas]'s px), a painting of
      * [docW] × [docH] picture px. Fades out where the threads get finer than ~1.2 px.
      */
-    fun drawCanvas(canvas: Canvas, rect: RectF, docW: Int, docH: Int) {
+    fun drawCanvas(canvas: Canvas, rect: RectF, docW: Int, docH: Int, shown: Boolean = false) {
         val k = weave
         if (k.isEmpty() || rect.width() <= 0f) return
         val long = max(docW, docH)
         val scale = rect.width() / docW
-        val amount = ((threadPx(k, long) * scale - 1.2f) / 1.0f).coerceIn(0f, 1f)
+        val amount = amountAt(docW, docH, scale)
+        // (⛰ the screen's: what an impasto layer's Cover gives back - see Impasto.light)
+        if (shown) shownAmount = (amount * 16f).roundToInt() / 16f
         if (amount <= 0f) return
         val tile = tilePx(k, long) * scale
         val bmp = overlay(k, tile, (strength * amount).roundToInt()) ?: return
@@ -247,6 +268,31 @@ object RealPaint {
     }
 
     /** The canvas's height (0..255) for each pixel of [out] ([w] × [h] at ([ox], [oy])), written into it. */
+    /** How much of the weave shows over a painting of [docW] × [docH] at [scale] screen px a picture px. */
+    fun amountAt(docW: Int, docH: Int, scale: Float): Float {
+        val k = weave
+        if (k.isEmpty()) return 0f
+        return ((threadPx(k, max(docW, docH)) * scale - 1.2f) / 1.0f).coerceIn(0f, 1f)
+    }
+
+    /** ⛰ How much of the weave the screen shows now (in 1/16): what Cover gives back on screen. */
+    @Volatile var shownAmount = 1f
+
+    /** The weave's relief (grey 0..255, 128 flat), [RELIEF_SIZE]² - the picture drawCanvas lays over the painting. */
+    fun reliefPx(): IntArray? = if (weave.isEmpty()) null else relief(weave)
+    const val RELIEF_SIZE = RELIEF
+
+    /** The weave's relief under each pixel of [w] × [h] at ([ox], [oy]) of a [docW] × [docH] painting (as [heightsInto]). */
+    fun reliefInto(out: IntArray, w: Int, h: Int, ox: Int, oy: Int, docW: Int, docH: Int) {
+        val r = relief(weave) ?: return
+        val side = tilePx(weave, max(docW, docH))
+        val f = RELIEF / side
+        for (j in 0 until h) {
+            val v = Math.floorMod(((oy + j) * f).toInt(), RELIEF)
+            for (i in 0 until w) out[j * w + i] = r[v * RELIEF + Math.floorMod(((ox + i) * f).toInt(), RELIEF)]
+        }
+    }
+
     fun heightsInto(out: IntArray, w: Int, h: Int, ox: Int, oy: Int, docW: Int, docH: Int) {
         val hm = height(weave) ?: return
         val side = tilePx(weave, max(docW, docH))
@@ -362,8 +408,7 @@ class WetClock(private val w: Int, private val h: Int) {
  */
 object Bleed {
     fun apply(layer: PaintLayer, x0: Float, y0: Float, x1: Float, y1: Float, size: Float,
-              path: FloatArray, pathN: Int, reach: Float) {
-        val water = RealPaint.water / 100f
+              path: FloatArray, pathN: Int, reach: Float, water: Float = RealPaint.water / 100f) {
         if (water <= 0f) return
         val bmp = layer.bitmap
         val W = bmp.width; val H = bmp.height
@@ -474,6 +519,101 @@ object Bleed {
                 }
                 px[idx] = ((outA * 255f).roundToInt().coerceIn(0, 255) shl 24) or (ch(16, hr) shl 16) or (ch(8, hg) shl 8) or ch(0, hb)
                 touched = true
+            }
+        }
+        if (!touched) return
+        bmp.setPixels(px, 0, w, bx0, by0, w, h)
+        layer.damage(bx0, by0, bx1 + 1, by1 + 1)
+    }
+
+    /**
+     * Water laid over paint that is there (BrushMode.WATER): under the water's way ([path],
+     * [reach] px round it) the paint runs - each pixel taken towards the paint spread round
+     * it (premultiplied, so colour and coverage flow together and none is made), more with
+     * [water] 0..1 and fading out at the water's edge. The spread on a smaller copy, as apply's.
+     */
+    fun soften(layer: PaintLayer, x0: Float, y0: Float, x1: Float, y1: Float, size: Float,
+               path: FloatArray, pathN: Int, reach: Float, water: Float) {
+        if (water <= 0f) return
+        val bmp = layer.bitmap
+        val W = bmp.width; val H = bmp.height
+        val sigma = max(1.5f, size * (0.05f + 0.22f * water))
+        val pad = (sigma * 3f).toInt() + 2
+        val bx0 = (x0 - pad).toInt().coerceIn(0, W - 1); val by0 = (y0 - pad).toInt().coerceIn(0, H - 1)
+        val bx1 = (x1 + pad).toInt().coerceIn(0, W - 1); val by1 = (y1 + pad).toInt().coerceIn(0, H - 1)
+        val w = bx1 - bx0 + 1; val h = by1 - by0 + 1
+        if (w < 2 || h < 2 || w.toLong() * h > 6_000_000L) return
+        val px = IntArray(w * h); bmp.getPixels(px, 0, w, bx0, by0, w, h)
+        val s = max(1, (sigma / 3f).toInt())
+        val cw = (w + s - 1) / s; val chh = (h + s - 1) / s
+        val cn = cw * chh
+        if (cw < 2 || chh < 2) return
+        // where the water went, per cell
+        val m = FloatArray(cn)
+        val rr = reach / s
+        val rri = kotlin.math.ceil(rr).toInt()
+        var lastQx = Float.NaN; var lastQy = 0f
+        for (q in 0 until pathN) {
+            val qx = (path[2 * q] - bx0) / s; val qy = (path[2 * q + 1] - by0) / s
+            if (!lastQx.isNaN() && hypot(qx - lastQx, qy - lastQy) < rr * 0.2f && q != pathN - 1) continue
+            lastQx = qx; lastQy = qy
+            val cx = qx.toInt(); val cy = qy.toInt()
+            for (dy in -rri..rri) {
+                val yy = cy + dy
+                if (yy < 0 || yy >= chh) continue
+                val span = kotlin.math.sqrt(max(0f, rr * rr - dy * dy.toFloat())).toInt()
+                val xa = max(0, cx - span); val xb = min(cw - 1, cx + span)
+                for (xx in xa..xb) m[yy * cw + xx] = 1f
+            }
+        }
+        // the paint, premultiplied, averaged into the cells and spread
+        val a = FloatArray(cn); val r = FloatArray(cn); val g = FloatArray(cn); val b = FloatArray(cn)
+        val inv = 1f / (s * s)
+        for (j in 0 until h) {
+            val crow = (j / s) * cw
+            for (i in 0 until w) {
+                val c = px[j * w + i]
+                val al = (c ushr 24) / 255f
+                if (al <= 0f) continue
+                val cell = crow + i / s
+                val k = al * inv
+                a[cell] += k; r[cell] += ((c shr 16) and 255) * k; g[cell] += ((c shr 8) and 255) * k; b[cell] += (c and 255) * k
+            }
+        }
+        val rad = max(1, (sigma * 0.95f / s).roundToInt())
+        val tmp = FloatArray(cn)
+        for (ch in arrayOf(a, r, g, b)) repeat(3) { boxBlur(ch, tmp, cw, chh, rad) }
+        boxBlur(m, tmp, cw, chh, max(1, rad / 2))        // (the water's edge: soft)
+        val amount = 0.3f + 0.65f * water.coerceIn(0f, 1f)
+        var touched = false
+        val invS = 1f / s
+        for (j in 0 until h) {
+            val gy = ((j + 0.5f) * invS - 0.5f).coerceIn(0f, (chh - 1).toFloat())
+            val y0c = min(chh - 2, gy.toInt()).coerceAtLeast(0); val y1c = y0c + 1
+            val ty = (gy - y0c).coerceIn(0f, 1f)
+            for (i in 0 until w) {
+                val gx = ((i + 0.5f) * invS - 0.5f).coerceIn(0f, (cw - 1).toFloat())
+                val x0c = min(cw - 2, gx.toInt()).coerceAtLeast(0); val x1c = x0c + 1
+                val tx = (gx - x0c).coerceIn(0f, 1f)
+                val i00 = y0c * cw + x0c; val i10 = y0c * cw + x1c; val i01 = y1c * cw + x0c; val i11 = y1c * cw + x1c
+                val w00 = (1 - tx) * (1 - ty); val w10 = tx * (1 - ty); val w01 = (1 - tx) * ty; val w11 = tx * ty
+                val mm = m[i00] * w00 + m[i10] * w10 + m[i01] * w01 + m[i11] * w11
+                if (mm <= 0.03f) continue
+                val t = amount * smooth(0.05f, 0.6f, mm)
+                val idx = j * w + i
+                val c = px[idx]
+                val oa = (c ushr 24) / 255f
+                val sa = a[i00] * w00 + a[i10] * w10 + a[i01] * w01 + a[i11] * w11
+                if (oa <= 0f && sa <= 0.002f) continue
+                val na = oa + (sa - oa) * t
+                fun ch(sh: Int, v: FloatArray): Int {
+                    val own = ((c shr sh) and 255) * oa
+                    val sv = v[i00] * w00 + v[i10] * w10 + v[i01] * w01 + v[i11] * w11
+                    return ((own + (sv - own) * t) / max(na, 1e-4f)).roundToInt().coerceIn(0, 255)
+                }
+                val out = if (na <= 0.002f) 0 else
+                    ((na * 255f).roundToInt().coerceIn(0, 255) shl 24) or (ch(16, r) shl 16) or (ch(8, g) shl 8) or ch(0, b)
+                if (out != c) { px[idx] = out; touched = true }
             }
         }
         if (!touched) return

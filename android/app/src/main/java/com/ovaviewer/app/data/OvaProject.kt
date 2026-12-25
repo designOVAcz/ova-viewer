@@ -45,15 +45,79 @@ object OvaProject {
     class Opened(
         val picture: Bitmap, val pictureName: String, val pictureBytes: ByteArray, val studio: Boolean,
         val layers: List<Layer>, val active: Int, val skipped: Int,
+        // the phone's own (the manifest's "android" - the desktop passes it by): the guide lines drawn on the
+        // painting (working px), whether they show, and the composition grids as they were set
+        val guides: List<com.ovaviewer.app.paint.GuideMark> = emptyList(), val guidesVisible: Boolean = true,
+        val grids: JSONObject? = null,
     )
 
     class Layer(val name: String, val visible: Boolean, val opacity: Float, val bitmap: Bitmap,
-                val blend: com.ovaviewer.app.paint.PaintBlend = com.ovaviewer.app.paint.PaintBlend.NORMAL)
+                val blend: com.ovaviewer.app.paint.PaintBlend = com.ovaviewer.app.paint.PaintBlend.NORMAL,
+                val locked: Boolean = false,
+                /** ⛰ impasto on, as this - or null (flat paint) */
+                val impasto: com.ovaviewer.app.paint.ImpastoLook? = null)
+
+    /** ⛰ A layer's impasto as the desktop keeps it (drawing/impasto.py DEFAULTS, in %): it opens there lit too. */
+    private fun impastoJson(l: com.ovaviewer.app.paint.PaintLayer): Any {
+        if (!l.impasto) return JSONObject.NULL
+        fun pc(v: Float) = (v * 100).roundToInt()
+        // (edges, their width and the light are fixed on the phone: as the desktop's Thick oil)
+        return JSONObject().put("depth", pc(l.impastoDepth)).put("grooves", pc(l.impastoGrooves))
+            .put("edges", 60).put("edge_width", 5).put("light", 225).put("gloss", pc(l.impastoGloss))
+            .put("canvas", pc(l.impastoCanvas)).put("cover", pc(l.impastoCover))
+            .put("shadow", pc(l.impastoShadow)).put("wet", pc(l.impastoWet))
+    }
+
+    /** ... and read back (a desktop's too: what it does not say, the phone's own start). */
+    private fun impastoOf(o: JSONObject?): com.ovaviewer.app.paint.ImpastoLook? {
+        o ?: return null
+        val d = com.ovaviewer.app.paint.ImpastoLook.LOW_RELIEF
+        fun f(k: String, def: Float, hi: Float = 1f) = (o.optDouble(k, (def * 100).toDouble()) / 100.0).toFloat().coerceIn(0f, hi)
+        return com.ovaviewer.app.paint.ImpastoLook(f("depth", d.depth, 2f).coerceAtLeast(0.05f), f("grooves", d.grooves),
+            f("gloss", d.gloss), f("canvas", d.canvas), f("cover", d.cover), f("shadow", d.shadow), f("wet", d.wet))
+    }
 
     // -- saving ---------------------------------------------------------------------------
 
     /** [doc] saved as Documents/Ova Viewer/<name>.ova; the path shown to the user. */
-    suspend fun save(context: Context, doc: PaintDoc): String = withContext(Dispatchers.IO) {
+    /** Where the last [save] wrote its file (for the Recent list). */
+    @Volatile var lastSaved: Uri? = null
+        private set
+
+    /** [grids]: the composition grids as set now (which, their opacity ...), kept with the project. */
+    suspend fun save(context: Context, doc: PaintDoc, grids: JSONObject? = null): String = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        val (fileName, bytes) = pack(context, doc, grids)
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Documents/Ova Viewer")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Files.getContentUri("external"), values) ?: error("can't create the file")
+        resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("can't write the file")
+        values.clear()
+        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+        lastSaved = uri
+        "Documents/Ova Viewer/$fileName"
+    }
+
+    /**
+     * 🛟 [doc] kept as a project in the app's own storage, [file] (written beside, then put in
+     * place: a copy half written never replaces a good one) - the safety copy of the work in hand
+     * (ViewerViewModel.rescue). Not in Documents, not on the Recent list.
+     */
+    suspend fun saveRescue(context: Context, doc: PaintDoc, grids: JSONObject?, file: java.io.File) = withContext(Dispatchers.IO) {
+        val (_, bytes) = pack(context, doc, grids)
+        file.parentFile?.mkdirs()
+        val part = java.io.File(file.path + ".part")
+        part.writeBytes(bytes)
+        if (!part.renameTo(file)) { file.delete(); check(part.renameTo(file)) { "can't keep the safety copy" } }
+    }
+
+    /** [doc] as an .ova: its file name and bytes. */
+    private fun pack(context: Context, doc: PaintDoc, grids: JSONObject?): Pair<String, ByteArray> {
         val resolver = context.contentResolver
         val studio = doc.isStudio
         val base = if (studio) doc.base else null
@@ -100,8 +164,8 @@ object OvaProject {
                         .put(JSONArray().put(0.0).put(oh.toDouble()))))))
                 marks.put("_undo_stack", JSONArray().put("image"))
                 layers.put(JSONObject()
-                    .put("name", l.name).put("visible", l.visible).put("opacity", (l.opacity * 100).roundToInt())
-                    .put("blend", l.blend.desktop).put("effects", true).put("impasto", JSONObject.NULL)
+                    .put("name", l.name).put("visible", l.visible).put("locked", l.locked).put("opacity", (l.opacity * 100).roundToInt())
+                    .put("blend", l.blend.desktop).put("effects", true).put("impasto", impastoJson(l))
                     .put("palette", JSONArray()).put("tag", JSONObject.NULL).put("fill", JSONObject.NULL)
                     .put("marks", marks).put("raster", JSONObject.NULL))
             }
@@ -113,7 +177,15 @@ object OvaProject {
                     .put("original_path", JSONObject.NULL).put("sketch", doc.isSketch))
                 .put("mode", JSONObject().put("studio", studio).put("image_visible", doc.backgroundVisible)
                     .put("under_canvas", JSONObject.NULL).put("under_canvas_visible", true)
-                    .put("lines_visible", true).put("guides_visible", true).put("guides_opacity", 1.0))
+                    .put("lines_visible", true).put("guides_visible", doc.guideMarksVisible).put("guides_opacity", 1.0))
+                // the guide lines and shapes drawn on the painting (on no layer), in the picture's own px
+                .put("android", JSONObject().put("guides_visible", doc.guideMarksVisible).put("grids", grids ?: JSONObject.NULL)
+                    .put("guides", JSONArray().also { arr ->
+                        val k = ow.toDouble() / doc.width
+                        fun pt(p: android.graphics.PointF) = JSONArray().put(p.x * k).put(p.y * k)
+                        for (g in doc.guideMarks) arr.put(JSONObject().put("tool", g.tool.name).put("a", pt(g.a)).put("b", pt(g.b))
+                            .put("lasso", JSONArray().also { l -> g.lasso.forEach { l.put(pt(it)) } }).put("colour", g.colour))
+                    }))
                 .put("view", JSONObject().put("zoom", 1.0).put("pan", JSONArray().put(0.0).put(0.0))
                     .put("rotation", 0).put("flip_h", false).put("flip_v", false))
                 .put("layers", layers)
@@ -126,18 +198,7 @@ object OvaProject {
             val thumb = Bitmap.createScaledBitmap(flat, max(1, (flat.width * s).toInt()), max(1, (flat.height * s).toInt()), true)
             put("thumbnail.png", ByteArrayOutputStream().also { thumb.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray())
         }
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-            put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "Documents/Ova Viewer")
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
-        }
-        val uri = resolver.insert(MediaStore.Files.getContentUri("external"), values) ?: error("can't create the file")
-        resolver.openOutputStream(uri)?.use { it.write(bytes.toByteArray()) } ?: error("can't write the file")
-        values.clear()
-        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-        resolver.update(uri, values, null, null)
-        "Documents/Ova Viewer/$fileName"
+        return fileName to bytes.toByteArray()
     }
 
     // -- opening ----------------------------------------------------------------------------
@@ -232,9 +293,24 @@ object OvaProject {
                 e.optString("name", "Layer ${n + 1}"), e.optBoolean("visible", true),
                 (e.optDouble("opacity", 100.0) / 100.0).toFloat().coerceIn(0f, 1f), bmp,
                 com.ovaviewer.app.paint.PaintBlend.ofDesktop(e.optString("blend", "Normal")),
+                e.optBoolean("locked", false),
+                impastoOf(e.optJSONObject("impasto")),
             ))
         }
-        Opened(picture, pictureName, pictureBytes, studio, layers, manifest.optInt("active_layer", 0), skipped)
+        val own = manifest.optJSONObject("android")
+        val guides = ArrayList<com.ovaviewer.app.paint.GuideMark>()
+        own?.optJSONArray("guides")?.let { arr ->
+            fun pt(a: JSONArray?) = android.graphics.PointF(((a?.optDouble(0) ?: 0.0) * s).toFloat(), ((a?.optDouble(1) ?: 0.0) * s).toFloat())
+            for (i in 0 until arr.length()) {
+                val g = arr.optJSONObject(i) ?: continue
+                val tool = runCatching { com.ovaviewer.app.paint.PaintTool.valueOf(g.optString("tool")) }.getOrNull() ?: continue
+                val lasso = g.optJSONArray("lasso")
+                guides.add(com.ovaviewer.app.paint.GuideMark(tool, pt(g.optJSONArray("a")), pt(g.optJSONArray("b")),
+                    List(lasso?.length() ?: 0) { pt(lasso!!.optJSONArray(it)) }, g.optInt("colour", -1)))
+            }
+        }
+        Opened(picture, pictureName, pictureBytes, studio, layers, manifest.optInt("active_layer", 0), skipped,
+            guides, own?.optBoolean("guides_visible", true) ?: true, own?.optJSONObject("grids"))
     }
 
     /** tl, tr, bl corners (x, y each) from a mark's 'corners' (rows or a plain list). */

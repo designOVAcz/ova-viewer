@@ -697,16 +697,28 @@ fun rememberPalette(model: Any?, e: Effects, lut: CubeLut?, rules: RulesModel?):
 private val EYE = Color(235, 70, 50)
 
 /**
+ * ▦ How the guide lines are drawn: [width] in device px (1: a hairline), and one [colour] for
+ * all of them (0: each grid its own, as on the desktop) - one that shows on the canvas in hand.
+ */
+data class GuideStyle(val width: Float = 1f, val colour: Int = 0)
+
+/**
  * The chosen composition grids over the picture's on-screen bounds (they follow zoom and pan).
- * Lines are hairlines, 1 device pixel (or 2 with [thick]), each grid in its own colour as on
- * the desktop, with no shadow.
+ * Lines [style].width device px, each grid in its own colour as on the desktop (or the style's
+ * one colour), with no shadow.
  */
 @Composable
-fun GuidesOverlay(guides: List<GuideSel>, opacity: Float, thick: Boolean, bounds: () -> Rect) {
+fun GuidesOverlay(guides: List<GuideSel>, opacity: Float, style: GuideStyle, bounds: () -> Rect) {
     Canvas(Modifier.fillMaxSize()) {
         val r = bounds()
         if (guides.isEmpty() || r.isEmpty) return@Canvas
-        val stroke = Stroke(width = if (thick) 2f else 1f)
+        val w = style.width.coerceIn(1f, 12f)
+        val stroke = Stroke(
+            width = w,
+            cap = if (w > 1.5f) androidx.compose.ui.graphics.StrokeCap.Round else androidx.compose.ui.graphics.StrokeCap.Butt,
+            join = androidx.compose.ui.graphics.StrokeJoin.Round,
+        )
+        val one = if (style.colour != 0) Color(style.colour) else null
         clipRect(r.left, r.top, r.right, r.bottom) {
             for (g in guides) {
                 val def = CompGrids.byKey[g.key] ?: continue
@@ -717,8 +729,9 @@ fun GuidesOverlay(guides: List<GuideSel>, opacity: Float, thick: Boolean, bounds
                     path.moveTo(line[0].x, line[0].y)
                     for (i in 1 until line.size) path.lineTo(line[i].x, line[i].y)
                 }
-                drawPath(path, def.color.copy(alpha = opacity), style = stroke)
-                for (e in eyes) drawCircle(EYE.copy(alpha = opacity), radius = if (thick) 5f else 4f, center = e)
+                val ink = one ?: def.color
+                drawPath(path, ink.copy(alpha = ink.alpha * opacity), style = stroke)
+                for (e in eyes) drawCircle(EYE.copy(alpha = opacity), radius = maxOf(4f, 2.6f * w), center = e)
             }
         }
     }

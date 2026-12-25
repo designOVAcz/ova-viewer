@@ -69,3 +69,5 @@ android/keystore.properties
 
 # test runs: the isolated app's own settings, logs and recovery files (tests/isolated.py)
 tests/iso_*/
+# local only (holds device details)
+android/GUIDE.md

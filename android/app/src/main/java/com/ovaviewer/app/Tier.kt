@@ -23,6 +23,7 @@ enum class Feature(val label: String) {
     PUSH("Push"),
     NOISE("Noise"),
     DISTORT("Distort"),
+    SHARPEN("Sharpen"),
     FAN("Fan"),
     TEXTURE_TIPS("Texture tips and shape tips"),
     IRIDESCENCE("Iridescence"),

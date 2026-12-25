@@ -157,7 +157,9 @@ uniform float hard;         // pencil: its lead, 0 soft .. 1 hard
 uniform float rim;          // ink: pooled at the dried edge
 uniform float dry;          // ink: a light touch skips the valleys
 uniform float bleed;        // ink: soaked into the fibres at its edge
+uniform float dust;         // charcoal: crumbled to powder - specks a pixel small, a haze in the valleys
 out vec4 frag;
+float speck(vec2 c) { return fract(sin(dot(c, vec2(127.1, 311.7))) * 43758.5453); }
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
     vec4 c4 = texelFetch(cov, px, 0);
@@ -205,8 +207,20 @@ void main() {
         // light: only the peaks take it; pressed: down into the valleys
         float reach = s * (1.05 - 0.4 * grain);         // (pressed hard, the deepest valleys still show)
         float soft = 0.05 + 0.22 * (1.0 - grain);
-        a = smooth_(1.0 - reach - soft, 1.0 - reach + soft, h);
-        a *= smooth_(0.0, 0.45, c.r);                       // the stick's feathered edge
+        // powder (Dust): the paper's grain alone left smooth worms a few px
+        // wide. A stick crumbles - the tooth read finer, every picture px a
+        // speck with its own luck, so the mark breaks into particles
+        vec2 q = pic(p);
+        float n1 = speck(floor(q)), n2 = speck(floor(q * 0.5) + 37.0);
+        float fine = 0.5 * paper(p, tooth * 0.17, vec2(41.0, 93.0)) + 0.5 * paper(p, tooth * 0.07, vec2(7.0, 151.0));
+        float hd = mix(h, 0.40 * h + 0.60 * fine, dust) + dust * (0.42 * (n1 - 0.5) + 0.22 * (n2 - 0.5));
+        a = smooth_(1.0 - reach - soft, 1.0 - reach + soft, hd);
+        // ... and the finest of it stays where the stick passed: a haze down
+        // in the valleys, uneven, deeper with the pressure
+        float haze = dust * clamp(s * 1.25, 0.0, 1.0) * (0.10 + 0.30 * n1 * (0.5 + n2));
+        a += (1.0 - a) * haze;
+        // the stick's feathered edge - with dust, a few specks strayed past it
+        a *= smooth_(0.0, 0.45, c.r + dust * 0.30 * (n1 - 0.5) * smooth_(0.0, 0.2, c.r));
         a *= 0.55 + 0.45 * clamp(s * 1.3, 0.0, 1.0);        // a light touch is grey, not black
         // crumbs: a few specks darker or missing
         a *= 0.82 + 0.36 * paper(p, tooth * 0.21, vec2(7.0, 211.0));
@@ -366,7 +380,8 @@ class GpuCharcoalStroke:
               dict(self._paper_uniforms(), rgb=self.rgb, grain=self.params.get('grain', 0.6),
                    heightOnly=1 if self.height else 0, kind=int(self.params.get('kind', 0)),
                    hard=self.params.get('hard', 0.4), rim=self.params.get('rim', 0.3),
-                   dry=self.params.get('dry', 0.0), bleed=self.params.get('bleed', 0.0)))
+                   dry=self.params.get('dry', 0.0), bleed=self.params.get('bleed', 0.0),
+                   dust=self.params.get('dust', 0.0)))
         self.sync = g.fence()
         g.f.glFlush()
         if self.sync is None:

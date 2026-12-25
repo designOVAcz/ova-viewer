@@ -23,15 +23,32 @@ import kotlinx.coroutines.withContext
 class PaintLayer(name: String, val bitmap: Bitmap) {
     var name by mutableStateOf(name)
     var visible by mutableStateOf(true)
+    /** 🔒 Locked (as the desktop's layer lock): nothing is painted, erased, cleared or moved on it. Kept in a project. */
+    var locked by mutableStateOf(false)
     var opacity by mutableFloatStateOf(1f)
     /** How the layer mixes with what is under it (the desktop's layer blend modes). */
     var blend by mutableStateOf(PaintBlend.NORMAL)
     val image: ImageBitmap = bitmap.asImageBitmap()
 
-    /** ⛰ Impasto: the paint lit like relief (see Impasto), with its depth and gloss (0..1). */
+    /** ⛰ Impasto: the paint lit like relief (see Impasto) - its depth (0..2) and the rest (0..1), as ImpastoLook. */
     var impasto by mutableStateOf(false)
-    var impastoDepth by mutableFloatStateOf(0.5f)
-    var impastoGloss by mutableFloatStateOf(0.25f)
+    var impastoDepth by mutableFloatStateOf(ImpastoLook.LOW_RELIEF.depth)
+    var impastoGloss by mutableFloatStateOf(ImpastoLook.LOW_RELIEF.gloss)
+    var impastoGrooves by mutableFloatStateOf(ImpastoLook.LOW_RELIEF.grooves)
+    /** 🧵 the canvas's threads standing in thin paint's relief */
+    var impastoCanvas by mutableFloatStateOf(ImpastoLook.LOW_RELIEF.canvas)
+    /** 🧵 how much of the canvas's weave thick paint hides */
+    var impastoCover by mutableFloatStateOf(ImpastoLook.LOW_RELIEF.cover)
+    /** the shadow thick paint casts, away from the light */
+    var impastoShadow by mutableFloatStateOf(ImpastoLook.LOW_RELIEF.shadow)
+    /** wet paint: its fine relief run together */
+    var impastoWet by mutableFloatStateOf(ImpastoLook.LOW_RELIEF.wet)
+    fun look() = ImpastoLook(impastoDepth, impastoGrooves, impastoGloss, impastoCanvas, impastoCover, impastoShadow, impastoWet)
+    /** The sliders set to [l]. */
+    fun setLook(l: ImpastoLook) {
+        impastoDepth = l.depth; impastoGrooves = l.grooves; impastoGloss = l.gloss; impastoCanvas = l.canvas
+        impastoCover = l.cover; impastoShadow = l.shadow; impastoWet = l.wet
+    }
     /** Bumped when this layer's pixels change (the lit image is then out of date). */
     var rev = 0
     /** The lit image, and the revision / settings it was made for. */
@@ -50,7 +67,7 @@ class PaintLayer(name: String, val bitmap: Bitmap) {
     /** A lit layer: the tooth is in it already (LayerTiles lays none again). */
     var noTooth = false
     // (🧵 the canvas's tooth goes into the lighting too: a new canvas, lit again)
-    fun impastoKey(): Long = rev.toLong() * 10000 + (impastoDepth * 99).toInt() * 100 + (impastoGloss * 99).toInt() +
+    fun impastoKey(): Long = rev.toLong() * 10000 + (look().key().toLong() and 0xFFFFFFL shl 14) +
         (RealPaint.canvasGen.toLong() shl 40)
 
     /** What to draw: the lit image when impasto is on and it is up to date, else the paint as it is. */
@@ -115,6 +132,9 @@ class PaintDoc(
     val isStudio: Boolean get() = reference != null
     val layers = mutableStateListOf<PaintLayer>()
     var active by mutableIntStateOf(0)
+
+    /** 🎮 Where strokes can be laid on the graphics card (the paint screen's GPU canvas while it shows), or null. */
+    @Volatile var card: Card? = null
 
     /** 💧 When the paint went down where, for drying (see RealPaint). */
     val wet: WetClock by lazy { WetClock(width, height) }

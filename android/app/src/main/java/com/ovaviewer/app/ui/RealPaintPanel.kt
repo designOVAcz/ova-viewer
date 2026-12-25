@@ -90,6 +90,19 @@ internal fun RealPaintPanel(vm: ViewerViewModel, doc: PaintDoc, mixingOpen: Bool
             vm.paintTool = com.ovaviewer.app.paint.PaintTool.FREEHAND
         }
         Tile("🎨", "Mix", mixingOpen) { onMixing(!mixingOpen) }
+        // 🎮 the painting shown from the graphics card (off: drawn as before)
+        Tile("🎮", "GPU canvas", RealPaint.gpuCanvas) {
+            RealPaint.changeGpuCanvas(!RealPaint.gpuCanvas)
+            vm.message = if (RealPaint.gpuCanvas)
+                "🎮 GPU canvas on (not with effects over the canvas: then as before)"
+            else "GPU canvas off"
+        }
+        // 🎮 ... and the strokes laid there (Bristles, Round, Texture, their Erase)
+        Tile("🖌", "GPU brush", RealPaint.gpuBrushes && RealPaint.gpuCanvas, enabled = RealPaint.gpuCanvas) {
+            RealPaint.changeGpuBrushes(!RealPaint.gpuBrushes)
+            vm.message = if (RealPaint.gpuBrushes) "🖌 Bristles, Round and Texture are laid by the graphics card"
+                else "Brushes laid as before"
+        }
     }
 
     Section("Paint")

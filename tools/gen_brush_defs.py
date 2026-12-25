@@ -27,6 +27,7 @@ TIPS = [
     ('SOFT', 'Soft', 'soft', ('soft_',)),
     ('HAIRS', 'Hair brush', 'bristle', ('hair_',)),
     ('OIL', 'Oil paint', 'bristle', ('oil_',)),
+    ('FLAT', 'Flat brush', 'bristle', ('flat_',)),
     ('WATER', 'Watercolor', 'water', ('water_',)),
     ('CHARCOAL', 'Charcoal', 'dry', ('charcoal_',)),
     ('PENCIL', 'Pencil', 'dry', ('pencil_',)),

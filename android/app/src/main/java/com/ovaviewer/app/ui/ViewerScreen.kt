@@ -19,6 +19,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -255,16 +256,16 @@ fun ViewerScreen(vm: ViewerViewModel, onBack: () -> Unit, onGrid: () -> Unit) {
             ) {
                 when (item.kind) {
                     Kind.IMAGE -> ZoomPage(
-                        item.uri, item.name, vm.effects, vm.lut, guides, vm.guideOpacity, vm.guidesThick,
+                        item.uri, item.name, vm.effects, vm.lut, guides, vm.guideOpacity, vm.guideStyle,
                         paint = vm.paintDocs[item.uri]?.takeIf { !vm.paintHidden },
                     ) { showUi = !showUi }
                     Kind.VIDEO -> VideoPage(
                         item, player, isCurrent = page == pagerState.settledPage,
                         effects = vm.effects, lut = vm.lut,
-                        guides = guides, guideOpacity = vm.guideOpacity, guidesThick = vm.guidesThick,
+                        guides = guides, guideOpacity = vm.guideOpacity, guideStyle = vm.guideStyle,
                         onTap = { showUi = !showUi },
                     )
-                    Kind.PDF -> ZoomPage(PdfPage(item.uri, 0), item.name, vm.effects, vm.lut, guides, vm.guideOpacity, vm.guidesThick) { showUi = !showUi }
+                    Kind.PDF -> ZoomPage(PdfPage(item.uri, 0), item.name, vm.effects, vm.lut, guides, vm.guideOpacity, vm.guideStyle) { showUi = !showUi }
                     Kind.AUDIO -> SongPage(item) { showUi = !showUi }
                     Kind.PROJECT -> ProjectPage(item, onOpen = { vm.openProject(item) }) { showUi = !showUi }
                 }
@@ -483,7 +484,7 @@ private fun ZoomPage(
     lut: CubeLut?,
     guides: List<GuideSel>?,
     guideOpacity: Float,
-    guidesThick: Boolean,
+    guideStyle: GuideStyle,
     paint: PaintDoc? = null,
     onTap: () -> Unit,
 ) {
@@ -510,7 +511,7 @@ private fun ZoomPage(
         }
         NumbersOverlay(rememberNumbers(model, effects, palette, rules, lut)) { zoomableState.transformedContentBounds }
         if (guides != null) {
-            GuidesOverlay(guides, guideOpacity, guidesThick) { zoomableState.transformedContentBounds }
+            GuidesOverlay(guides, guideOpacity, guideStyle) { zoomableState.transformedContentBounds }
         }
     }
 }
@@ -637,6 +638,13 @@ private fun ViewPanel(vm: ViewerViewModel, onCrop: (() -> Unit)? = null) {
     }
 }
 
+/** ▦ The guide lines' colours to pick from (besides each grid's own): ones that stand out on
+ *  light, dark and mid canvases. */
+private val GUIDE_COLOURS = intArrayOf(
+    0xFFFFFFFF.toInt(), 0xFF000000.toInt(), 0xFFFFD600.toInt(), 0xFFFF28C8.toInt(),
+    0xFF28DCFF.toInt(), 0xFFFF3B30.toInt(), 0xFF5CFF5C.toInt(), 0xFFFF9500.toInt(),
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GuidesPanel(vm: ViewerViewModel, onOff: () -> Unit = {}) {
@@ -672,8 +680,26 @@ internal fun GuidesPanel(vm: ViewerViewModel, onOff: () -> Unit = {}) {
     SliderRow("Opacity", "${(vm.guideOpacity * 100).toInt()} %", vm.guideOpacity, 0.2f..1f) {
         vm.changeGuideOpacity(it)
     }
-    LabeledRow("Thicker lines (2 px)") {
-        Switch(checked = vm.guidesThick, onCheckedChange = { vm.guidesThick = it })
+    SliderRow("Thickness", "${vm.guideWidth.toInt()} px", vm.guideWidth, 1f..10f) {
+        vm.changeGuideWidth(kotlin.math.round(it))
+    }
+    // one colour for all the lines - one that shows on the canvas in hand - or each grid its own
+    Text("Colour", style = MaterialTheme.typography.bodyMedium)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FilterChip(
+            selected = vm.guideColour == 0,
+            onClick = { vm.changeGuideColour(0) },
+            label = { Text("Own") },
+        )
+        for (c in GUIDE_COLOURS) {
+            val on = vm.guideColour == c
+            Box(
+                Modifier.padding(vertical = 4.dp).size(30.dp)
+                    .background(Color(c), RoundedCornerShape(6.dp))
+                    .border(if (on) 3.dp else 1.dp, if (on) Color(0xFF7AA2FF) else Color(0xFF4A4D50), RoundedCornerShape(6.dp))
+                    .clickable { vm.changeGuideColour(c) },
+            )
+        }
     }
     // painting: guide lines drawn with the line / shape tools
     val doc = vm.paintDoc

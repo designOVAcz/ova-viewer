@@ -328,6 +328,19 @@ class LayerWindow(QWidget):
         box.setContentsMargins(14, 0, 0, 0)
         box.setSpacing(2)
         self._impasto_sliders = {}
+        # (looks to start from: the sliders set to them, then yours to move)
+        from PySide6.QtWidgets import QPushButton
+        looks = QHBoxLayout()
+        looks.setContentsMargins(0, 0, 0, 2)
+        for text, tip, which in (
+                ("Thick oil", "Heavy, glossy oil paint: deep relief, bristle ridges, glints, a shadow, "
+                              "the canvas covered. Turn the brush's Body up for paint that stands", 'THICK_OIL'),
+                ("Low relief", "The quiet look a layer starts with", 'DEFAULTS')):
+            button = QPushButton(text)
+            button.setToolTip(tip)
+            button.clicked.connect(lambda _=False, w=which: self._impasto_look(w))
+            looks.addWidget(button)
+        box.addLayout(looks)
         for key, label, (lo, hi), unit, tip in self._IMPASTO_SLIDERS:
             row = QHBoxLayout()
             row.setContentsMargins(0, 0, 0, 0)
@@ -626,7 +639,8 @@ class LayerWindow(QWidget):
 
     # ⛰ impasto
     _IMPASTO_SLIDERS = (
-        ('depth', 'Depth', (0, 100), '%', "How high the paint stands: the strength of all the relief"),
+        ('depth', 'Depth', (0, 200), '%', "How high the paint stands: the strength of all the relief "
+                                          "(past 100 %: thick, heavy paint)"),
         ('grooves', 'Grooves', (0, 100), '%',
          "Bristle grooves: relief from the fine streaks in the paint (the bristles' marks, "
          "the colour each one carried)"),
@@ -637,6 +651,16 @@ class LayerWindow(QWidget):
          "Where the light comes from: 0° right, 90° below, 180° left, 270° above "
          "(225°: top left)"),
         ('gloss', 'Gloss', (0, 100), '%', "Wet highlight on the ridges facing the light"),
+        ('canvas', 'Canvas', (0, 100), '%',
+         "The canvas's threads standing in the relief of thin paint (thick paint fills them). "
+         "Needs the canvas weave with tooth on"),
+        ('cover', 'Cover', (0, 100), '%',
+         "How much of the canvas's weave thick paint hides (thin paint still lies in it)"),
+        ('shadow', 'Shadow', (0, 100), '%', "The shadow thick paint casts, away from the light"),
+        ('wet', 'Wet', (0, 100), '%', "Wet paint: its fine relief run together, smoother and flatter"),
+        ('show', 'Show-through', (0, 100), '%',
+         "Thin paint lets what is under it show (a scumble, a dry brush's trail, a stroke's "
+         "thin end); thick paint covers"),
     )
 
     def _impasto_values(self):
@@ -651,6 +675,17 @@ class LayerWindow(QWidget):
             value.setText(f"{int(values[key])}{unit}")
         if self._impasto_box.isVisibleTo(self) != bool(settings):
             self._impasto_box.setVisible(bool(settings))
+
+    def _impasto_look(self, which):
+        """The sliders set to one of impasto.py's looks, told once."""
+        from random_image_viewer.drawing import impasto
+        quiet, self._quiet = self._quiet, True
+        try:
+            self._show_impasto(dict(impasto.DEFAULTS, **getattr(impasto, which)))
+        finally:
+            self._quiet = quiet
+        if not self._quiet:
+            self.impasto_changed.emit(self._impasto_values())
 
     def _on_impasto_toggled(self, on):
         if self._impasto_box.isVisibleTo(self) != on:

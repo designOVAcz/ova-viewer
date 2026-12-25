@@ -494,10 +494,12 @@ def colour(key, opacity=1.0):
     return c
 
 
-def paint_grids(painter, rect, grids, opacity=0.8, width=1.0, params=None):
+def paint_grids(painter, rect, grids, opacity=0.8, width=1.0, params=None, colour_over=None):
     """Lay *grids* ([(key, orient)]) over *rect*, each in its own colour,
     lines *width* device px (cosmetic: the same at any zoom). *params*:
-    {key: points} for the perspective grids moved from their defaults."""
+    {key: points} for the perspective grids moved from their defaults.
+    *colour_over*: one colour (QColor) for all of them instead - one that
+    shows on the canvas in hand (its own alpha times *opacity*)."""
     params = params or {}
     painter.save()
     painter.setRenderHint(QPainter.Antialiasing, True)
@@ -507,8 +509,15 @@ def paint_grids(painter, rect, grids, opacity=0.8, width=1.0, params=None):
     for key, orient in grids:
         if key not in GRIDS:
             continue
-        pen = QPen(colour(key, opacity), width)
+        if colour_over is not None and QColor(colour_over).isValid():
+            ink = QColor(colour_over)
+            ink.setAlphaF(max(0.0, min(1.0, ink.alphaF() * opacity)))
+        else:
+            ink = colour(key, opacity)
+        pen = QPen(ink, width)
         pen.setCosmetic(True)
+        pen.setCapStyle(Qt.FlatCap if width <= 1.5 else Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
         painter.setPen(pen)
         path = QPainterPath()
         eyes = []

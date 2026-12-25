@@ -39,11 +39,12 @@ internal class KnifeStroke(
     private val doc: PaintDoc, private val layer: PaintLayer, private val s: BrushSettings, colour: Int,
     private val res: Reservoir?,
 ) : Stroke {
-    private val tiles = DragTiles(doc, layer, disp = false)
-    private val original = tiles.own
+    // (the CPU's own arrays and buffer: made only when the card does not lay it)
+    private val tiles by lazy { DragTiles(doc, layer, disp = false) }
+    private val original by lazy { tiles.own }
     private val W = doc.width
-    private val buffer = StrokeBuffer.get(doc.width, doc.height)
-    private val bc = Canvas(buffer)
+    private val buffer by lazy { StrokeBuffer.get(doc.width, doc.height) }
+    private val bc by lazy { Canvas(buffer) }
     private val half = s.size / 2f
     private val rng = Random(colour xor (System.nanoTime().toInt()))
     private val strip: Bitmap = blade(colour)
@@ -52,6 +53,17 @@ internal class KnifeStroke(
         xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
         shader = stripShader
     }
+    // 🎮 on the card (gl/GlKnife): the same pieces as triangles of the blade's strip
+    private val card: CardKnife? = if (cardFor(doc, layer)) doc.card?.knife(doc, layer, strip) else null
+    private val cv = FloatArray(3 * 6 * 20)
+    private var cn = 0
+    /** A corner for the card: its place and how far along the blade [x0, y0] - [x1, y1] it lies. */
+    private fun corner(x: Float, y: Float, x0: Float, y0: Float, x1: Float, y1: Float) {
+        val l2 = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).coerceAtLeast(1e-6f)
+        cv[cn * 3] = x; cv[cn * 3 + 1] = y; cv[cn * 3 + 2] = ((x - x0) * (x1 - x0) + (y - y0) * (y1 - y0)) / l2
+        cn++
+    }
+    override fun flush() { card?.lay() }
     private val m = Matrix()
     private val path = Path()
     private val spacer = Spacer { max(1f, s.size * 0.06f) }
@@ -117,6 +129,14 @@ internal class KnifeStroke(
             tear(ax, ay, bx, by, -dirX, -dirY, alpha)
         }
         travel += d
+        if (card != null) {
+            cn = 0
+            corner(ax, ay, a2x, a2y, b2x, b2y); corner(a2x, a2y, a2x, a2y, b2x, b2y); corner(b2x, b2y, a2x, a2y, b2x, b2y)
+            corner(ax, ay, a2x, a2y, b2x, b2y); corner(b2x, b2y, a2x, a2y, b2x, b2y); corner(bx, by, a2x, a2y, b2x, b2y)
+            card.tris(cv, cn, alpha)
+            ax = a2x; ay = a2y; bx = b2x; by = b2y; px = x; py = y
+            return
+        }
         path.reset()
         path.moveTo(ax, ay); path.lineTo(a2x, a2y); path.lineTo(b2x, b2y); path.lineTo(bx, by); path.close()
         fill(a2x, a2y, b2x, b2y, alpha)
@@ -144,15 +164,29 @@ internal class KnifeStroke(
         path.reset()
         path.moveTo(ax, ay)
         var wob = 0f
+        var lastEx = ax; var lastEy = ay; var lastT = 0f
+        cn = 0
         for (i in 0..n) {
             val t = i / n.toFloat()
             // (calmer than at first: spikes read as a saw, not paint torn off)
             wob = wob * 0.75f + (rng.nextFloat() - 0.35f) * 0.25f
             val reach = (abs(wob) * 0.16f + (if (rng.nextFloat() < 0.06f) 0.07f * rng.nextFloat() else 0f)) * s.size
             val ex = ax + (bx - ax) * t + ux * reach; val ey = ay + (by - ay) * t + uy * reach
+            if (card != null) {
+                // (the lip between the blade's edge and its torn line, piece by piece)
+                if (i > 0) {
+                    val qx = ax + (bx - ax) * lastT; val qy = ay + (by - ay) * lastT
+                    val rx = ax + (bx - ax) * t; val ry = ay + (by - ay) * t
+                    corner(qx, qy, ax, ay, bx, by); corner(lastEx, lastEy, ax, ay, bx, by); corner(ex, ey, ax, ay, bx, by)
+                    corner(qx, qy, ax, ay, bx, by); corner(ex, ey, ax, ay, bx, by); corner(rx, ry, ax, ay, bx, by)
+                }
+                lastEx = ex; lastEy = ey; lastT = t
+                continue
+            }
             path.lineTo(ex, ey)
             grow(ex, ey, ex, ey)
         }
+        if (card != null) { card.tris(cv, cn, alpha); return }
         path.lineTo(bx, by); path.close()
         fill(ax, ay, bx, by, alpha)
         grow(min(ax, bx), min(ay, by), max(ax, bx), max(ay, by))
@@ -162,8 +196,9 @@ internal class KnifeStroke(
         if (placed && travel > 0f) {
             // where it lifted: the front edge torn too
             tear(ax, ay, bx, by, dirX, dirY, lastAlpha)
-            lay()
+            if (card == null) lay()
         }
+        card?.end()
         doc.touched()
     }
 

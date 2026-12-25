@@ -32,6 +32,10 @@ internal class FanStroke(
     private val doc: PaintDoc, layer: PaintLayer, private val s: BrushSettings, private val pal: JitterPalette,
 ) : Stroke {
     private val canvas = Canvas(layer.bitmap)
+    // 🎮 on the card: rays, specks and arcs are lines and dots, the sweep's faded sliver two triangles
+    private val card: CardSink? =
+        if (cardFor(doc, layer)) doc.card?.sink(doc, layer, false) else null
+    override fun flush() { card?.flush() }
     private val rng = Random(Random.nextInt())
     private val inner = s.fanInner.coerceIn(0f, 0.95f)
     private val hairs = s.fanHairs.coerceIn(2, 400)
@@ -80,7 +84,8 @@ internal class FanStroke(
             FanKind.RAYS -> {
                 line.strokeWidth = hair
                 line.color = colour(p, rng.nextInt(SHADES), alpha)
-                canvas.drawLine(ox + dx * inner, oy + dy * inner, px, py, line)
+                if (card != null) card.line(ox + dx * inner, oy + dy * inner, px, py, hair, line.color)
+                else canvas.drawLine(ox + dx * inner, oy + dy * inner, px, py, line)
             }
             FanKind.SPECKS -> {
                 val len = hypot(dx, dy)
@@ -103,7 +108,9 @@ internal class FanStroke(
                 for ((key, arr) in groups) {
                     val shade = key / LEVELS; val level = key % LEVELS
                     line.color = colour(p, shade, alpha * (1f - 0.75f * (level + 0.5f) / LEVELS))
-                    canvas.drawPoints(arr, 0, (counts[key] ?: 0) * 2, line)
+                    if (card != null) {
+                        for (q in 0 until (counts[key] ?: 0)) card.line(arr[q * 2], arr[q * 2 + 1], arr[q * 2], arr[q * 2 + 1], hair, line.color)
+                    } else canvas.drawPoints(arr, 0, (counts[key] ?: 0) * 2, line)
                 }
             }
             FanKind.ARCS -> {
@@ -117,12 +124,24 @@ internal class FanStroke(
                         val rk = radii[k]
                         line.strokeWidth = hair * (0.6f + 0.4f * rk)
                         line.color = colour(p, hairShade[k], a * hairAlpha[k])
-                        canvas.drawLine(ox + ldx * rk, oy + ldy * rk, ox + dx * rk, oy + dy * rk, line)
+                        if (card != null) card.line(ox + ldx * rk, oy + ldy * rk, ox + dx * rk, oy + dy * rk, line.strokeWidth, line.color)
+                        else canvas.drawLine(ox + ldx * rk, oy + ldy * rk, ox + dx * rk, oy + dy * rk, line)
                     }
                 }
             }
             FanKind.SWEEP -> {
                 val c = colour(p, rng.nextInt(SHADES), alpha)
+                if (card != null) {
+                    // the sliver between the last place and this, fading from the pivot (15 %) out to the finger
+                    val l2 = (dx * dx + dy * dy).coerceAtLeast(1e-6f)
+                    fun t(x: Float, y: Float) = ((x - ox) * dx + (y - oy) * dy) / l2
+                    val ax = ox + (lx - ox) * inner; val ay = oy + (ly - oy) * inner
+                    val bx = ox + dx * inner; val by = oy + dy * inner
+                    card.tri(ax, ay, t(ax, ay), lx, ly, t(lx, ly), px, py, 1f, c, 0.15f)
+                    card.tri(ax, ay, t(ax, ay), px, py, 1f, bx, by, t(bx, by), c, 0.15f)
+                    lx = px; ly = py
+                    return
+                }
                 val clear = (c and 0xFFFFFF) or ((alpha * 0.15f * 255f).roundToInt() shl 24)
                 fill.shader = LinearGradient(ox, oy, px, py, clear, c, Shader.TileMode.CLAMP)
                 path.reset()
@@ -148,7 +167,7 @@ internal class FanStroke(
         return (kotlin.math.sqrt(-2f * kotlin.math.ln(u1)) * kotlin.math.cos(2f * Math.PI.toFloat() * u2))
     }
 
-    override fun end() { doc.touched() }
+    override fun end() { card?.end(); doc.touched() }
 
     private companion object {
         const val SHADES = 64       // near colours the hairs pick from

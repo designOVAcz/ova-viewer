@@ -149,6 +149,39 @@ def _raw_image(zf, name, image):
     return {'entry': name, 'w': w, 'h': h, 'png': True}
 
 
+def _raw_height(zf, name, image):
+    """⛰ An impasto layer's thickness map (16-bit premultiplied white: its
+    alpha in all four) stored exactly, as a 16-bit grey PNG (all four when
+    they ever differ)."""
+    import cv2
+    import numpy as np
+    image = image.convertToFormat(QImage.Format_RGBA64_Premultiplied)
+    w, h = image.width(), image.height()
+    arr = np.frombuffer(image.constBits(), np.uint16, count=image.bytesPerLine() * h // 2).reshape(
+        h, image.bytesPerLine() // 2)[:, :w * 4].reshape(h, w, 4)
+    grey = bool((arr[..., 3] == arr[..., 0]).all() and (arr[..., 3] == arr[..., 1]).all()
+                and (arr[..., 3] == arr[..., 2]).all())
+    out = np.ascontiguousarray(arr[..., 3] if grey else arr)
+    ok, data = cv2.imencode('.png', out, [cv2.IMWRITE_PNG_COMPRESSION, 2])
+    if not ok:
+        raise ValueError("thickness map not encoded")
+    zf.writestr(name, data.tobytes(), compress_type=zipfile.ZIP_STORED)
+    return {'entry': name, 'w': w, 'h': h, 'grey': grey}
+
+
+def _read_raw_height(zf, info):
+    import cv2
+    import numpy as np
+    arr = cv2.imdecode(np.frombuffer(zf.read(info['entry']), np.uint8), cv2.IMREAD_UNCHANGED)
+    if arr is None or arr.dtype != np.uint16:
+        raise ValueError("thickness map unreadable")
+    if info.get('grey'):
+        arr = np.repeat(arr[:, :, None], 4, axis=2)
+    arr = np.ascontiguousarray(arr)
+    h, w = arr.shape[:2]
+    return QImage(arr.data, w, h, w * 8, QImage.Format_RGBA64_Premultiplied).copy()
+
+
 def _read_raw_image(zf, info):
     import cv2
     import numpy as np
@@ -194,6 +227,14 @@ class _Writer:
         self.tips[path] = entry
         return entry
 
+    @staticmethod
+    def _water_running():
+        """A stroke of clean water saved while its paint still runs (an autosave): it has no
+        paint of its own to lay as drawn - kept as a stroke that did nothing."""
+        blank = QImage(1, 1, QImage.Format_ARGB32_Premultiplied)
+        blank.fill(0)
+        return {'image': blank, 'corners': [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]}
+
     def enc(self, o):
         from random_image_viewer.viewer.main_window import Stroke, RulerLine
         if isinstance(o, Stroke):
@@ -202,9 +243,13 @@ class _Writer:
                     'stamps': self.enc(o.stamps), 'flat': bool(getattr(o, 'flat', False)),
                     'history': getattr(o, 'history', None), 'erase': bool(getattr(o, 'erase', False)),
                     'pic_width': getattr(o, 'pic_width', None),
+                    'body': float(getattr(o, 'body', 1.0) or 0.0),
+                    'plough': self.enc(getattr(o, 'plough', None)),
+                    'heap': float(getattr(o, 'heap', 1.0) or 0.0),
                     'clip': self.enc(getattr(o, 'clip', None)),
                     # 🌊 its paint as it flowed and dried (still flowing: saved as drawn)
                     'flow': (self.enc(o.flow) if (getattr(o, 'flow', None) or {}).get('image') is not None
+                             else self.enc(self._water_running()) if (getattr(o, 'flow', None) or {}).get('lift') is not None
                              else None)}
         if isinstance(o, RulerLine):
             return {'$': 'ruler', 'v': float(o), 'thickness': o.thickness, 'color': self.enc(o.color)}
@@ -229,8 +274,8 @@ class _Writer:
         if isinstance(o, dict):
             out = {}
             for k, v in o.items():
-                if k == 'render':
-                    continue        # a cache of how it last looked: made again
+                if k in ('render', 'card_fields', 'card_colour'):
+                    continue        # a cache of how it last looked: made again (a push not read back: left out)
                 out[str(k)] = self.enc(v)
                 if k == 'fill_tip' and isinstance(v, str):
                     # 🖌 a shape filled through a brush tip: the tip file kept too
@@ -300,6 +345,12 @@ class _Reader:
                 stroke.history = o.get('history')
                 stroke.erase = bool(o.get('erase'))
                 stroke.pic_width = o.get('pic_width')
+                stroke.body = float(o.get('body', 1.0))      # (older projects: 100 %)
+                plough = self.dec(o.get('plough'))
+                if isinstance(plough, dict) and plough.get('scrape') is not None and plough.get('corners'):
+                    plough['corners'] = [tuple(c) for c in plough['corners']]
+                    stroke.plough = plough                  # ⛰ the paint it pushed
+                stroke.heap = float(o.get('heap', 1.0))
                 stroke.clip = self.dec(o.get('clip'))
                 flow = self.dec(o.get('flow'))
                 if isinstance(flow, dict) and flow.get('image') is not None and flow.get('corners'):
@@ -546,7 +597,23 @@ def _raster_snapshot(viewer, layer, with_patches=True):
             continue
         patches.append((i, p['image'].copy(), QRect(p['box']), p['count']))
     return {'image': raster['image'].copy(), 'rect': QRectF(raster['rect']), 'k': float(raster['k']),
-            'count': len(paint), 'patches': patches}
+            'count': len(paint), 'patches': patches,
+            'height': _height_snapshot(layer, raster, paint, with_patches)}
+
+
+def _height_snapshot(layer, raster, paint, with_patches):
+    """⛰ An impasto layer's thickness map and its undo pieces, copied, when
+    it holds just the marks the image does - opened, it is not laid again
+    stroke by stroke (a thousand bristle strokes: 13 s), and undo after
+    opening puts pieces back. None otherwise."""
+    hm = getattr(layer, 'height_map', None)
+    if (not getattr(layer, 'impasto', None) or not hm or hm.get('key') != raster.get('key')
+            or hm.get('canvas') != (raster['image'].cacheKey() >> 32) or hm.get('count') != len(paint)
+            or (paint and hm.get('last') is not paint[-1][1])):
+        return None
+    kept = (hm.get('patches') or [])[-_PATCHES_SAVED:] if with_patches else []
+    return {'image': hm['image'].copy(), 'k': float(hm['k']),
+            'patches': [(i, p['image'].copy(), QRect(p['box']), p['count']) for i, p in enumerate(kept)]}
 
 
 def _write_raster(zf, snap, n):
@@ -558,6 +625,18 @@ def _write_raster(zf, snap, n):
         info = _raw_image(zf, f"layers/{n:03d}_undo{i:03d}.png", image)
         info.update({'box': [box.x(), box.y(), box.width(), box.height()], 'count': count})
         out['patches'].append(info)
+    height = snap.get('height')
+    if height is not None:
+        try:
+            info = _raw_height(zf, f"layers/{n:03d}_height.png", height['image'])
+            info.update({'k': height['k'], 'patches': []})
+            for i, image, box, count in height['patches']:
+                p = _raw_height(zf, f"layers/{n:03d}_height_undo{i:03d}.png", image)
+                p.update({'box': [box.x(), box.y(), box.width(), box.height()], 'count': count})
+                info['patches'].append(p)
+            out['height'] = info
+        except Exception as e:
+            print(f"⛰ Thickness map not kept (laid again on opening): {e}")
     return out
 
 
@@ -568,13 +647,22 @@ def _load_raster(zf, entry):
     if not info:
         return None
     try:
-        return {'image': _read_raw_image(zf, info), 'rect': QRectF(*info['rect']), 'k': info['k'],
-                'count': info['count'],
-                'patches': [{'image': _read_raw_image(zf, p), 'box': QRect(*p['box']), 'count': p['count']}
-                            for p in info.get('patches', [])]}
+        out = {'image': _read_raw_image(zf, info), 'rect': QRectF(*info['rect']), 'k': info['k'],
+               'count': info['count'],
+               'patches': [{'image': _read_raw_image(zf, p), 'box': QRect(*p['box']), 'count': p['count']}
+                           for p in info.get('patches', [])]}
     except Exception as e:
         print(f"\U0001F4BC Saved layer image unreadable (laid again): {e}")
         return None
+    height = info.get('height')
+    if height:
+        try:
+            out['height'] = {'image': _read_raw_height(zf, height), 'k': height['k'],
+                             'patches': [{'image': _read_raw_height(zf, p), 'box': QRect(*p['box']),
+                                          'count': p['count']} for p in height.get('patches', [])]}
+        except Exception as e:
+            print(f"⛰ Saved thickness map unreadable (laid again): {e}")
+    return out
 
 
 def load_project(viewer, path, progress=None):

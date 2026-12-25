@@ -31,8 +31,8 @@ _SLIDER_SECTION = {'smoothing': 'stroke', 'pressure_curve': 'stroke',
                    'scatter': 'stamps', 'size_jitter': 'stamps',
                    'hue_jitter': 'jitter', 'sat_jitter': 'jitter', 'val_jitter': 'jitter',
                    'jitter_settle': 'jitter'}
-_TIP_PREFIXES = ('water_', 'soft_', 'spray_', 'hair_', 'rake_', 'charcoal_', 'oil_', 'pencil_', 'ink_')
-_MODE_PREFIXES = ('smear_', 'push_', 'noise_', 'distort_', 'fan_')
+_TIP_PREFIXES = ('water_', 'soft_', 'spray_', 'hair_', 'rake_', 'charcoal_', 'oil_', 'pencil_', 'ink_', 'flat_')
+_MODE_PREFIXES = ('smear_', 'push_', 'noise_', 'distort_', 'fan_', 'sharpen_')
 
 
 class _Section(QWidget):
@@ -144,6 +144,13 @@ class BrushWindow(QWidget):
         ('distort_split', 'Split', (0, 40), 'px',
          "Distort: red and blue pulled apart sideways - the colour fringes of a broken "
          "signal. 0: none"),
+        ('sharpen_radius', 'Radius', (1, 100), 'px',
+         "Sharpen: how wide an edge it works on, in screen pixels as drawn - 1-3 for "
+         "fine detail, more for broad soft edges. Crisp edges: how far it reaches for the "
+         "darkest and lightest colour. Clarity works over six times this"),
+        ('sharpen_threshold', 'Threshold', (0, 50), '',
+         "Sharpen: differences in lightness smaller than this (of 255) are left alone - "
+         "raise it so canvas grain and noise are not sharpened too, only real edges"),
         ('fan_hairs', 'Hairs', (2, 200), '',
          "Fan: Arcs - how many hairs, each drawing its own arc; Specks - how many specks "
          "each step scatters (more the farther the pen is from the pivot)"),
@@ -180,6 +187,9 @@ class BrushWindow(QWidget):
         ('charcoal_stick', 'Stick', (0, 100), '%',
          "Charcoal: 0 the point of the stick (a line), 100 its side dragged flat - a wide, "
          "thin bar turned by the Angle (follow the stroke: across it)"),
+        ('charcoal_dust', 'Dust', (0, 100), '%',
+         "Charcoal: how far the stick crumbles to powder - high, fine specks the size of a "
+         "pixel and a soft haze of dust left in the paper's valleys; 0, only the paper's own grain"),
         ('charcoal_paper', 'Paper', (0, 100), '%',
          "Charcoal: the paper's tooth, fine to coarse. The paper is fixed to the picture, the "
          "same sheet as Watercolor's - every stroke catches on the same peaks"),
@@ -198,14 +208,47 @@ class BrushWindow(QWidget):
         ('ink_dry', 'Dry', (0, 100), '%',
          "Ink: a light touch skips the paper's valleys - a dry pen or brush. "
          "Press harder for a solid line"),
+        ('body', 'Body', (0, 300), '%',
+         "\u26F0 Impasto: how thick this brush lays its paint on a layer with Impasto on - "
+         "100 % as before, higher a heavy load that stands up, covers the canvas and casts "
+         "a shadow (the layer's Depth and Shadow light it), low a thin coat lying in the weave"),
+        ('move', 'Move', (0, 100), '%',
+         "\u26F0 Impasto: how much of the paint it goes through the brush pushes along - "
+         "what stands above the level it rides at is scraped up and carried in front of it, "
+         "left as ridges at its sides and a heap where it lifts. 0 %: it only lays its own paint "
+         "(a palette knife pushes at least 90 %)"),
+        ('heap', 'Heap', (0, 300), '%',
+         "\u26F0 Impasto: the paint heaped where the brush lifts off - what it still carried, "
+         "left there (a palette knife: its lips where it set down and lifted). 0 %: none. "
+         "Going back over a place without lifting builds the paint up as well"),
         ('oil_wet', 'Wet', (0, 100), '%',
          "Oil: how much the brush picks up the wet paint it crosses and carries it on - "
          "wet into wet, colours mixing on the canvas. 0: clean paint each stroke"),
         ('oil_streaks', 'Streaks', (0, 100), '%',
          "Oil: how uneven the hairs are - bristle streaks combed into the paint"),
+        ('oil_dry', 'Dry', (0, 100), '%',
+         "Oil: a dry brush - the paint catches on the canvas's peaks and skips its valleys, "
+         "pigment missing in patches (dry oil, dry acrylic, scumbling). More where the brush "
+         "has less paint: a light touch, the stroke's edge, a brush run out (Load). 0: off"),
+        ('oil_load', 'Load', (0, 100), '%',
+         "Oil: how much paint is on the brush - under 100 % the hairs run out along the "
+         "stroke, each at its own length (streaks thinning to nothing); lift the pen to "
+         "load it again. 100 %: it never runs out"),
         ('oil_flat', 'Flat', (0, 100), '%',
          "Oil: 0 a round brush, 100 a flat one - a broad stroke, a thin line when dragged "
          "edgeways"),
+        ('flat_width', 'Thickness', (5, 100), '%',
+         "Flat brush: how thick the bundle of hairs is, % of its width - low a thin, "
+         "sharp-edged flat (a broad band, a thin line edgeways), high nearly square"),
+        ('flat_streaks', 'Streaks', (0, 100), '%',
+         "Flat brush: how uneven the hairs are - 0 an even, solid band of colour, higher "
+         "streaks combed into it along the stroke"),
+        ('flat_dry', 'Dry', (0, 100), '%',
+         "Flat brush: a dry brush - the paint breaks on the canvas's tooth, more at a light "
+         "touch and the stroke's edges (scumbled, as the Fauves dragged colour). 0: solid"),
+        ('flat_wet', 'Wet', (0, 100), '%',
+         "Flat brush: how much it picks up the wet paint it crosses and carries it on. "
+         "Low keeps colours clean and separate (flat planes side by side)"),
         ('soft_softness', 'Softness', (0, 100), '%',
          "Soft tip: how far it fades - 0 % a hard disc, 65 % the whole radius fading, "
          "100 % a small core with a long faint skirt (an airbrush)"),
@@ -263,8 +306,9 @@ class BrushWindow(QWidget):
          "intensity; the same step looks the same on every hue (100 % = black .. white)"),
         ('jitter_settle', 'Settle', (0, 100), '%',
          "Colour jitter fades as you paint, like colours mixing on the brush: strong in the "
-         "first strokes of a colour, then less and less until it is the plain colour. A new "
-         "colour brings it back. Higher: it fades sooner. 0 %: it never fades"),
+         "first strokes of a colour, then less - down to about a third of it, never to none. "
+         "A new colour or brush brings it back. Higher: it fades sooner. 0 % (as it comes): "
+         "it never fades"),
     )
 
     def __init__(self, parent=None):
@@ -357,7 +401,9 @@ class BrushWindow(QWidget):
         self._mode.addItem("🧊 Push (liquify)", 'push')
         self._mode.addItem("🌫 Noise", 'noise')
         self._mode.addItem("⚡ Distort (glitch)", 'distort')
+        self._mode.addItem("🔍 Sharpen", 'sharpen')
         self._mode.addItem("🪭 Fan", 'fan')
+        self._mode.addItem("💦 Water (re-wet)", 'water')
         self._mode.setToolTip("Paint: the brush colour. Blend: mixed with what is under it. "
                               "Smudge: drags the colours under the pen along. Pick blend: Blend "
                               "with the colour under the pen where the stroke starts. Erase: the "
@@ -460,6 +506,22 @@ class BrushWindow(QWidget):
         self._distort_kind.currentIndexChanged.connect(
             lambda i: self._emit('distort_kind', self._distort_kind.itemData(i)))
         inner.addWidget(self._distort_kind)
+        # 🔍 Sharpen: which sharpening (its Radius and Threshold sliders come below)
+        self._sharpen_kind = QComboBox()
+        self._sharpen_kind.addItem("Sharpen: unsharp mask", 'sharpen')
+        self._sharpen_kind.addItem("Sharpen: crisp edges", 'crisp')
+        self._sharpen_kind.addItem("Sharpen: clarity (local contrast)", 'clarity')
+        self._sharpen_kind.setToolTip(
+            "Unsharp mask: the classic sharpening - each edge's light side made lighter and "
+            "its dark side darker, Radius px wide. Crisp edges: a soft, blurred edge snapped "
+            "into a hard one - each pixel on the ramp takes the darkest or lightest colour "
+            "within Radius, so a smudged contour becomes a clean step (no halo). Clarity: "
+            "local contrast over a wide area, colours kept - muddy, flat passages get "
+            "form again.\nA line runs it along; a shape sharpens all of its inside. "
+            "Going over a place again sharpens it more")
+        self._sharpen_kind.currentIndexChanged.connect(
+            lambda i: self._emit('sharpen_kind', self._sharpen_kind.itemData(i)))
+        inner.addWidget(self._sharpen_kind)
         # 🪭 Fan: which fan (its Hairs, Hair width, Hole, Colour vary sliders come below)
         self._fan_kind = QComboBox()
         self._fan_kind.addItem("Fan: rays", 'rays')
@@ -897,16 +959,20 @@ class BrushWindow(QWidget):
         self._set_shown('mix', self._mix_row, mode not in ('paint', 'knife', 'erase', 'fan'))
         self._set_shown('noise_kind', (self._noise_kind,), mode == 'noise')
         self._set_shown('distort_kind', (self._distort_kind,), mode == 'distort')
+        self._set_shown('sharpen_kind', (self._sharpen_kind,), mode == 'sharpen')
         self._set_shown('fan_kind', (self._fan_kind,), mode == 'fan')
         if hasattr(self, '_sample'):
             self._set_shown('sample', (self._sample,),
-                            mode in ('blend', 'smudge', 'pick', 'smear', 'push', 'noise', 'distort'))
+                            mode in ('blend', 'smudge', 'pick', 'smear', 'push', 'noise', 'distort',
+                                     'sharpen'))
             self._set_shown('pigment', (self._pigment,), mode in ('blend', 'smudge', 'pick'))
             self._set_shown('brush_blend', (self._brush_blend,), mode in ('paint', 'knife', 'history'))
-        self._mix_name.setText({'smudge': "Carry", 'history': "Tint", 'smear': "Drag",
+        self._mix_name.setText({'smudge': "Carry", 'history': "Tint", 'smear': "Drag", 'water': "Wetness",
                                 'push': "Strength", 'noise': "Amount",
-                                'distort': "Amount"}.get(mode, "Mix"))
+                                'distort': "Amount", 'sharpen': "Amount"}.get(mode, "Mix"))
         self._mix.setToolTip({
+            'sharpen': "How strongly it sharpens: a touch at a few %, hard at 100 % "
+                       "(Crisp edges: 100 % snaps a soft edge fully into a step)",
             'distort': "How much is displaced: a few bands or blocks here and there at a "
                        "few %, nearly everything under the brush at 100 %",
             'noise': "How strong the noise is: a faint grain at a few %, a heavy, gritty one "
@@ -971,6 +1037,8 @@ class BrushWindow(QWidget):
         self._distort_kind.setCurrentIndex(
             max(0, self._distort_kind.findData(settings.get('distort_kind', 'slices'))))
         self._fan_kind.setCurrentIndex(max(0, self._fan_kind.findData(settings.get('fan_kind', 'rays'))))
+        self._sharpen_kind.setCurrentIndex(
+            max(0, self._sharpen_kind.findData(settings.get('sharpen_kind', 'sharpen'))))
         self._settings_seen = dict(settings)
         self._water_shape.setCurrentIndex(max(0, self._water_shape.findData(settings.get(self._shape_key) or '')))
         opened = settings.get('panel_open')
@@ -993,6 +1061,13 @@ class BrushWindow(QWidget):
         path = item.data(Qt.UserRole) if item is not None else ''
         self._remove_btn.setEnabled(bool(path) and not path.startswith(':'))   # built-ins stay
         self._name.setText(item.toolTip().split('\n')[0] if item is not None else "")
+        # ... and large in the panel's title: which brush is in hand, read at a glance
+        # (plain text, styled by the label: as rich text the label took the mouse press
+        # for itself, and the panel could no longer be dragged by its title)
+        name = self._name.text().replace(" (the plain brush)", "") or "Brush"
+        self._title_label.setTextFormat(Qt.PlainText)
+        self._title_label.setStyleSheet("font-size: 14px; font-weight: 600; color: #e8ebee;")
+        self._title_label.setText("\U0001F58C  " + name)
         # The settings below shape stamps: a texture, or Round when it blends
         # or smudges (painting Round is the plain pen).
         stamped = bool(path) or self._mode_value != 'paint'
@@ -1015,11 +1090,13 @@ class BrushWindow(QWidget):
                                   ('oil_', bool(path) and path.startswith(':oil')),
                                   ('pencil_', bool(path) and path.startswith(':pencil')),
                                   ('ink_', bool(path) and path.startswith(':ink')),
+                                  ('flat_', bool(path) and path.startswith(':flat')),
                                   ('smear_', self._mode_value == 'smear'),
                                   ('push_', self._mode_value == 'push'),
                                   ('noise_', self._mode_value == 'noise'),
                                   ('distort_', self._mode_value == 'distort'),
-                                  ('fan_', self._mode_value == 'fan')):
+                                  ('fan_', self._mode_value == 'fan'),
+                                  ('sharpen_', self._mode_value == 'sharpen')):
                 if key.startswith(prefix):
                     self._set_shown(key, widgets, shown)
         # the Shape choice: each procedural brush its own (water_tip, oil_tip ...)

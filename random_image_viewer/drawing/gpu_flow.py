@@ -328,19 +328,68 @@ in vec2 uv;
 uniform sampler2D stroke;
 uniform sampler2D halo;
 uniform int hasHalo;
+uniform sampler2D lift;     // clean water (hasLift): the layer's own paint, the stroke only where it is wetted
+uniform int hasLift;
+uniform int liftFlip;       // 1: that texture is GL's way up (drawn by the canvas, not read back)
+uniform vec2 srcScale;      // the stroke's part of its texture (the card's buffers only grow)
 uniform float mobile;       // share of the paint afloat at the start
 uniform float water;
-uniform int what;           // 0 afloat, 1 settled, 2 water
+uniform int what;           // 0 afloat, 1 settled, 2 water, 3 (lift) what is taken out of the layer
+uniform vec2 px;            // a texel of the flow, in uv
+uniform float reach;        // (lift) how far in from the water's edge it thins out, px
+uniform float seed;
 out vec4 frag;
+float hash2(vec2 c) { return fract(sin(dot(c, vec2(127.1, 311.7)) + seed) * 43758.5453); }
+float vnoise(vec2 q) {
+    vec2 i = floor(q), f = fract(q);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash2(i), hash2(i + vec2(1.0, 0.0)), f.x),
+               mix(hash2(i + vec2(0.0, 1.0)), hash2(i + vec2(1.0, 1.0)), f.x), f.y);
+}
 void main() {
-    vec4 s = texture(stroke, uv);
+    vec4 s = texture(stroke, uv * srcScale);
     vec4 h = hasHalo == 1 ? texture(halo, uv) : vec4(0.0);
     vec4 p = s + h * (1.0 - s.a);                   // the stroke over its bleed
+    float wet = p.a;
+    if (hasLift == 1) {
+        // water alone: what it covers of the paint already there comes loose - none is made
+        // all of it where the brush went (a hard edge: taken out of the layer whole there, so
+        // laid back over what is left it is the same paint) - how much of it floats goes by
+        // the brush's own strength there (its soft edge, a light touch: wetted, hardly moved)
+        // Water has no outline of its own. Taken out along the brush's exact edge, and all
+        // of it set afloat right up to that edge, the paint inside moved and the paint a
+        // pixel outside did not: a cut like the rim of a piece of glass, the brush's shape
+        // drawn in it. So: the brush's coverage spread (two rings of taps), its edge made
+        // to wander (slow and quick noise, each stroke its own), the paint lifted inside
+        // that line - and how much of it floats, and how much water lies there, rising
+        // from nothing at the line to full well inside it. At the line nothing moves.
+        float cov = s.a * 2.0;
+        for (int i = 0; i < 12; i++) {
+            float a = 6.2831853 * (float(i) + 0.5) / 12.0;
+            float rr = (i % 2 == 0) ? reach : reach * 0.5;
+            cov += texture(stroke, (uv + vec2(cos(a), sin(a)) * rr * px) * srcScale).a;
+        }
+        cov /= 14.0;
+        vec2 q = uv / px;
+        float wander = 0.6 * vnoise(q / (reach * 1.6)) + 0.4 * vnoise(q / (reach * 0.45) + 17.0) - 0.5;
+        float e = cov + 0.34 * wander;
+        // (a hard line, texel by texel: nothing moves at it, so what is taken out and laid
+        // back there is the same paint - a soft one left a pale seam, half taken, laid over itself)
+        float all = step(0.59, e);
+        float soft = smoothstep(0.60, 0.95, e);
+        p = texture(lift, liftFlip == 1 ? vec2(uv.x, 1.0 - uv.y) : uv) * all;
+        if (what == 3) { frag = vec4(0.0, 0.0, 0.0, all); return; }
+        float afloat = mobile * soft;
+        if (what < 2) { frag = what == 0 ? p * afloat : p * (1.0 - afloat); return; }
+        // (the water: thin at its edge - it dries there first and carries little)
+        frag = vec4(soft * water, smoothstep(0.0, 0.3, soft), 0.0, 1.0);
+        return;
+    }
     if (what == 0) frag = p * mobile;
     else if (what == 1) frag = p * (1.0 - mobile);
     // (wet wherever the brush went - a thin glaze is as wet as a thick one; a little more under more paint)
-    else frag = vec4(smoothstep(0.0, 0.10, p.a) * (0.7 + 0.3 * clamp(p.a * 1.6, 0.0, 1.0)) * water,
-                     smoothstep(0.0, 0.10, p.a), 0.0, 1.0);
+    else frag = vec4(smoothstep(0.0, 0.10, wet) * (0.7 + 0.3 * clamp(wet * 1.6, 0.0, 1.0)) * water,
+                     smoothstep(0.0, 0.10, wet), 0.0, 1.0);
 }
 """
 
@@ -407,7 +456,11 @@ class WetFlow:
     RICH = 0.45
     MOBILE = (0.15, 0.5)    # the share of the paint afloat at pen-up: dry sheet, soaked sheet
 
-    def __init__(self, w, h, stroke_tex, halo_tex, water, tilt, angle_deg, seed=0.0, size=60.0):
+    def __init__(self, w, h, stroke_tex, halo_tex, water, tilt, angle_deg, seed=0.0, size=60.0,
+                 lift_tex=None, src_scale=(1.0, 1.0), lift_box=None, lift_flip=False):
+        # (*lift_tex*: a stroke of clean water - the paint is that texture's, the layer's
+        # own in the flow's px, taken where the stroke's alpha is; *src_scale*: the part of
+        # *stroke_tex* the flow's w x h px are)
         global _kit
         self.g = g = gp.shared()
         g.current()
@@ -442,10 +495,34 @@ class WetFlow:
         textures = {'stroke': stroke_tex}
         if halo_tex is not None:
             textures['halo'] = halo_tex
+        if lift_tex is not None:
+            textures['lift'] = lift_tex
+        # (clean water's edge, see _INIT: thinning out over a fifth of the brush)
+        edge = {'px': (1.0 / w, 1.0 / h), 'reach': max(3.0, min(48.0, self.size * 0.22)), 'seed': self.seed}
         for what, target in ((0, self.M[0]), (1, self.F[0]), (2, self.W[0])):
             _draw(g, self.kit.init, target, textures,
                   {'hasHalo': 1 if halo_tex is not None else 0, 'mobile': mobile,
-                   'water': self.wet0, 'what': what})
+                   'hasLift': 1 if lift_tex is not None else 0, 'liftFlip': 1 if lift_flip else 0,
+                   'srcScale': (float(src_scale[0]), float(src_scale[1])),
+                   'water': self.wet0, 'what': what, **edge})
+        # (clean water: what it takes out of its layer - black, its alpha - read back in
+        # *lift_box* (the stroke's, the flow's px) for the stroke to keep: `taken`)
+        self.taken = None
+        if lift_tex is not None and lift_box is not None and not lift_box.isEmpty():
+            _draw(g, self.kit.init, self.out, textures,
+                  {'hasHalo': 0, 'mobile': mobile, 'hasLift': 1, 'liftFlip': 1 if lift_flip else 0,
+                   'srcScale': (float(src_scale[0]), float(src_scale[1])), 'water': self.wet0, 'what': 3,
+                   **edge})
+            box = lift_box.intersected(QRect(0, 0, w, h))
+            image = QImage(box.width(), box.height(), QImage.Format_ARGB32_Premultiplied)
+            self.out.bind()
+            f = g.f
+            f.glPixelStorei(gp.GL_PACK_ALIGNMENT, 4)
+            f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, image.bytesPerLine() // 4)
+            f.glReadPixels(box.x(), box.y(), box.width(), box.height(), gp.GL_BGRA, gp.GL_UNSIGNED_BYTE,
+                           image.bits())
+            f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, 0)
+            self.taken = (image, box)
         self._compose()
 
     def set_tilt(self, tilt, angle_deg, centre=None):

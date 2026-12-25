@@ -21,6 +21,7 @@
     "hair_seed",
     "hair_shape",
     "hair_soft",
+    "hair_tip",
     "hair_vary",
     "hair_wet",
     "hair_width"
@@ -31,9 +32,23 @@
    "name": "Oil paint",
    "engine": "bristle",
    "settings": [
+    "oil_dry",
     "oil_flat",
+    "oil_load",
     "oil_streaks",
+    "oil_tip",
     "oil_wet"
+   ]
+  },
+  {
+   "id": ":flat",
+   "name": "Flat brush",
+   "engine": "bristle",
+   "settings": [
+    "flat_dry",
+    "flat_streaks",
+    "flat_wet",
+    "flat_width"
    ]
   },
   {
@@ -55,9 +70,11 @@
    "name": "Charcoal",
    "engine": "dry",
    "settings": [
+    "charcoal_dust",
     "charcoal_grain",
     "charcoal_paper",
-    "charcoal_stick"
+    "charcoal_stick",
+    "charcoal_tip"
    ]
   },
   {
@@ -67,7 +84,8 @@
    "settings": [
     "pencil_grain",
     "pencil_hard",
-    "pencil_tilt"
+    "pencil_tilt",
+    "pencil_tip"
    ]
   },
   {
@@ -77,7 +95,8 @@
    "settings": [
     "ink_bleed",
     "ink_dry",
-    "ink_rim"
+    "ink_rim",
+    "ink_tip"
    ]
   },
   {
@@ -148,7 +167,9 @@
   "push",
   "noise",
   "distort",
-  "fan"
+  "fan",
+  "water",
+  "sharpen"
  ],
  "blend_modes": [
   "Normal",
@@ -225,6 +246,17 @@
    "max": 100,
    "unit": "%",
    "help": "Colour jitter: value - lighter or darker, its place on a grey scale, at the same intensity; the same step looks the same on every hue (100 % = black .. white)"
+  },
+  "jitter_on": {
+   "default": true
+  },
+  "jitter_settle": {
+   "default": 0,
+   "label": "Settle",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Colour jitter fades as you paint, like colours mixing on the brush: strong in the first strokes of a colour, then less - down to about a third of it, never to none. A new colour or brush brings it back. Higher: it fades sooner. 0 % (as it comes): it never fades"
   },
   "jitter_marks": {
    "default": false
@@ -353,7 +385,7 @@
    "min": 0,
    "max": 100,
    "unit": "%",
-   "help": "Soft tip: how much of its radius fades out - 0 % a hard disc, 100 % all feather (an airbrush)"
+   "help": "Soft tip: how far it fades - 0 % a hard disc, 65 % the whole radius fading, 100 % a small core with a long faint skirt (an airbrush)"
   },
   "hair_count": {
    "default": 48,
@@ -491,6 +523,14 @@
    "unit": "%",
    "help": "Charcoal: 0 the point of the stick (a line), 100 its side dragged flat - a wide, thin bar turned by the Angle (follow the stroke: across it)"
   },
+  "charcoal_dust": {
+   "default": 65,
+   "label": "Dust",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Charcoal: how far the stick crumbles to powder - high, fine specks the size of a pixel and a soft haze of dust left in the paper's valleys; 0, only the paper's own grain"
+  },
   "charcoal_paper": {
    "default": 45,
    "label": "Paper",
@@ -563,6 +603,46 @@
    "unit": "%",
    "help": "Oil: how uneven the hairs are - bristle streaks combed into the paint"
   },
+  "oil_dry": {
+   "default": 0,
+   "label": "Dry",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Oil: a dry brush - the paint catches on the canvas's peaks and skips its valleys, pigment missing in patches (dry oil, dry acrylic, scumbling). More where the brush has less paint: a light touch, the stroke's edge, a brush run out (Load). 0: off"
+  },
+  "oil_load": {
+   "default": 100,
+   "label": "Load",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Oil: how much paint is on the brush - under 100 % the hairs run out along the stroke, each at its own length (streaks thinning to nothing); lift the pen to load it again. 100 %: it never runs out"
+  },
+  "body": {
+   "default": 100,
+   "label": "Body",
+   "min": 0,
+   "max": 300,
+   "unit": "%",
+   "help": "⛰ Impasto: how thick this brush lays its paint on a layer with Impasto on - 100 % as before, higher a heavy load that stands up, covers the canvas and casts a shadow (the layer's Depth and Shadow light it), low a thin coat lying in the weave"
+  },
+  "heap": {
+   "default": 100,
+   "label": "Heap",
+   "min": 0,
+   "max": 300,
+   "unit": "%",
+   "help": "⛰ Impasto: the paint heaped where the brush lifts off - what it still carried, left there (a palette knife: its lips where it set down and lifted). 0 %: none. Going back over a place without lifting builds the paint up as well"
+  },
+  "move": {
+   "default": 50,
+   "label": "Move",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "⛰ Impasto: how much of the paint it goes through the brush pushes along - what stands above the level it rides at is scraped up and carried in front of it, left as ridges at its sides and a heap where it lifts. 0 %: it only lays its own paint (a palette knife pushes at least 90 %)"
+  },
   "oil_flat": {
    "default": 70,
    "label": "Flat",
@@ -570,6 +650,53 @@
    "max": 100,
    "unit": "%",
    "help": "Oil: 0 a round brush, 100 a flat one - a broad stroke, a thin line when dragged edgeways"
+  },
+  "oil_tip": {
+   "default": ""
+  },
+  "hair_tip": {
+   "default": ""
+  },
+  "flat_width": {
+   "default": 25,
+   "label": "Thickness",
+   "min": 5,
+   "max": 100,
+   "unit": "%",
+   "help": "Flat brush: how thick the bundle of hairs is, % of its width - low a thin, sharp-edged flat (a broad band, a thin line edgeways), high nearly square"
+  },
+  "flat_streaks": {
+   "default": 20,
+   "label": "Streaks",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Flat brush: how uneven the hairs are - 0 an even, solid band of colour, higher streaks combed into it along the stroke"
+  },
+  "flat_dry": {
+   "default": 15,
+   "label": "Dry",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Flat brush: a dry brush - the paint breaks on the canvas's tooth, more at a light touch and the stroke's edges (scumbled, as the Fauves dragged colour). 0: solid"
+  },
+  "flat_wet": {
+   "default": 10,
+   "label": "Wet",
+   "min": 0,
+   "max": 100,
+   "unit": "%",
+   "help": "Flat brush: how much it picks up the wet paint it crosses and carries it on. Low keeps colours clean and separate (flat planes side by side)"
+  },
+  "charcoal_tip": {
+   "default": ""
+  },
+  "pencil_tip": {
+   "default": ""
+  },
+  "ink_tip": {
+   "default": ""
   },
   "water_tip": {
    "default": ""
@@ -651,6 +778,25 @@
    "max": 40,
    "unit": "px",
    "help": "Distort: red and blue pulled apart sideways - the colour fringes of a broken signal. 0: none"
+  },
+  "sharpen_kind": {
+   "default": "sharpen"
+  },
+  "sharpen_radius": {
+   "default": 3,
+   "label": "Radius",
+   "min": 1,
+   "max": 100,
+   "unit": "px",
+   "help": "Sharpen: how wide an edge it works on, in screen pixels as drawn - 1-3 for fine detail, more for broad soft edges. Crisp edges: how far it reaches for the darkest and lightest colour. Clarity works over six times this"
+  },
+  "sharpen_threshold": {
+   "default": 8,
+   "label": "Threshold",
+   "min": 0,
+   "max": 50,
+   "unit": "",
+   "help": "Sharpen: differences in lightness smaller than this (of 255) are left alone - raise it so canvas grain and noise are not sharpened too, only real edges"
   },
   "fan_kind": {
    "default": "rays"

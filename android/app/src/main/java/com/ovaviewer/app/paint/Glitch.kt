@@ -89,6 +89,15 @@ internal abstract class MaskedPixelStroke(
         res = GlitchScratch.res
     }
 
+    // 🎮 on the card (gl/GlPixels) with the round brush: asked for at the first move (Distort knows
+    // its way by then). A library tip as the shape: as before.
+    private val cardLayer = layer
+    private var card: CardPixels? = null
+    private var cardAsked = false
+    /** What the card needs to do this brush's work: kind (0 noise, 1 distort), its whole numbers, its others - or null. */
+    protected open fun cardSpec(): Triple<Int, IntArray, FloatArray>? = null
+    override fun flush() { card?.flush() }
+
     /** How far past the brush [result] reads (Distort: what moves in from outside it). */
     protected open val reach: Int = 2
 
@@ -96,6 +105,17 @@ internal abstract class MaskedPixelStroke(
     protected abstract fun result(x: Int, y: Int): Int
 
     override fun moveTo(x: Float, y: Float, pressure: Float) {
+        if (!cardAsked) {
+            cardAsked = true
+            if (cardFor(doc, cardLayer)) cardSpec()?.let {
+                card = doc.card?.pixels(doc, cardLayer, it.first, it.second, it.third, shapeTip?.bitmap, shapeTip?.w ?: 0f, shapeTip?.h ?: 0f)
+            }
+        }
+        card?.let { c ->
+            spacer.walk(x, y) { cx, cy -> heading.update(cx, cy); c.dab(cx, cy, r.toFloat(), pressure.coerceIn(0.3f, 1f), heading.c, heading.s) }
+            doc.touched()
+            return
+        }
         val fx = if (segX.isNaN()) x else segX; val fy = if (segX.isNaN()) y else segY
         val m = r + reach + 2f
         tiles.ensure((min(fx, x) - m).toInt(), (min(fy, y) - m).toInt(), (max(fx, x) + m).toInt(), (max(fy, y) + m).toInt())
@@ -158,6 +178,7 @@ internal abstract class MaskedPixelStroke(
     }
 
     override fun end() {
+        card?.let { it.end(); return }
         dirty.flush()
         // the mask cleared where this stroke went (the scratch is shared with the next)
         if (bx1 >= bx0) for (y in by0..by1) java.util.Arrays.fill(mask, y * W + bx0, y * W + bx1 + 1, 0f)
@@ -179,6 +200,8 @@ internal abstract class MaskedPixelStroke(
 internal class NoiseStroke(doc: PaintDoc, layer: PaintLayer, s: BrushSettings) : MaskedPixelStroke(doc, layer, s) {
     private val cell = s.noiseSize.coerceIn(1, 40)
     private val colour = s.noiseColour.coerceIn(0f, 1f)
+    override fun cardSpec() = Triple(0, intArrayOf(seed, cell, s.noiseKind.ordinal, 0),
+        FloatArray(12).also { it[0] = amount; it[1] = colour })
 
     /** A fast 32-bit hash (lowbias32) of grain cell [id] and [salt], this stroke's own. */
     private fun h32(id: Int, salt: Int): Int {
@@ -239,7 +262,14 @@ internal class DistortStroke(doc: PaintDoc, layer: PaintLayer, s: BrushSettings)
     private val size = s.distortSize.coerceIn(1, 400).toDouble()
     private val shift = s.distortShift.coerceIn(0, 800).toDouble()
     private val split = s.distortSplit.coerceIn(0, 80)
-    private val kind = s.distortKind
+    // the kinds laid together (the one chosen and any more with it); Mixed is slices, blocks
+    // and stretch at a share each
+    private val kinds = s.distortMore + s.distortKind
+    private val mixed = DistortKind.MIXED in kinds
+    private val slicesK = if (DistortKind.SLICES in kinds) 1.0 else if (mixed) 0.75 else 0.0
+    private val blocksK = if (DistortKind.BLOCKS in kinds) 1.0 else if (mixed) 0.6 else 0.0
+    private val stretchK = if (DistortKind.STRETCH in kinds) 1.0 else if (mixed) 0.4 else 0.0
+    private val particlesOn = DistortKind.PARTICLES in kinds
     override val reach: Int = 0     // (sources outside the brush are read in one by one: viewAt)
 
     // -- the way the stroke goes is the way it distorts -----------------------------------
@@ -331,6 +361,10 @@ internal class DistortStroke(doc: PaintDoc, layer: PaintLayer, s: BrushSettings)
         return if ((rightward && x > cut) || (!rightward && x < cut)) cut else x
     }
 
+    override fun cardSpec() = Triple(1, intArrayOf(seed, split, 0, 0), floatArrayOf(
+        amount, size.toFloat(), shift.toFloat(), dirC.toFloat(), dirS.toFloat(), uLow.toFloat(), uSpan.toFloat(),
+        slicesK.toFloat(), blocksK.toFloat(), stretchK.toFloat(), if (particlesOn) 1f else 0f, 0f))
+
     private val d = DoubleArray(2)
 
     override fun result(x: Int, y: Int): Int {
@@ -341,14 +375,12 @@ internal class DistortStroke(doc: PaintDoc, layer: PaintLayer, s: BrushSettings)
         val u = Math.floor(x * dirC + y * dirS).toInt()
         val v = Math.floor(-x * dirS + y * dirC).toInt()
         d[0] = 0.0; d[1] = 0.0
-        if (kind == DistortKind.SLICES || kind == DistortKind.MIXED) {
-            d[0] += slices(v, a * if (kind == DistortKind.MIXED) 0.75 else 1.0)
-        }
-        if (kind == DistortKind.BLOCKS || kind == DistortKind.MIXED) blocks(u, v, a * if (kind == DistortKind.MIXED) 0.6 else 1.0, d)
-        if (kind == DistortKind.PARTICLES) particles(u, v, a, d)
-        if (kind == DistortKind.STRETCH || kind == DistortKind.MIXED) {
+        if (slicesK > 0.0) d[0] += slices(v, a * slicesK)
+        if (blocksK > 0.0) blocks(u, v, a * blocksK, d)
+        if (particlesOn) particles(u, v, a, d)
+        if (stretchK > 0.0) {
             // (smeared from the cut on: it takes the colour that far back along the way)
-            d[0] += u - stretch(u, v, a * if (kind == DistortKind.MIXED) 0.4 else 1.0)
+            d[0] += u - stretch(u, v, a * stretchK)
         }
         val sx = x - Math.rint(d[0] * dirC - d[1] * dirS).toInt()
         val sy = y - Math.rint(d[0] * dirS + d[1] * dirC).toInt()
@@ -359,5 +391,79 @@ internal class DistortStroke(doc: PaintDoc, layer: PaintLayer, s: BrushSettings)
         val red = (viewAt(sx - ox, sy - oy) shr 16) and 255
         val blue = viewAt(sx + ox, sy + oy) and 255
         return (0xFF shl 24) or (red shl 16) or (c and 0xFF00) or blue
+    }
+}
+
+/**
+ * 🔍 Sharpen (the desktop's Sharpen mode, gpu_fx._SHARPEN): the view under the brush made sharper.
+ * Unsharp - the difference from a blur Radius px wide added again; Crisp edges - a shock filter: a
+ * pixel on a soft edge's dark side takes the darkest colour within Radius, on the light side the
+ * lightest, so a smudged contour becomes a clean step; Clarity - unsharp on the lightness alone over
+ * six times Radius (local contrast, colours kept). Threshold: smaller lightness steps left alone.
+ *
+ * On the card (gl/GlPixels kind 2) it is the desktop's to the formula: separable Gaussian and
+ * darkest / lightest passes, made tile by tile where the brush reaches. Off the card, a cheap
+ * stand-in: the blur and the extremes from two rings of taps.
+ */
+internal class SharpenStroke(doc: PaintDoc, layer: PaintLayer, s: BrushSettings) : MaskedPixelStroke(doc, layer, s) {
+    private val kind = s.sharpenKind
+    private val radius = s.sharpenRadius.coerceIn(1, 60)
+    private val thresh = s.sharpenThreshold.coerceIn(0, 50) / 255f
+    private val ring = if (kind == SharpenKind.CLARITY) radius * 6 else radius
+    override val reach: Int = ring * 2
+    override fun cardSpec() = Triple(2, intArrayOf(seed, kind.ordinal, 0, 0),
+        FloatArray(12).also { it[0] = amount; it[1] = radius.toFloat(); it[2] = thresh })
+
+    private fun lum(c: Int) = (0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255)) / 255f
+
+    override fun result(x: Int, y: Int): Int {
+        val c = viewAt(x, y)
+        val cr = ((c shr 16) and 255) / 255f; val cg = ((c shr 8) and 255) / 255f; val cb = (c and 255) / 255f
+        // the blur: the middle and two rings of 8 (at the reach and twice it), Gaussian-ish weights
+        var sr = cr * 4f; var sg = cg * 4f; var sb = cb * 4f; var ws = 4f
+        var dk = c; var lt = c; var dl = lum(c); var ll = dl
+        for (ringK in 1..2) {
+            val d = ring * ringK.toFloat()
+            val w = if (ringK == 1) 2f else 1f
+            for (i in 0 until 8) {
+                val a = i * (PI / 4.0)
+                val q = viewAt(x + (cos(a) * d).roundToInt(), y + (sin(a) * d).roundToInt())
+                sr += w * ((q shr 16) and 255) / 255f; sg += w * ((q shr 8) and 255) / 255f; sb += w * (q and 255) / 255f; ws += w
+                val l = lum(q)
+                if (l < dl) { dl = l; dk = q }
+                if (l > ll) { ll = l; lt = q }
+            }
+        }
+        val br = sr / ws; val bg = sg / ws; val bb = sb / ws
+        val lc = 0.299f * cr + 0.587f * cg + 0.114f * cb
+        val d = lc - (0.299f * br + 0.587f * bg + 0.114f * bb)
+        val gate = if (thresh > 0f) smooth(thresh, thresh * 2f, kotlin.math.abs(d)) else 1f
+        val o = FloatArray(3)
+        when (kind) {
+            SharpenKind.SHARPEN -> {
+                val k = 3f * amount * gate
+                o[0] = cr + k * (cr - br); o[1] = cg + k * (cg - bg); o[2] = cb + k * (cb - bb)
+            }
+            SharpenKind.CLARITY -> {
+                val v = 2f * amount * gate * d * (0.3f + 2.8f * lc * (1f - lc))
+                o[0] = cr + v; o[1] = cg + v; o[2] = cb + v
+            }
+            SharpenKind.CRISP -> {
+                val span = ll - dl
+                val lo = max(thresh, 0.02f)
+                val t = amount * smooth(lo, lo + 0.08f, span) * smooth(0f, 0.12f * span + 1e-4f, kotlin.math.abs(d))
+                val to = if (d < 0f) dk else lt
+                o[0] = cr + (((to shr 16) and 255) / 255f - cr) * t
+                o[1] = cg + (((to shr 8) and 255) / 255f - cg) * t
+                o[2] = cb + ((to and 255) / 255f - cb) * t
+            }
+        }
+        fun ch(v: Float) = (v.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+        return (0xFF shl 24) or (ch(o[0]) shl 16) or (ch(o[1]) shl 8) or ch(o[2])
+    }
+
+    private fun smooth(e0: Float, e1: Float, x: Float): Float {
+        val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
     }
 }

@@ -45,7 +45,7 @@ private object WaterScratch {
  * out once as a 512 px tile that repeats (seamlessly: the noises' lattices wrap at the tile) -
  * it was two noise calls a pixel at every lay. Kept for the last paper scale.
  */
-private object PaperTile {
+internal object PaperTile {
     const val SHIFT = 9
     const val SIZE = 1 shl SHIFT
     const val MASK = SIZE - 1
@@ -106,6 +106,8 @@ private object PaperTile {
 internal class WaterStroke(
     private val doc: PaintDoc, private val layer: PaintLayer, private val s: BrushSettings, colour: Int,
     private val buffered: Boolean = false,
+    // (a blend mode's stroke on the card: its buffer's sink - the wash is laid there, see card)
+    private val blendSink: CardSink? = null,
 ) : Stroke {
     private val tiles = if (buffered) null else DragTiles(doc, layer, disp = false)
     private val W = doc.width
@@ -162,6 +164,14 @@ internal class WaterStroke(
             fun ch(t: Float, p: Float) = ((((a - (1f - t)).coerceIn(0f, 1f) + p * bd) / ta).coerceIn(0f, 1f) * 255f + 0.5f).toInt()
             ((ta * 255f + 0.5f).toInt().coerceIn(0, 255) shl 24) or (ch(sr, pr) shl 16) or (ch(sg, pg) shl 8) or ch(sb, pb)
         }
+    }
+
+    // 🎮 on the card (gl/GlWash): a layer's own wash, or a blend mode's (into that stroke's buffer there)
+    private val cardP = floatArrayOf(wet, edgeAmt, grain, bleed, body, r, rimBlur.toFloat(), lin[0], lin[1], lin[2], pr, pg, pb)
+    private val card: CardWash? = when {
+        blendSink != null -> doc.card?.washInto(blendSink, cardP, bleedSeed, paperTile, shapeTip?.bitmap, shapeTip?.w ?: 0f, shapeTip?.h ?: 0f)
+        !buffered && cardFor(doc, layer) -> doc.card?.wash(doc, layer, cardP, bleedSeed, paperTile, shapeTip?.bitmap, shapeTip?.w ?: 0f, shapeTip?.h ?: 0f)
+        else -> null
     }
 
     init {
@@ -350,6 +360,14 @@ internal class WaterStroke(
     }
 
     override fun moveTo(x: Float, y: Float, pressure: Float) {
+        card?.let { c ->
+            spacer.walk(x, y) { cx, cy ->
+                heading.update(cx, cy)
+                val scale = 0.6f + 0.4f * pressure
+                c.dab(cx, cy, reachR * scale, opacity * (0.5f + 0.5f * pressure), heading.c, heading.s, scale)
+            }
+            return
+        }
         if (f > 1) {
             val m = reachR + margin + 3f
             val fx = if (segX.isNaN()) x else segX; val fy = if (segX.isNaN()) y else segY
@@ -405,6 +423,7 @@ internal class WaterStroke(
     private var px0 = Int.MAX_VALUE; private var py0 = Int.MAX_VALUE; private var px1 = -1; private var py1 = -1
 
     override fun flush() {
+        card?.let { it.flush(); doc.touched(); return }
         if (f > 1) { flushCoarse(); return }
         if (px1 < px0 || py1 < py0) return
         // laid where it changed and as far round as its rim's blur reaches (two box passes of
@@ -559,6 +578,7 @@ internal class WaterStroke(
     private fun paper(x: Int, y: Int): Float = paperTile[((y and PaperTile.MASK) shl PaperTile.SHIFT) or (x and PaperTile.MASK)]
 
     override fun end() {
+        card?.let { it.end(); doc.touched(); return }
         flush()
         if (f > 1) {
             if (cb2 >= cb0) for (y in cb1..cb3) {

@@ -155,7 +155,12 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var guideOpacity by mutableFloatStateOf(prefs.guideOpacity)
         private set
-    var guidesThick by mutableStateOf(false)
+    /** ▦ The guide lines' thickness (device px) and one colour for all (0: each its own). Kept. */
+    var guideWidth by mutableFloatStateOf(prefs.guideWidth)
+        private set
+    var guideColour by mutableStateOf(prefs.guideColour)
+        private set
+    val guideStyle: GuideStyle get() = GuideStyle(guideWidth, guideColour)
 
     /** The picture's name and the info under it at the top (off: only the buttons). Kept. */
     var showInfo by mutableStateOf(prefs.showInfo)
@@ -214,6 +219,17 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     var brush by mutableStateOf(com.ovaviewer.app.paint.BrushDefs.defaultBrush(getApplication()))
     var brushColour by mutableIntStateOf(0xFF2E2A27.toInt())
         private set
+    // each kind of brush (mode and tip) keeps its own size, opacity and strength (as the desktop's tips)
+    private val brushKept = HashMap<String, FloatArray>()
+    /** [to] is about to replace [brush]: when it is another kind, with what that kind had last. */
+    fun brushSwitched(to: com.ovaviewer.app.paint.BrushSettings): com.ovaviewer.app.paint.BrushSettings {
+        val from = brush
+        val a = "${from.mode}|${from.tip}"; val b = "${to.mode}|${to.tip}"
+        if (a == b) return to
+        brushKept[a] = floatArrayOf(from.size, from.opacity, from.strength)
+        val k = brushKept[b] ?: return to
+        return to.copy(size = k[0], opacity = k[1], strength = k[2])
+    }
     var recentColours by mutableStateOf(listOf<Int>())
         private set
     /** The painting open is a sketch (its own canvas, not over a picture): Back goes to the start. */
@@ -242,7 +258,13 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     /** Where the paint bar was dragged to (kept while the app runs). */
     var paintBarOffset by mutableStateOf(androidx.compose.ui.geometry.Offset.Zero)
 
+    var recentFolders by mutableStateOf<List<Uri>>(emptyList())
+        private set
+    var recentProjects by mutableStateOf<List<Pair<Uri, String>>>(emptyList())
+        private set
     private var scanned: List<MediaItem> = emptyList()
+    private val RECENT_FOLDERS = 8
+    private val RECENT_PROJECTS = 10
     private var scanJob: Job? = null
 
     init {
@@ -250,6 +272,8 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         // Keep only folders whose access the system still grants.
         val granted = resolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri }.toSet()
         folders = prefs.folders.filter { it in granted }
+        recentFolders = prefs.recentFolders.filter { it in granted }
+        recentProjects = prefs.recentProjects
         if (folders.isNotEmpty()) rescan()
         refreshTips()
         prefs.lutFolder?.takeIf { it in granted }?.let { folder ->
@@ -266,21 +290,53 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     fun addFolder(uri: Uri, replace: Boolean) {
         openWhenScanned = true
         runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-        if (replace) folders.filter { it != uri && it != lutFolder }.forEach(::releaseFolder)
+        val gone = if (replace) folders.filter { it != uri } else emptyList()
         folders = if (replace) listOf(uri) else (folders + uri).distinct()
         prefs.folders = folders
+        rememberFolder(uri)
+        gone.forEach(::releaseFolder)
         rescan()
     }
 
     fun removeFolder(uri: Uri) {
-        if (uri != lutFolder) releaseFolder(uri)
         folders = folders - uri
         prefs.folders = folders
+        releaseFolder(uri)
         rescan()
     }
 
+    /** Access to [uri] given back - unless it is still open, the LUT folder, or among the recent ones (opened again with a tap). */
     private fun releaseFolder(uri: Uri) {
+        if (uri in folders || uri == lutFolder || uri in recentFolders) return
         runCatching { resolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+    }
+
+    // -- recent folders and projects (the start screen's list, as the desktop's) --------------
+
+    private fun rememberFolder(uri: Uri) {
+        val all = listOf(uri) + recentFolders.filter { it != uri }
+        recentFolders = all.take(RECENT_FOLDERS)
+        prefs.recentFolders = recentFolders
+        all.drop(RECENT_FOLDERS).forEach(::releaseFolder)
+    }
+
+    private fun rememberProject(uri: Uri, name: String) {
+        recentProjects = (listOf(uri to name) + recentProjects.filter { it.first != uri }).take(RECENT_PROJECTS)
+        prefs.recentProjects = recentProjects
+    }
+
+    /** 💼 A project from the Recent list opened (one no longer there: said so, and off the list). */
+    fun openRecentProject(uri: Uri, name: String) = openProject(MediaItem(uri, name, 0L, Kind.PROJECT))
+
+    fun forgetRecentProject(uri: Uri) {
+        recentProjects = recentProjects.filter { it.first != uri }
+        prefs.recentProjects = recentProjects
+    }
+
+    fun forgetRecentFolder(uri: Uri) {
+        recentFolders = recentFolders - uri
+        prefs.recentFolders = recentFolders
+        releaseFolder(uri)
     }
 
     fun rescan() {
@@ -472,6 +528,17 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         prefs.guideOpacity = v
     }
 
+    fun changeGuideWidth(v: Float) {
+        guideWidth = v
+        prefs.guideWidth = v
+    }
+
+    /** One colour (ARGB) for all the guide lines; 0: each grid its own. */
+    fun changeGuideColour(argb: Int) {
+        guideColour = argb
+        prefs.guideColour = argb
+    }
+
     private fun storeGuides(g: List<GuideSel>) {
         guides = g
         prefs.guides = g
@@ -484,6 +551,7 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         if (item.kind != Kind.IMAGE || paintLoading) return
         slideshow = false
         sketchOpen = false
+        cameFrom()
         paintDocs[item.uri]?.let { paintDoc = if (studio) studioFor(it) else it; screen = Screen.PAINT; return }
         viewModelScope.launch {
             paintLoading = true
@@ -517,6 +585,17 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         if (item.kind != Kind.PROJECT || paintLoading) return
         slideshow = false
         sketchOpen = false
+        cameFrom()
+        // 💼 left with Back (or the app's back arrow) and opened again: the painting as it was
+        // left, not the file read again - that threw away everything since the last save, and
+        // there was no way back to it
+        projectsOpen[item.uri]?.takeIf { it in paintDocs.values }?.let { doc ->
+            studio = doc.isStudio
+            paintDoc = doc
+            screen = Screen.PAINT
+            message = "💼 ${item.name}: back as you left it"
+            return
+        }
         viewModelScope.launch {
             paintLoading = true
             try {
@@ -536,19 +615,45 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
                     layer.visible = l.visible
                     layer.opacity = l.opacity
                     layer.blend = l.blend
+                    layer.locked = l.locked
+                    l.impasto?.let { layer.setLook(it); layer.impasto = true }      // ⛰
+                }
+                // its guide lines, and the composition grids as they were when it was saved
+                target.guideMarks.addAll(opened.guides)
+                target.guideMarksVisible = opened.guidesVisible
+                opened.grids?.let { g ->
+                    val list = g.optJSONArray("list")
+                    if (list != null) {
+                        guides = List(list.length()) { i ->
+                            val t = list.optString(i)
+                            com.ovaviewer.app.data.GuideSel(t.substringBefore(':'), t.substringAfter(':', "0").toIntOrNull() ?: 0)
+                        }
+                        prefs.guides = guides
+                    }
+                    guideOpacity = g.optDouble("opacity", guideOpacity.toDouble()).toFloat().coerceIn(0f, 1f)
+                    prefs.guideOpacity = guideOpacity
+                    // (the lines' thickness and colour; an older project's "thick" was 2 px)
+                    changeGuideWidth(g.optDouble("width", if (g.optBoolean("thick", false)) 2.0 else guideWidth.toDouble())
+                        .toFloat().coerceIn(1f, 10f))
+                    if (g.has("colour")) changeGuideColour(g.optInt("colour", 0))
+                    guidesOn = g.optBoolean("on", guidesOn)
                 }
                 if (opened.layers.isNotEmpty()) target.removeLayer(0)
                 target.active = opened.active.coerceIn(0, target.layers.lastIndex)
                 keepDoc(pictureDoc)
                 if (opened.studio) { keepDoc(target); studio = true }
+                projectsOpen[item.uri] = target
                 paintDoc = target
                 screen = Screen.PAINT
+                if (!isRescue(item.uri)) rememberProject(item.uri, item.name)
                 message = "💼 ${item.name}: ${opened.layers.size} layer(s)" +
                     if (opened.skipped > 0) " - ${opened.skipped} desktop brush mark(s) without a saved layer image left out" else ""
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 message = "Can't open the project: " + e.message
+                // (a recent one that is gone, or whose folder's access was given back: off the list)
+                if (recentProjects.any { it.first == item.uri } && scanned.none { it.uri == item.uri }) forgetRecentProject(item.uri)
             } finally {
                 paintLoading = false
             }
@@ -560,8 +665,69 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         val doc = paintDoc ?: return
         doc.applyTransform()
         viewModelScope.launch {
-            message = runCatching { "💼 Saved: " + com.ovaviewer.app.data.OvaProject.save(getApplication(), doc) }
-                .getOrElse { "Can't save the project: " + it.message }
+            message = runCatching {
+                // (with the composition grids as set now: which, how strong, on or off)
+                val path = com.ovaviewer.app.data.OvaProject.save(getApplication(), doc, gridsJson())
+                com.ovaviewer.app.data.OvaProject.lastSaved?.let {
+                    rememberProject(it, path.substringAfterLast('/'))
+                    projectsOpen[it] = doc
+                }
+                "💼 Saved: $path"
+            }.getOrElse { "Can't save the project: " + it.message }
+        }
+    }
+
+    /** The composition grids as set now (which, how strong, on or off), kept with a project. */
+    private fun gridsJson(): org.json.JSONObject =
+        org.json.JSONObject().put("on", guidesOn).put("opacity", guideOpacity.toDouble()).put("thick", guideWidth >= 2f)
+            .put("width", guideWidth.toDouble()).put("colour", guideColour)
+            .put("list", org.json.JSONArray().also { a -> guides.forEach { a.put("${it.key}:${it.orient}") } })
+
+    // -- 🛟 the safety copy of the work in hand ------------------------------------------
+    //
+    // The painting being worked on lives in memory; Android ends an app in the background when
+    // it likes (another app opened, memory short), and everything since the last Save was gone.
+    // So it is also kept as a project in the app's own storage - one, always the latest work: when
+    // the paint screen is left, when the app goes to the background, and every minute while
+    // painting (only when something changed). The start screen's ✎ opens it again when the
+    // painting is no longer in memory.
+
+    private val rescueFile = java.io.File(app.filesDir, "rescue/work.ova")
+    private val rescueInfo = java.io.File(app.filesDir, "rescue/work.json")
+
+    /** When the safety copy was made (ms), 0: there is none. */
+    var rescuedAt by mutableStateOf(if (rescueFile.exists()) rescueFile.lastModified() else 0L)
+        private set
+    private var rescuedDoc: PaintDoc? = null
+    private var rescuedVersion = -1
+    private var rescuing = false
+
+    private fun isRescue(uri: Uri) = uri.scheme == "file" && uri.path == rescueFile.path
+
+    /** The painting in hand (or the one just left) kept as the safety copy, if it changed since. */
+    fun rescue() {
+        val doc = paintDoc ?: lastPainted ?: return
+        if (rescuing || (doc === rescuedDoc && doc.version == rescuedVersion)) return
+        rescuing = true
+        val version = doc.version
+        val grids = gridsJson()
+        viewModelScope.launch {
+            try {
+                com.ovaviewer.app.data.OvaProject.saveRescue(getApplication(), doc, grids, rescueFile)
+                withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    rescueInfo.writeText(org.json.JSONObject().put("name", (doc.base ?: doc).name.substringBeforeLast('.') + ".ova")
+                        .put("time", System.currentTimeMillis()).toString())
+                }
+                rescuedDoc = doc
+                rescuedVersion = version
+                rescuedAt = System.currentTimeMillis()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("Ova", "the safety copy was not made: $e")
+            } finally {
+                rescuing = false
+            }
         }
     }
 
@@ -690,15 +856,55 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openSketch(doc: PaintDoc) {
         slideshow = false
+        cameFrom()
         sketchOpen = true
         paintDoc = doc
         screen = Screen.PAINT
     }
 
     fun leavePaint() {
-        screen = if (sketchOpen) Screen.START else Screen.VIEWER
+        // (kept: the start screen's ✎ and opening it again bring it back as it is)
+        lastPainted = paintDoc
+        rescue()            // 🛟 (and on disk, should the app be ended in the background)
+        screen = if (sketchOpen) Screen.START else paintFrom
+        if (screen == Screen.START && !sketchOpen) message = "Your painting is kept: ✎ at the top brings it back"
         sketchOpen = false
     }
+
+    /** ✎ Back to the painting left last (a sketch, a picture's, a project's), as it was left. */
+    fun continuePainting() {
+        val doc = lastPainted ?: lastSketch ?: run {
+            // 🛟 not in memory any more (the app was ended): the safety copy
+            if (rescuedAt <= 0L || !rescueFile.exists()) return
+            val name = runCatching { org.json.JSONObject(rescueInfo.readText()).optString("name") }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: "last painting.ova"
+            openProject(MediaItem(Uri.fromFile(rescueFile), name, 0L, Kind.PROJECT))
+            message = "🛟 $name: your last work, as kept " +
+                java.text.SimpleDateFormat("d MMM HH:mm", java.util.Locale.getDefault()).format(java.util.Date(rescuedAt))
+            return
+        }
+        if (doc.isSketch) { openSketch(doc); return }
+        slideshow = false
+        cameFrom()
+        sketchOpen = false
+        studio = doc.isStudio
+        paintDoc = doc
+        screen = Screen.PAINT
+    }
+
+    /** The painting left last with Back (or the back arrow): the start screen's ✎ opens it again. */
+    var lastPainted by mutableStateOf<PaintDoc?>(null)
+        private set
+
+    /** Where the painting was opened from (the viewer, or the start screen's Recent list): Back goes there. */
+    private var paintFrom = Screen.VIEWER
+
+    private fun cameFrom() {
+        if (screen != Screen.PAINT) paintFrom = if (screen == Screen.START) Screen.START else Screen.VIEWER
+    }
+
+    /** 💼 The painting each project file was opened as (or saved from) this session: opened again, that. */
+    private val projectsOpen = HashMap<Uri, PaintDoc>()
 
     // -- the texture library -----------------------------------------------------------
 
@@ -759,6 +965,27 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         refreshTips()
     }
 
+
+    /**
+     * 🎨 Five colours that stand for the picture (k-means, as the colour groups' palette), dark to light,
+     * put at the front of the last colours - the five boxes at the bottom right. Of the picture being painted
+     * (◧ Studio: the picture beside the canvas); a sketch has none: of the painting itself. The brush's
+     * colour stays.
+     */
+    fun samplePalette() {
+        val doc = paintDoc ?: return
+        viewModelScope.launch {
+            val from = doc.reference ?: if (doc.isSketch) doc.flatten() else doc.source
+            val p = runCatching { com.ovaviewer.app.data.PaletteMaker.fromBitmap(from, 5) }.getOrNull()
+            if (p == null || p.size < 15) { message = "No colours to take from this picture"; return@launch }
+            val five = List(5) { i ->
+                (0xFF shl 24) or ((p[i * 3] * 255f + 0.5f).toInt().coerceIn(0, 255) shl 16) or
+                    ((p[i * 3 + 1] * 255f + 0.5f).toInt().coerceIn(0, 255) shl 8) or (p[i * 3 + 2] * 255f + 0.5f).toInt().coerceIn(0, 255)
+            }
+            recentColours = (five + recentColours).distinct().take(12)
+            message = "🎨 Five colours from the " + (if (doc.reference == null && doc.isSketch) "painting" else "picture")
+        }
+    }
 
     fun pickColour(argb: Int) {
         val c = argb or (0xFF shl 24)

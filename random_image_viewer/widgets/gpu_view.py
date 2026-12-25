@@ -23,6 +23,18 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QWidget
 
 
+GpuView_PUSHED_PAINT_FN = """
+        // the paint pushed onto a place (plough field 1: colour x amount, amount) as
+        // paint laid over it: premultiplied, covering once it is a little thick
+        vec4 pushedPaint(vec4 pc) {
+            float P = max(pc.a, 0.0);
+            if (P < 0.0005) return vec4(0.0);
+            float cov = smoothstep(0.004, 0.06, P);
+            return vec4(clamp(pc.rgb / P, 0.0, 1.0) * cov, cov);
+        }
+"""
+
+
 class GpuView(QOpenGLWidget):
     passes_input = True     # the canvas under it gets the mouse and pen (see ImageLabel)
 
@@ -267,7 +279,50 @@ class GpuView(QOpenGLWidget):
     _grabbing = False       # grab_items under way: 'clear' on nothing, True on the background
     _grab_fbo = 0           # ... the framebuffer it draws into (0: the window's)
 
-    def grab_items(self, keep, clear=False, size=None):
+    def read_grab_box(self, fbo, x, y, w, h):
+        """*x, y, w, h* (device px, row 0 at the top) of a framebuffer
+        grab_items(as_texture=True) gave, read back alone: a premultiplied
+        ARGB32 QImage, or None (outside it). For a few pixels (the eyedropper)
+        - not the whole view brought into memory for them."""
+        fw, fh = fbo.width(), fbo.height()
+        x0, y0 = max(0, int(x)), max(0, int(y))
+        x1, y1 = min(fw, int(x) + int(w)), min(fh, int(y) + int(h))
+        if x0 >= x1 or y0 >= y1:
+            return None
+        from PySide6.QtGui import QImage
+        out = QImage(x1 - x0, y1 - y0, QImage.Format_ARGB32_Premultiplied)
+        self.makeCurrent()
+        try:
+            f = self.context().functions()
+            fbo.bind()
+            f.glPixelStorei(0x0D05, 4)                      # GL_PACK_ALIGNMENT
+            f.glReadPixels(x0, fh - y1, x1 - x0, y1 - y0, 0x80E1, 0x1401, out.bits())   # GL_BGRA, bytes
+            fbo.release()
+        finally:
+            self.doneCurrent()
+        return out.mirrored(False, True)                    # (GL's rows go up)
+
+    def free_grab(self, fbo):
+        """A framebuffer grab_items(as_texture=True) gave, done with: freed here, in this
+        canvas's own context."""
+        if fbo is None:
+            return
+        try:
+            self.makeCurrent()
+            try:
+                import shiboken6
+                shiboken6.delete(fbo)
+            finally:
+                self.doneCurrent()
+        except Exception as e:
+            print(f"\U0001F3AE a grabbed texture not freed: {e!r}")
+
+    def grab_items(self, keep, clear=False, size=None, as_texture=False, edit=None):
+        # (*as_texture*: nothing is read back - the framebuffer itself is returned, its
+        # texture() for a shader of the shared context (GL's way up: the picture's top
+        # row is its last). Give it back to free_grab when done.)
+        # (*edit*(item) -> item: each kept item drawn as that instead - a layer's own
+        # paint at full strength, unlit, for a push on it alone: see main_window._layer_only_cards)
         """The scene's items that *keep*(item) says, drawn off screen as they
         are on it (lit, toothed, blended, through the effects pass) - a QImage
         in real pixels, premultiplied; None when it cannot. *clear*: on
@@ -282,9 +337,10 @@ class GpuView(QOpenGLWidget):
                  getattr(self, 'busy_note', None), getattr(self, '_area_dev', None),
                  getattr(self, '_live_merged', False), getattr(self, '_fx_missed', False))
         fbo = None
+        kept = None
         try:
             from PySide6.QtOpenGL import QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat, QOpenGLPaintDevice
-            self._items = [item for item in self._items if keep(item)]
+            self._items = [(edit(item) if edit is not None else item) for item in self._items if keep(item)]
             self._overlay, self.on_top, self._panels, self.busy_note = None, None, [], None
             self._full = True
             self._grabbing = 'clear' if clear else True
@@ -311,13 +367,21 @@ class GpuView(QOpenGLWidget):
                     QOpenGLFramebufferObject.blitFramebuffer(
                         small, QRect(0, 0, size.width(), size.height()), fbo, QRect(0, 0, dw, dh),
                         0x4000, 0x2601)         # GL_COLOR_BUFFER_BIT, GL_LINEAR
-                    image = small.toImage()
-                    small.release()
-                    del small
+                    if as_texture:
+                        kept, image = small, None
+                    else:
+                        image = small.toImage()
+                        small.release()
+                        del small
                 else:
-                    image = fbo.toImage()
+                    image = None if as_texture else fbo.toImage()
+            elif as_texture:
+                kept, fbo, image = fbo, None, None      # (the size wanted already: itself)
+                kept.release()
             else:
                 image = fbo.toImage()
+            if as_texture:
+                self.context().functions().glFlush()    # (for the other context to see it)
         except Exception as e:
             print(f"\U0001F3AE reading the canvas for the brush failed: {e!r}")
             image = None
@@ -335,6 +399,11 @@ class GpuView(QOpenGLWidget):
              self.busy_note, self._area_dev, self._live_merged, missed) = saved
             if missed != getattr(self, '_fx_missed', False):
                 self._fx_missed = missed
+        if as_texture:
+            if self.failed and kept is not None:
+                self.free_grab(kept)
+                return None
+            return kept
         if image is None or image.isNull() or self.failed:
             return None
         from PySide6.QtGui import QImage
@@ -555,6 +624,22 @@ class GpuView(QOpenGLWidget):
         uniform int kind;               // 0: the stroke over the layer; 1: its relief into the map
         uniform float o1;               // relief: how much of what is under it is levelled
         uniform float o2;               // relief: the stroke's thickness
+        // relief: how often the brush passed each place in this stroke, and the heap
+        // where it lifted (paint_amount.Amount.field: 0 = once .. 1 = 4 times)
+        uniform sampler2D amtTex;
+        uniform int hasAmt;
+        uniform vec3 amtX;              // this map's px -> that picture's uv
+        uniform vec3 amtY;
+        uniform float knifeR;           // relief, a palette knife: how far its edges' ridges reach (stroke px); 0 a brush
+        uniform sampler2D ploughTex;    // relief: the paint the brush pushed (see plough_step), the map's own px
+        uniform int hasPlough;
+        uniform sampler2D pushColTex;   // colour: the paint the brush pushed (plough field 1), the same uv
+        uniform int hasPushCol;
+        """ + GpuView_PUSHED_PAINT_FN + """
+        float covered(vec2 q) {
+            if (q.x < 0.0 || q.y < 0.0 || q.x > srcSize.x || q.y > srcSize.y) return 0.0;
+            return TEX(srcTex, q / srcSize).a;
+        }
         void main() {
             vec2 P = boxOrigin + tc * boxSize;
             vec4 d = TEX(dstTex, P / dstSize);
@@ -563,14 +648,37 @@ class GpuView(QOpenGLWidget):
             if (q.x >= 0.0 && q.y >= 0.0 && q.x <= srcSize.x && q.y <= srcSize.y)
                 s = TEX(srcTex, q / srcSize);
             if (kind == 0) {
+                if (hasPushCol == 1) {
+                    // ⛰ the paint it pushed, under the stroke's own
+                    vec4 pp = pushedPaint(TEX(pushColTex, P / dstSize));
+                    d = pp + d * (1.0 - pp.a);
+                }
                 OUT = s + d * (1.0 - s.a);
                 return;
             }
             // the thickness: 16 bits as R (high) and G (low) - main_window._pack_height;
             // levelled where the stroke covers, the stroke laid over (_lay_height_render)
             float H = (d.r * 65280.0 + d.g * 255.0) / 65535.0;
+            if (hasPlough == 1) H = clamp(H + TEX(ploughTex, P / dstSize).r, 0.0, 1.0);
             H *= 1.0 - s.a * o1;
-            H = s.a * o2 + H * (1.0 - s.a * o2);
+            float t = o2;
+            if (knifeR > 0.0) {
+                // 🔪 a knife's paint: piled along the blade's edges, the middle scraped
+                // low (main_window._lay_height_render's, from the stroke's own picture:
+                // how far inside the stroke this point is, by the coverage round it)
+                float d = 0.7071 * knifeR;
+                float inside = (s.a + covered(q + vec2(knifeR, 0.0)) + covered(q - vec2(knifeR, 0.0))
+                                + covered(q + vec2(0.0, knifeR)) + covered(q - vec2(0.0, knifeR))
+                                + covered(q + vec2(d, d)) + covered(q - vec2(d, d))
+                                + covered(q + vec2(d, -d)) + covered(q + vec2(-d, d))) / 9.0;
+                t *= 0.22 + 0.78 * clamp((1.0 - inside) / 0.42, 0.0, 1.0);
+            }
+            if (hasAmt == 1) {
+                // a coat over a coat: passed c times, 1 - (1 - t)^c high
+                float c = 1.0 + 3.0 * TEX(amtTex, vec2(dot(amtX, vec3(P, 1.0)), dot(amtY, vec3(P, 1.0)))).r;
+                t = 1.0 - pow(max(1.0 - t, 0.0), c);
+            }
+            H = s.a * t + H * (1.0 - s.a * t);
             float v = floor(clamp(H, 0.0, 1.0) * 65535.0 + 0.5);
             float hi = floor(v / 256.0);
             OUT = vec4(hi / 255.0, (v - hi * 256.0) / 255.0, 0.0, 1.0);
@@ -591,7 +699,662 @@ class GpuView(QOpenGLWidget):
         revs = self.__dict__.get('_card_revs') or {}
         return tuple(revs.get(im.cacheKey() >> 32, 0) for im in images)
 
-    def lay_on_card(self, image, note, stroke_tex, stroke_size, to_image, relief=None, sync=None):
+    def _amount_texture(self, spec):
+        """A stroke's paint amount (main_window._amount_spec) as a texture, kept
+        while it is the same picture."""
+        from PySide6.QtOpenGL import QOpenGLTexture
+        key = spec['image'].cacheKey()
+        kept = self.__dict__.get('_amount_tex')
+        if kept is None or kept[0] != key:
+            if kept is not None:
+                kept[1].destroy()
+            tex = QOpenGLTexture(spec['image'], QOpenGLTexture.DontGenerateMipMaps)
+            tex.setWrapMode(QOpenGLTexture.ClampToEdge)
+            tex.setMinMagFilters(QOpenGLTexture.Linear, QOpenGLTexture.Linear)
+            kept = self._amount_tex = (key, tex)
+        return kept[1]
+
+    # -- ⛰ the brush pushes the paint it passes (impasto) ------------------------
+    #
+    # A field of how much thickness the stroke being drawn has moved, in the
+    # layer's thickness map's own px (signed, half floats): at each step of the
+    # brush the paint under it standing above the brush's own level is scraped
+    # off, and laid at the front edge of where it is - at the same place across
+    # the brush. What lands ahead is under the brush again at the next step and
+    # goes on with it (a bow of paint it carries); what lands at the sides stays
+    # behind (ridges along the stroke); what it carries is left where it lifts.
+    # Scraped and laid as the same amounts (one point a texel): no paint made or
+    # lost. The impasto shader lights the map with it while the stroke is drawn;
+    # at the pen-up lay_on_card adds it to the map before the stroke's own
+    # paint, and plough_fields gives memory what it did.
+
+    # The paint keeps its colour as it goes: beside the thickness moved (field
+    # 0, R) a second field (1) holds the paint pushed onto each place - its
+    # colour times its amount (rgb) and the amount (a). What is scraped comes
+    # off the top: first paint this stroke pushed there, then the layer's own
+    # (its colour on the card), and lands with that colour where it goes.
+    _PUSHED_PAINT_FN = GpuView_PUSHED_PAINT_FN
+
+    _PLOUGH_NOISE = """
+        float unpack(vec4 p) { return (p.r * 65280.0 + p.g * 255.0) / 65535.0; }
+        float hash1(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+        // lanes along the way the brush goes: some bristles take more than others
+        float lanes(float t) { float i = floor(t); float u = t - i; u = u * u * (3.0 - 2.0 * u);
+                               return mix(hash1(vec2(i, 7.13)), hash1(vec2(i + 1.0, 7.13)), u); }
+        float takes(vec2 y, vec2 centre, vec2 ahead, float radius) {
+            float across = dot(y - centre, vec2(-ahead.y, ahead.x));
+            float l = 0.6 * lanes(across / max(1.5, radius * 0.07)) + 0.4 * lanes(across / max(3.0, radius * 0.23) + 31.0);
+            return 0.5 + 0.5 * l;
+        }
+        // the brush's own swatch (main_window._plough_foot): its alpha, the stamp's
+        // frame - fu, fv: the map's px -> its uv. hasFoot 0: a circle, as before
+        uniform sampler2D footTex;
+        uniform int hasFoot;
+        uniform vec3 fu;
+        uniform vec3 fv;
+        uniform float footLod;
+        uniform float footSpan;     // how far its edge may be from a place under it (map px)
+        // ... or the stroke's own paint as it lies on the canvas (the GPU brush's coverage): the
+        // push goes by what is really there, not by what the brush should lay at this pressure
+        // (that was wider than its hairs really paint - a gap of scraped paint, then a ridge,
+        // beside the stroke). cu, cv: the map's px -> the coverage texture's uv
+        uniform sampler2D coverTex;
+        uniform int hasCover;
+        uniform vec3 cu;
+        uniform vec3 cv;
+        float coverAt(vec2 y) {
+            vec3 c3 = vec3(y, 1.0);
+            vec2 uv = vec2(dot(cu, c3), dot(cv, c3));
+            if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 0.0;
+            vec2 dx = vec2(cu.x, cv.x), dy = vec2(cu.y, cv.y);       // (a map px in uv)
+            // (a px of slack each way: the gaps between hairs are the stroke too)
+            float a = texture(coverTex, uv).a;
+            a = max(a, max(texture(coverTex, uv + dx).a, texture(coverTex, uv - dx).a));
+            a = max(a, max(texture(coverTex, uv + dy).a, texture(coverTex, uv - dy).a));
+            return smoothstep(0.02, 0.25, a);
+        }
+        float swatchAt(vec2 y) {
+            vec3 q = vec3(y, 1.0);
+            vec2 uv = vec2(dot(fu, q), dot(fv, q));
+            if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 0.0;
+            return textureLod(footTex, uv, footLod).a;
+        }
+        float footAt(vec2 y) {
+            float sw = swatchAt(y);
+            // where the brush is now (its swatch) AND its paint really lies (the coverage): the
+            // swatch alone was wider than the hairs paint (a gap, then a ridge, beside the
+            // stroke); the coverage alone reached along the whole stroke (rings at its edge)
+            return hasCover == 1 ? min(sw, coverAt(y)) : sw;
+        }
+        float reach(vec2 y, vec2 centre, float radius) {
+            if (hasFoot == 1) return smoothstep(0.12, 0.55, footAt(y));
+            return 1.0 - smoothstep(0.6, 1.0, length(y - centre) / radius);
+        }
+        // the last place still under the brush from *y* on, the way *dir* goes: its
+        // edge there - each lane of hairs its own (a ragged front, not a bow)
+        // (*front*: the brush's own front, by its swatch - the coverage comes a frame behind the
+        // brush, and taken from it the front was last frame's: a ridge left inside the stroke at
+        // every frame. The sides by the paint really laid.)
+        vec2 edgeFrom(vec2 y, vec2 dir, bool front) {
+            float stepL = max(0.5, footSpan / 40.0);
+            vec2 p = y;
+            for (int i = 0; i < 40; i++) {
+                vec2 q = p + dir * stepL;
+                if ((front ? swatchAt(q) : footAt(q)) < 0.45) break;     // (half in: the paint's own edge - at 0.3 the mask's soft rim, past it)
+                p = q;
+            }
+            return p;
+        }
+    """
+
+    _PLOUGH_SCRAPE = """
+        uniform sampler2D packedTex;
+        uniform sampler2D prevTex;
+        uniform sampler2D prevCol;
+        uniform vec2 centre;
+        uniform float radius;
+        uniform float level;
+        uniform float strength;
+        uniform vec2 ahead;
+    """ + _PLOUGH_NOISE + """
+        void main() {
+            ivec2 q = ivec2(gl_FragCoord.xy);
+            float e = unpack(texelFetch(packedTex, q, 0)) + texelFetch(prevTex, q, 0).r;
+            float r = max(e - level, 0.0) * reach(gl_FragCoord.xy, centre, radius)
+                      * takes(gl_FragCoord.xy, centre, ahead, radius) * strength;
+            OUT = vec4(-r, 0.0, 0.0, 0.0);
+            // (off the top: the paint pushed here first)
+            vec4 pc = texelFetch(prevCol, q, 0);
+            float P = max(pc.a, 0.0);
+            OUT2 = P > 1e-5 ? -pc * (min(r, P) / P) : vec4(0.0);
+        }
+    """
+
+    _PLOUGH_SCATTER_V = """#version 330
+        uniform sampler2D packedTex;
+        uniform sampler2D prevTex;
+        uniform sampler2D prevCol;
+        uniform sampler2D layerTex;     // the layer's colour (premultiplied), the same uv as the map's
+        uniform ivec4 box;
+        uniform vec2 centre;
+        uniform float radius;
+        uniform float level;
+        uniform float strength;
+        uniform vec2 ahead;
+        uniform vec2 size;
+        uniform float spill;        // the share pushed out to the sides (the rest goes ahead)
+        uniform int part;           // 0: what goes ahead; 1: what spills to the sides
+        out float amount;
+        out vec3 carried;
+    """ + _PLOUGH_NOISE + """
+        void main() {
+            ivec2 q = box.xy + ivec2(gl_VertexID % box.z, gl_VertexID / box.z);
+            vec2 y = vec2(q) + 0.5;
+            float e = unpack(texelFetch(packedTex, q, 0)) + texelFetch(prevTex, q, 0).r;
+            float r = max(e - level, 0.0) * reach(y, centre, radius) * takes(y, centre, ahead, radius) * strength;
+            // its colour: what this stroke pushed here first, then the layer's own
+            vec4 pc = texelFetch(prevCol, q, 0);
+            float P = max(pc.a, 0.0);
+            float fromP = min(r, P);
+            vec4 lc = textureLod(layerTex, y / size, 0.0);
+            vec3 own = lc.a > 0.002 ? clamp(lc.rgb / lc.a, 0.0, 1.0) : vec3(0.0);
+            vec3 C = (P > 1e-5 ? pc.rgb * (fromP / P) : vec3(0.0)) + own * (r - fromP);
+            vec2 side = vec2(-ahead.y, ahead.x);
+            float b = clamp(dot(y - centre, side) / radius, -1.0, 1.0);
+            // where each bit lands is loose: a band past the edge, not a line
+            // (lines left one by one as the brush steps read as rings)
+            float h = hash1(y + centre * 0.37);
+            // close against the brush's edge: up to 8 % of its half width past it (it was 7..33 %,
+            // the pile a good 20 px off a big brush - the user: "narrow the pile, closer")
+            float far = 1.0 + 0.08 * h * h;
+            float drift = (hash1(y.yx + centre.yx * 0.61 + 3.7) - 0.5) * 0.06;
+            vec2 dest;
+            float share;
+            if (part == 0) {
+                // to the front edge, at its own place across the brush (just past the edge)
+                if (hasFoot == 1)
+                    dest = edgeFrom(y, ahead, true) + radius * (ahead * (far - 1.0) + side * drift);
+                else
+                    dest = centre + radius * far * (ahead * sqrt(max(1.0 - b * b, 0.0)) + side * (b + drift));
+                share = 1.0 - spill;
+            } else {
+                // out to the nearer side, where it is along the brush: stays behind as a ridge
+                float a = clamp(dot(y - centre, ahead) / radius, -1.0, 1.0);
+                float s = b < 0.0 ? -1.0 : 1.0;
+                if (hasFoot == 1)
+                    dest = edgeFrom(y, side * s, false) + radius * (side * s * (far - 1.0) + ahead * drift);
+                else
+                    dest = centre + radius * (ahead * (a + drift) + side * s * far * sqrt(max(1.0 - a * a, 0.0)));
+                share = spill;
+            }
+            amount = r * share;
+            carried = C * share;
+            gl_Position = r > 0.0 ? vec4(dest / size * 2.0 - 1.0, 0.0, 1.0) : vec4(4.0, 4.0, 0.0, 1.0);
+            gl_PointSize = 3.0;
+        }
+    """
+    _PLOUGH_SCATTER_F = """#version 330
+        in float amount;
+        in vec3 carried;
+        layout(location = 0) out vec4 o;
+        layout(location = 1) out vec4 o2;
+        void main() {
+            // laid soft over 3 x 3 texels (weights 1 2 1 each way: sums to the amount)
+            vec2 d = abs(gl_PointCoord - 0.5) * 3.0;
+            vec2 w = 1.0 - 0.5 * min(d, vec2(1.0));
+            float k = w.x * w.y * 0.25;
+            o = vec4(amount * k, 0.0, 0.0, 0.0);
+            o2 = vec4(carried * k, amount * k);
+        }
+    """
+
+    # ... and what was piled settles: spread a little to its neighbours (a ridge,
+    # not a wall a texel wide), never higher than the map holds - its colour with it
+    _PLOUGH_SETTLE = """
+        uniform sampler2D packedTex;
+        uniform sampler2D prevTex;
+        uniform sampler2D prevCol;
+        uniform float spread;
+        float unpack(vec4 p) { return (p.r * 65280.0 + p.g * 255.0) / 65535.0; }
+        void main() {
+            ivec2 q = ivec2(gl_FragCoord.xy);
+            float d = texelFetch(prevTex, q, 0).r;
+            float n = 0.25 * (texelFetch(prevTex, q + ivec2(1, 0), 0).r + texelFetch(prevTex, q - ivec2(1, 0), 0).r
+                              + texelFetch(prevTex, q + ivec2(0, 1), 0).r + texelFetch(prevTex, q - ivec2(0, 1), 0).r);
+            float e = unpack(texelFetch(packedTex, q, 0));
+            OUT = vec4(min(mix(d, n, spread), 1.0 - e), 0.0, 0.0, 0.0);
+            vec4 c = texelFetch(prevCol, q, 0);
+            vec4 nc = 0.25 * (texelFetch(prevCol, q + ivec2(1, 0), 0) + texelFetch(prevCol, q - ivec2(1, 0), 0)
+                              + texelFetch(prevCol, q + ivec2(0, 1), 0) + texelFetch(prevCol, q - ivec2(0, 1), 0));
+            OUT2 = mix(c, nc, spread);
+        }
+    """
+
+    _PLOUGH_FIELDS = """
+        uniform sampler2D packedTex;
+        uniform sampler2D ploughTex;
+        uniform ivec2 origin;
+        float unpack(vec4 p) { return (p.r * 65280.0 + p.g * 255.0) / 65535.0; }
+        void main() {
+            ivec2 q = origin + ivec2(gl_FragCoord.xy);
+            float e = unpack(texelFetch(packedTex, q, 0));
+            float d = texelFetch(ploughTex, q, 0).r;
+            // what memory lays to come to the same: a share of what was there taken
+            // away, and paint added (H (1 - scraped) + added = H + d)
+            float scraped = d < 0.0 ? clamp(-d / max(e, 1.0 / 65535.0), 0.0, 1.0) : 0.0;
+            OUT = vec4(scraped, max(d, 0.0), 0.0, 1.0);
+        }
+    """
+
+    # ... and the paint pushed, as memory lays it over the layer (premultiplied)
+    _PLOUGH_COLOUR = """
+        uniform sampler2D ploughCol;
+        uniform ivec2 origin;
+    """ + _PUSHED_PAINT_FN + """
+        void main() {
+            OUT = pushedPaint(texelFetch(ploughCol, origin + ivec2(gl_FragCoord.xy), 0));
+        }
+    """
+
+    _plough_failed = False
+    _PLOUGH_SPILL = 0.4         # the share of what the brush scrapes that goes out to its sides
+
+    def _quad_program330(self, name, frag_body, two=False):
+        """As _quad_program, in GLSL 3.30 whatever the context's own heads
+        (texelFetch, gl_VertexID - a compatibility context of 3.3 has them too).
+        *two*: it writes two framebuffer attachments (OUT and OUT2)."""
+        from PySide6.QtOpenGL import QOpenGLShaderProgram, QOpenGLShader, QOpenGLBuffer, QOpenGLVertexArrayObject
+        import struct
+        vert = ("#version 330\nin vec2 pos;\nuniform mat4 matrix;\nout vec2 tc;\n"
+                "void main() { tc = pos; gl_Position = matrix * vec4(pos, 0.0, 1.0); }\n")
+        if two:
+            frag = ("#version 330\n#define TEX texture\n#define OUT fragColour\n#define OUT2 fragColour2\n"
+                    "in vec2 tc;\nlayout(location = 0) out vec4 fragColour;\nlayout(location = 1) out vec4 fragColour2;\n"
+                    + frag_body)
+        else:
+            frag = ("#version 330\n#define TEX texture\n#define OUT fragColour\nin vec2 tc;\nout vec4 fragColour;\n"
+                    + frag_body)
+        prog = QOpenGLShaderProgram()
+        if not (prog.addShaderFromSourceCode(QOpenGLShader.Vertex, vert)
+                and prog.addShaderFromSourceCode(QOpenGLShader.Fragment, frag)
+                and prog.link()):
+            raise RuntimeError(f"{name} shader: " + prog.log())
+        vao = QOpenGLVertexArrayObject()
+        vao.create()
+        vao.bind()
+        buf = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
+        buf.create()
+        buf.bind()
+        data = struct.pack('8f', 0, 0, 1, 0, 0, 1, 1, 1)
+        buf.allocate(data, len(data))
+        prog.bind()
+        loc = prog.attributeLocation("pos")
+        prog.enableAttributeArray(loc)
+        prog.setAttributeBuffer(loc, 0x1406, 0, 2)          # GL_FLOAT
+        prog.release()
+        buf.release()
+        vao.release()
+        return prog, vao, buf
+
+    def _float_fbo(self, w, h):
+        from PySide6.QtOpenGL import QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat
+        fmt = QOpenGLFramebufferObjectFormat()
+        fmt.setInternalTextureFormat(0x881A)                # GL_RGBA16F
+        fbo = QOpenGLFramebufferObject(w, h, fmt)
+        if not fbo.isValid():
+            raise RuntimeError("no half-float framebuffer")
+        return fbo
+
+    _GL_COLOR_ATTACHMENT0 = 0x8CE0
+
+    def _plough_prev(self, w, h, linear=False):
+        from PySide6.QtOpenGL import QOpenGLTexture
+        t = QOpenGLTexture(QOpenGLTexture.Target2D)
+        t.setFormat(QOpenGLTexture.RGBA16F)
+        t.setSize(w, h)
+        t.setMipLevels(1)
+        t.allocateStorage(QOpenGLTexture.RGBA, QOpenGLTexture.Float16)
+        f = QOpenGLTexture.Linear if linear else QOpenGLTexture.Nearest
+        t.setMinMagFilters(f, f)
+        t.setWrapMode(QOpenGLTexture.ClampToEdge)
+        return t
+
+    def plough_begin(self, w, h):
+        """A stroke starts pushing paint over a thickness map *w* x *h*: its
+        fields made (or kept) and cleared. False when the card cannot."""
+        if self._plough_failed:
+            return False
+        try:
+            if self.context().isOpenGLES():
+                raise RuntimeError("needs desktop OpenGL 3.3")
+            from PySide6.QtOpenGL import QOpenGLShaderProgram, QOpenGLShader, QOpenGLVertexArrayObject
+            GL_TEXTURE_2D = 0x0DE1
+            A0 = self._GL_COLOR_ATTACHMENT0
+            f = self.context().functions()
+            ef = self.context().extraFunctions()
+            st = self.__dict__.get('_plough')
+            if st is None or (st['w'], st['h']) != (w, h):
+                if st is not None:
+                    st['prev'].destroy()
+                    st['prevC'].destroy()
+                field = self._float_fbo(w, h)
+                field.addColorAttachment(w, h, 0x881A)          # GL_RGBA16F: the paint pushed, its colour
+                ctex = field.textures()[1]
+                f.glBindTexture(GL_TEXTURE_2D, ctex)
+                for name, value in ((0x2801, 0x2601), (0x2800, 0x2601), (0x2802, 0x812F), (0x2803, 0x812F)):
+                    f.glTexParameteri(GL_TEXTURE_2D, name, value)   # (linear: laid over a layer twice its size)
+                f.glBindTexture(GL_TEXTURE_2D, 0)
+                field.bind()
+                ef.glDrawBuffers(2, [A0, A0 + 1])
+                f.glBindFramebuffer(0x8D40, self._grab_fbo or self.defaultFramebufferObject())
+                st = {'w': w, 'h': h, 'field': field, 'prev': self._plough_prev(w, h),
+                      'prevC': self._plough_prev(w, h)}
+                if self.__dict__.get('_plough_kits') is None:
+                    scatter = QOpenGLShaderProgram()
+                    if not (scatter.addShaderFromSourceCode(QOpenGLShader.Vertex, self._PLOUGH_SCATTER_V)
+                            and scatter.addShaderFromSourceCode(QOpenGLShader.Fragment, self._PLOUGH_SCATTER_F)
+                            and scatter.link()):
+                        raise RuntimeError("plough shader: " + scatter.log())
+                    vao = QOpenGLVertexArrayObject()
+                    vao.create()
+                    self._plough_kits = {'scrape': self._quad_program330('plough', self._PLOUGH_SCRAPE, two=True),
+                                         'fields': self._quad_program330('plough fields', self._PLOUGH_FIELDS),
+                                         'colour': self._quad_program330('plough colour', self._PLOUGH_COLOUR),
+                                         'settle': self._quad_program330('plough settle', self._PLOUGH_SETTLE, two=True),
+                                         'scatter': (scatter, vao)}
+                self._plough = st
+            st['field'].bind()
+            try:
+                f.glDisable(0x0C11)                         # GL_SCISSOR_TEST
+                f.glViewport(0, 0, w, h)
+                f.glClearColor(0.0, 0.0, 0.0, 0.0)
+                f.glClear(0x4000)                           # (both fields)
+            finally:
+                f.glBindFramebuffer(0x8D40, self._grab_fbo or self.defaultFramebufferObject())
+            st['box'] = None
+            return True
+        except Exception as e:
+            print(f"\u26F0 the brush pushing paint: off on this card ({e!r})")
+            self._plough_failed = True
+            return False
+
+    def plough_texture(self):
+        st = self.__dict__.get('_plough')
+        return st['field'].texture() if st is not None else None
+
+    def plough_colour_texture(self):
+        """The paint pushed so far (colour x amount, amount), the map's px."""
+        st = self.__dict__.get('_plough')
+        return st['field'].textures()[1] if st is not None else None
+
+    def plough_box(self):
+        """Where the stroke has pushed paint so far (the map's px), or None."""
+        st = self.__dict__.get('_plough')
+        return QRect(st['box']) if (st is not None and st.get('box') is not None) else None
+
+    def _plough_copy_prev(self, f, ef, st, r):
+        """The fields as they are inside *r*, into 'prev' (unit 1) and 'prevC'
+        (unit 2): read while they are written. The field bound."""
+        GL_TEXTURE_2D, GL_TEXTURE0 = 0x0DE1, 0x84C0
+        A0 = self._GL_COLOR_ATTACHMENT0
+        for unit, key, att in ((1, 'prev', A0), (2, 'prevC', A0 + 1)):
+            ef.glReadBuffer(att)
+            f.glActiveTexture(GL_TEXTURE0 + unit)
+            f.glBindTexture(GL_TEXTURE_2D, st[key].textureId())
+            f.glCopyTexSubImage2D(GL_TEXTURE_2D, 0, r.x(), r.y(), r.x(), r.y(), r.width(), r.height())
+        ef.glReadBuffer(A0)
+        f.glActiveTexture(GL_TEXTURE0)
+
+    def _plough_foot_uniforms(self, prog, foot, f, r=None):
+        """*foot* (a step's: mask image, its note, fu, fv, reach) on *prog*, the
+        mask bound to unit 4 - or the circle (hasFoot 0). The stroke's coverage
+        (plough_steps' *cover*), where given, in its place: unit 5."""
+        GL_TEXTURE_2D, GL_TEXTURE0 = 0x0DE1, 0x84C0
+        cover = self.__dict__.get('_plough_cover') if foot is not None else None
+        prog.setUniformValue1i("coverTex", 5)
+        if cover is not None:
+            # (the stroke's own paint: the swatch cut to where it really lies - see footAt)
+            tid, cu, cv = cover
+            f.glActiveTexture(GL_TEXTURE0 + 5)
+            f.glBindTexture(GL_TEXTURE_2D, int(tid))
+            f.glActiveTexture(GL_TEXTURE0)
+            prog.setUniformValue("cu", float(cu[0]), float(cu[1]), float(cu[2]))
+            prog.setUniformValue("cv", float(cv[0]), float(cv[1]), float(cv[2]))
+        prog.setUniformValue1i("hasCover", 1 if cover is not None else 0)
+        tex = None
+        if foot is not None:
+            tex = self._layer_texture(foot[0], foot[1])
+        prog.setUniformValue1i("footTex", 4)
+        if tex is None:
+            prog.setUniformValue1i("hasFoot", 0)
+            return
+        f.glActiveTexture(GL_TEXTURE0 + 4)
+        f.glBindTexture(GL_TEXTURE_2D, tex.textureId())
+        f.glActiveTexture(GL_TEXTURE0)
+        _img, _note, fu, fv, reach = foot
+        prog.setUniformValue1i("hasFoot", 1)
+        prog.setUniformValue("fu", float(fu[0]), float(fu[1]), float(fu[2]))
+        prog.setUniformValue("fv", float(fv[0]), float(fv[1]), float(fv[2]))
+        # (sampled about as fine as the map has px for it, a little softer)
+        prog.setUniformValue1f("footLod", max(0.0, math.log2(max(1.0, foot[0].width() / max(1.0, 2.0 * reach))) + 0.3))
+        prog.setUniformValue1f("footSpan", float(2.0 * reach))
+
+    def plough_steps(self, packed_tex, steps, colour_tex, cover=None):
+        """The brush's *steps* - (x, y, mx, my, radius, level, strength, foot): where it
+        is now, the way it moved (unit), how far it reaches, the level it rides
+        at and how much of what stands above it goes, all in the map's px - on
+        the thickness map texture *packed_tex*; *colour_tex*: the layer's colour
+        (the paint scraped takes its colour from it). *cover*: (texture id, cu, cv)
+        - the stroke's own coverage and the map's px -> its uv: the push goes by
+        the paint really laid, not the swatch. The context must be current."""
+        st = self.__dict__.get('_plough')
+        if st is None or not steps:
+            return
+        self._plough_cover = cover
+        GL_TEXTURE_2D, GL_TEXTURE0, GL_BLEND, GL_SCISSOR_TEST = 0x0DE1, 0x84C0, 0x0BE2, 0x0C11
+        from PySide6.QtGui import QMatrix4x4, QTransform
+        f = self.context().functions()
+        ef = self.context().extraFunctions()
+        w, h = st['w'], st['h']
+        whole = QRect(0, 0, w, h)
+        scrape, svao, _sbuf = self._plough_kits['scrape']
+        scatter, pvao = self._plough_kits['scatter']
+        settle, tvao, _tbuf = self._plough_kits['settle']
+        unit_matrix = QMatrix4x4(QTransform(2.0, 0, 0, 2.0, -1.0, -1.0))
+        st['field'].bind()
+        try:
+            f.glViewport(0, 0, w, h)
+            f.glActiveTexture(GL_TEXTURE0 + 3)
+            f.glBindTexture(GL_TEXTURE_2D, int(colour_tex))
+            f.glActiveTexture(GL_TEXTURE0)
+            f.glBindTexture(GL_TEXTURE_2D, int(packed_tex))
+            for (x, y, mx, my, rad, level, strength, *more) in steps:
+                foot = more[0] if more else None
+                # (*foot*: the brush's swatch - its box reaches as far as the swatch does)
+                r = max(1.5, rad, foot[4] if foot is not None else 0.0)
+                box = QRect(int(x - r) - 1, int(y - r) - 1, int(2 * r) + 3, int(2 * r) + 3).intersected(whole)
+                if box.isEmpty():
+                    continue
+                grow = int(0.45 * r) + 3
+                reach = box.adjusted(-grow, -grow, grow, grow).intersected(whole)
+                st['box'] = reach if st.get('box') is None else st['box'].united(reach)
+                # what the fields were under the brush, to read while they are written
+                self._plough_copy_prev(f, ef, st, box)
+                f.glEnable(GL_BLEND)
+                f.glBlendFunc(1, 1)                         # GL_ONE, GL_ONE: added (taken off as negative)
+                # scraped off ...
+                f.glEnable(GL_SCISSOR_TEST)
+                f.glScissor(box.x(), box.y(), box.width(), box.height())
+                scrape.bind()
+                scrape.setUniformValue("matrix", unit_matrix)
+                scrape.setUniformValue1i("packedTex", 0)
+                scrape.setUniformValue1i("prevTex", 1)
+                scrape.setUniformValue1i("prevCol", 2)
+                scrape.setUniformValue("centre", float(x), float(y))
+                scrape.setUniformValue1f("radius", float(r))
+                scrape.setUniformValue1f("level", float(level))
+                scrape.setUniformValue1f("strength", float(strength))
+                scrape.setUniformValue("ahead", float(mx), float(my))
+                self._plough_foot_uniforms(scrape, foot, f, r)
+                svao.bind()
+                f.glDrawArrays(0x0005, 0, 4)
+                svao.release()
+                scrape.release()
+                f.glDisable(GL_SCISSOR_TEST)
+                # ... and laid at the front edge and the sides, with its colour
+                scatter.bind()
+                scatter.setUniformValue1i("packedTex", 0)
+                scatter.setUniformValue1i("prevTex", 1)
+                scatter.setUniformValue1i("prevCol", 2)
+                scatter.setUniformValue1i("layerTex", 3)
+                f.glUniform4i(scatter.uniformLocation("box"), box.x(), box.y(), box.width(), box.height())
+                scatter.setUniformValue("centre", float(x), float(y))
+                scatter.setUniformValue1f("radius", float(r))
+                scatter.setUniformValue1f("level", float(level))
+                scatter.setUniformValue1f("strength", float(strength))
+                scatter.setUniformValue("ahead", float(mx), float(my))
+                scatter.setUniformValue("size", float(w), float(h))
+                scatter.setUniformValue1f("spill", self._PLOUGH_SPILL)
+                self._plough_foot_uniforms(scatter, foot, f, r)
+                pvao.bind()
+                f.glEnable(0x8642)                          # GL_PROGRAM_POINT_SIZE
+                for part in (0, 1):
+                    scatter.setUniformValue1i("part", part)
+                    f.glDrawArrays(0x0000, 0, box.width() * box.height())      # GL_POINTS
+                f.glDisable(0x8642)
+                pvao.release()
+                scatter.release()
+                # ... settled (as it is now, round where it went: read while written)
+                f.glDisable(GL_BLEND)
+                self._plough_copy_prev(f, ef, st, reach.adjusted(-1, -1, 1, 1).intersected(whole))
+                f.glEnable(GL_SCISSOR_TEST)
+                f.glScissor(reach.x(), reach.y(), reach.width(), reach.height())
+                settle.bind()
+                settle.setUniformValue("matrix", unit_matrix)
+                settle.setUniformValue1i("packedTex", 0)
+                settle.setUniformValue1i("prevTex", 1)
+                settle.setUniformValue1i("prevCol", 2)
+                settle.setUniformValue1f("spread", 0.15)     # (0.3 spread the pile out again, away from the edge)
+                tvao.bind()
+                f.glDrawArrays(0x0005, 0, 4)
+                tvao.release()
+                settle.release()
+                f.glDisable(GL_SCISSOR_TEST)
+            f.glDisable(GL_BLEND)
+            for unit in (5, 4, 3, 2, 1, 0):
+                f.glActiveTexture(GL_TEXTURE0 + unit)
+                f.glBindTexture(GL_TEXTURE_2D, 0)
+            f.glFlush()         # (wet hairs read the paint pushed from the other context: gpu_flat.WetCarry)
+        finally:
+            f.glBindFramebuffer(0x8D40, self._grab_fbo or self.defaultFramebufferObject())
+
+    def plough_fields(self, packed_tex, box):
+        """What the stroke's push did inside *box* (the map's px), for memory:
+        a float array (h, w, 2) - the share of what was there scraped off, and
+        the thickness added. The thickness map must not have the push in it yet.
+        The context must be current."""
+        fbo = self.plough_fields_card(packed_tex, box)
+        return None if fbo is None else self.plough_fields_read(fbo)
+
+    def plough_fields_card(self, packed_tex, box):
+        """As plough_fields, kept on the card: a half-float framebuffer the
+        size of *box* (no reading back - the pen-up pays nothing for it;
+        plough_fields_read when memory wants it). The context must be current."""
+        from PySide6.QtGui import QMatrix4x4, QTransform
+        st = self.__dict__.get('_plough')
+        if st is None or box is None or box.isEmpty():
+            return None
+        GL_TEXTURE_2D, GL_TEXTURE0 = 0x0DE1, 0x84C0
+        f = self.context().functions()
+        fbo = self._float_fbo(box.width(), box.height())
+        prog, vao, _buf = self._plough_kits['fields']
+        fbo.bind()
+        try:
+            f.glDisable(0x0C11)
+            f.glDisable(0x0BE2)
+            f.glViewport(0, 0, box.width(), box.height())
+            f.glActiveTexture(GL_TEXTURE0 + 1)
+            f.glBindTexture(GL_TEXTURE_2D, st['field'].texture())
+            f.glActiveTexture(GL_TEXTURE0)
+            f.glBindTexture(GL_TEXTURE_2D, int(packed_tex))
+            prog.bind()
+            prog.setUniformValue("matrix", QMatrix4x4(QTransform(2.0, 0, 0, 2.0, -1.0, -1.0)))
+            prog.setUniformValue1i("packedTex", 0)
+            prog.setUniformValue1i("ploughTex", 1)
+            f.glUniform2i(prog.uniformLocation("origin"), box.x(), box.y())
+            vao.bind()
+            f.glDrawArrays(0x0005, 0, 4)
+            vao.release()
+            prog.release()
+            f.glActiveTexture(GL_TEXTURE0 + 1)
+            f.glBindTexture(GL_TEXTURE_2D, 0)
+            f.glActiveTexture(GL_TEXTURE0)
+        finally:
+            f.glBindFramebuffer(0x8D40, self._grab_fbo or self.defaultFramebufferObject())
+        return fbo
+
+    def plough_colour_card(self, box):
+        """The paint pushed inside *box* (the map's px) as memory lays it over
+        the layer: an 8-bit framebuffer (premultiplied), kept on the card until
+        plough_colour_read. The context must be current."""
+        from PySide6.QtGui import QMatrix4x4, QTransform
+        from PySide6.QtOpenGL import QOpenGLFramebufferObject
+        st = self.__dict__.get('_plough')
+        if st is None or box is None or box.isEmpty():
+            return None
+        GL_TEXTURE_2D, GL_TEXTURE0 = 0x0DE1, 0x84C0
+        f = self.context().functions()
+        fbo = QOpenGLFramebufferObject(box.width(), box.height())
+        if not fbo.isValid():
+            return None
+        prog, vao, _buf = self._plough_kits['colour']
+        fbo.bind()
+        try:
+            f.glDisable(0x0C11)
+            f.glDisable(0x0BE2)
+            f.glViewport(0, 0, box.width(), box.height())
+            f.glActiveTexture(GL_TEXTURE0)
+            f.glBindTexture(GL_TEXTURE_2D, st['field'].textures()[1])
+            prog.bind()
+            prog.setUniformValue("matrix", QMatrix4x4(QTransform(2.0, 0, 0, 2.0, -1.0, -1.0)))
+            prog.setUniformValue1i("ploughCol", 0)
+            f.glUniform2i(prog.uniformLocation("origin"), box.x(), box.y())
+            vao.bind()
+            f.glDrawArrays(0x0005, 0, 4)
+            vao.release()
+            prog.release()
+            f.glBindTexture(GL_TEXTURE_2D, 0)
+        finally:
+            f.glBindFramebuffer(0x8D40, self._grab_fbo or self.defaultFramebufferObject())
+        return fbo
+
+    def plough_colour_read(self, fbo):
+        """plough_colour_card's framebuffer read back: a premultiplied QImage
+        (row 0 = the map's row box.y). The context must be current."""
+        from PySide6.QtGui import QImage
+        try:
+            img = fbo.toImage(False)
+        finally:
+            self.context().functions().glBindFramebuffer(0x8D40, self._grab_fbo or self.defaultFramebufferObject())
+        return img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+
+    def plough_fields_read(self, fbo):
+        """plough_fields_card's framebuffer read back: (h, w, 2) floats. The
+        context must be current."""
+        import numpy as np
+        from PySide6.QtGui import QImage
+        try:
+            img = fbo.toImage(False)                        # (row 0 = the map's row box.y)
+        finally:
+            self.context().functions().glBindFramebuffer(0x8D40, self._grab_fbo or self.defaultFramebufferObject())
+        if img.format() != QImage.Format_RGBA32FPx4:
+            img = img.convertToFormat(QImage.Format_RGBA32FPx4)
+        a = np.frombuffer(img.constBits(), np.float32, count=img.bytesPerLine() // 4 * img.height())
+        a = a.reshape(img.height(), img.bytesPerLine() // 4)[:, :img.width() * 4].reshape(img.height(), img.width(), 4)
+        return np.ascontiguousarray(a[:, :, :2])
+
+    def lay_on_card(self, image, note, stroke_tex, stroke_size, to_image, relief=None, sync=None, amount=None,
+                    plough=None):
         """Texture *stroke_tex* (*stroke_size*: its w, h; row 0 = top,
         premultiplied) laid into *image*'s texture through *to_image* (stroke
         px -> image px): over it - or, *relief* = (levelled, thickness), as
@@ -615,6 +1378,8 @@ class GpuView(QOpenGLWidget):
         sw, sh = stroke_size
         box = to_image.mapRect(QRectF(0, 0, sw, sh)).toAlignedRect().adjusted(-1, -1, 1, 1).intersected(
             QRect(0, 0, w, h))
+        if plough is not None:
+            box = box.united(plough[1]).intersected(QRect(0, 0, w, h))     # (⛰ the paint it pushed: past its edge)
         if box.isEmpty():
             return box
         from PySide6.QtGui import QMatrix4x4, QTransform
@@ -641,6 +1406,7 @@ class GpuView(QOpenGLWidget):
                 if not temp.isValid():
                     raise RuntimeError("no framebuffer")
             tex = kept[0]
+            atex = self._amount_texture(amount) if (amount is not None and relief is not None) else None
             temp.bind()
             f.glViewport(0, 0, box.width(), box.height())
             f.glDisable(GL_BLEND)
@@ -665,10 +1431,45 @@ class GpuView(QOpenGLWidget):
             prog.setUniformValue1i("kind", 0 if relief is None else 1)
             prog.setUniformValue1f("o1", float(relief[0]) if relief is not None else 0.0)
             prog.setUniformValue1f("o2", float(relief[1]) if relief is not None else 0.0)
+            prog.setUniformValue1f("knifeR", float(relief[2]) if (relief is not None and len(relief) > 2) else 0.0)
+            if atex is not None:
+                f.glActiveTexture(GL_TEXTURE0 + 2)
+                f.glBindTexture(GL_TEXTURE_2D, atex.textureId())
+                f.glActiveTexture(GL_TEXTURE0)
+                prog.setUniformValue1i("amtTex", 2)
+                prog.setUniformValue1i("hasAmt", 1)
+                prog.setUniformValue("amtX", *[float(v) for v in amount['X']])
+                prog.setUniformValue("amtY", *[float(v) for v in amount['Y']])
+            else:
+                prog.setUniformValue1i("hasAmt", 0)
+            if plough is not None and relief is not None:
+                f.glActiveTexture(GL_TEXTURE0 + 3)
+                f.glBindTexture(GL_TEXTURE_2D, int(plough[0]))
+                f.glActiveTexture(GL_TEXTURE0)
+                prog.setUniformValue1i("ploughTex", 3)
+                prog.setUniformValue1i("hasPlough", 1)
+            else:
+                prog.setUniformValue1i("hasPlough", 0)
+            if plough is not None and relief is None:
+                f.glActiveTexture(GL_TEXTURE0 + 4)
+                f.glBindTexture(GL_TEXTURE_2D, int(plough[0]))
+                f.glActiveTexture(GL_TEXTURE0)
+                prog.setUniformValue1i("pushColTex", 4)
+                prog.setUniformValue1i("hasPushCol", 1)
+            else:
+                prog.setUniformValue1i("hasPushCol", 0)
             vao.bind()
             f.glDrawArrays(0x0005, 0, 4)                # GL_TRIANGLE_STRIP
             vao.release()
             prog.release()
+            if atex is not None:
+                f.glActiveTexture(GL_TEXTURE0 + 2)
+                f.glBindTexture(GL_TEXTURE_2D, 0)
+                f.glActiveTexture(GL_TEXTURE0)
+            if plough is not None:
+                f.glActiveTexture(GL_TEXTURE0 + (3 if relief is not None else 4))
+                f.glBindTexture(GL_TEXTURE_2D, 0)
+                f.glActiveTexture(GL_TEXTURE0)
             # ... and that piece into the layer's own texture (the framebuffer read is the temp one)
             f.glBindTexture(GL_TEXTURE_2D, tex.textureId())
             f.glCopyTexSubImage2D(GL_TEXTURE_2D, 0, box.x(), box.y(), 0, 0, box.width(), box.height())
@@ -1011,41 +1812,224 @@ class GpuView(QOpenGLWidget):
         uniform float opacity;
         uniform vec3 L;             // to the light
         uniform vec3 Hv;            // half vector (light, eye)
+        uniform float weaveK;       // the canvas's threads standing in thin paint's relief
+        uniform float shadowK;      // the shadow thick paint casts
+        uniform float reach;        // that shadow's length per unit of thickness, in the map's texels
+        uniform float melt;         // wet: the fine relief run together
+        uniform float showK;        // Show-through: how much thin paint lets what is under it show
+        // The stroke being drawn on this layer (the GPU brush's own picture of it):
+        // laid into the layer's colour and into its thickness here, exactly as it
+        // will be when the pen lifts (_LAY_FRAG) - so the paint stands up, is lit
+        // and covers the canvas under the brush, not only once the pen is up.
+        uniform sampler2D live;
+        uniform int hasLive;
+        uniform vec2 liveSize;      // its size (stroke px)
+        uniform float liveK;        // stroke px per canvas px
+        uniform vec2 liveOrigin;    // canvas coords of its top-left
+        uniform float liveAlpha;
+        uniform vec3 uvX;           // this layer's uv -> canvas coords
+        uniform vec3 uvY;
+        uniform float liveLevel;    // how much of the relief under it the stroke levels
+        uniform float liveThick;    // the stroke's thickness
+        uniform sampler2D amtTex;   // ... how often the brush passed each place so far (see _LAY_FRAG)
+        uniform sampler2D ploughTex;    // ... the paint it has pushed so far (plough_step), the map's own px
+        uniform int hasPlough;
+        uniform sampler2D ploughCol;    // ... and that paint's colour (field 1)
+        """ + GpuView_PUSHED_PAINT_FN + """
+        uniform int hasAmt;
+        uniform vec3 amtX;          // this layer's uv -> that picture's uv
+        uniform vec3 amtY;
+        vec4 liveAt(vec2 uv) {
+            vec3 q = vec3(uv, 1.0);
+            vec2 lu = (vec2(dot(uvX, q), dot(uvY, q)) - liveOrigin) * liveK / liveSize;
+            if (lu.x < 0.0 || lu.y < 0.0 || lu.x > 1.0 || lu.y > 1.0) return vec4(0.0);
+            return TEXB(live, lu, 0.0) * liveAlpha;
+        }
+        // the layer's colour, the stroke over it
+        vec4 col(vec2 uv) {
+            vec4 c = TEXB(colour, uv, 0.0);
+            if (hasPlough == 1) {
+                vec4 pp = pushedPaint(TEXB(ploughCol, uv, 0.0));       // ⛰ the paint it pushed
+                c = pp + c * (1.0 - pp.a);
+            }
+            if (hasLive == 1) {
+                vec4 t = liveAt(uv);
+                c = t + c * (1.0 - t.a);
+            }
+            return c;
+        }
+        uniform sampler2D weaveTile;    // the weave as it is laid over the view afterwards (weave.tile)
+        uniform int hasCover;
+        uniform float coverK;       // how much of it thick paint hides
+        uniform float streakK;      // the bristles' streaks of colour as ridges (Grooves)
+        // the paint's own lightness (its colour without its coverage)
+        float lum(vec2 uv) {
+            vec4 p = col(uv);
+            return dot(p.rgb, vec3(0.299, 0.587, 0.114)) / max(p.a, 0.05);
+        }
+        // how thick the paint is here, 0 (a thin coat, in the weave) .. 1 (it fills the weave)
+        float thick(float body) { return smoothstep(0.12, 0.5, body); }
+        float pushed(vec2 uv, float bias) {
+            // (no mipmaps: four lookups as far apart as the map's blur is wide)
+            if (bias < 0.5) return TEXB(ploughTex, uv, 0.0).r;
+            vec2 r = texel * (0.5 * exp2(bias));
+            return 0.25 * (TEXB(ploughTex, uv + r, 0.0).r + TEXB(ploughTex, uv - r, 0.0).r
+                           + TEXB(ploughTex, uv + vec2(r.x, -r.y), 0.0).r + TEXB(ploughTex, uv + vec2(-r.x, r.y), 0.0).r);
+        }
         float th(vec2 uv, float bias) {
             vec4 p = TEXB(height, uv, bias);
-            return (p.r * 65280.0 + p.g * 255.0) / 65535.0;
+            float H = (p.r * 65280.0 + p.g * 255.0) / 65535.0;
+            if (hasPlough == 1) H = clamp(H + pushed(uv, bias), 0.0, 1.0);
+            if (hasLive == 1) {
+                // (the map is blurred by its mipmaps, the stroke has none: four
+                // lookups as far apart as that blur is wide)
+                float a;
+                if (bias < 0.5) {
+                    a = liveAt(uv).a;
+                } else {
+                    vec2 r = texel * (0.5 * exp2(bias));
+                    a = 0.25 * (liveAt(uv + r).a + liveAt(uv - r).a
+                                + liveAt(uv + vec2(r.x, -r.y)).a + liveAt(uv + vec2(-r.x, r.y)).a);
+                }
+                H *= 1.0 - a * liveLevel;
+                float t = liveThick;
+                if (hasAmt == 1) {
+                    vec3 q = vec3(uv, 1.0);
+                    float c = 1.0 + 3.0 * TEXB(amtTex, vec2(dot(amtX, q), dot(amtY, q)), 0.0).r;
+                    t = 1.0 - pow(max(1.0 - liveThick, 0.0), c);
+                }
+                H = a * t + H * (1.0 - a * t);
+            }
+            return H;
+        }
+        // the canvas's threads (its height tile, as tooth() reads it), about their middle
+        float threads(vec2 uv) {
+            if (hasTooth == 0 || weaveK <= 0.0) return 0.0;
+            vec3 q = vec3(uv, 1.0);
+            vec2 t = vec2(dot(tX, q), dot(tY, q));
+            if (t.x < 0.0 || t.y < 0.0 || t.x > hLimit.x || t.y > hLimit.y) return 0.0;
+            return TOOTHTEX(toothMap, t).r - 0.5;
         }
         float rel(vec2 uv) {
-            float h0 = th(uv, 0.0);
-            float body = th(uv, 0.8);           // (biases in the map's texels: half the colour's)
-            float r = body + detail * (h0 - body);
-            float soft = th(uv, 2.3);
-            r += edges * max(h0 - soft, 0.0) * min(h0 * 3.0, 1.0);
+            // Paint is a paste: it runs together. Its relief is its thickness run
+            // together over several px (the body: soft, broad forms), the brush's
+            // marks in that shallower (the hairs' grooves, a few px wide), and of
+            // single specks and hairs only a trace. Lit speck by speck - a sparse tip,
+            // a dry stroke, each hair its own wall - it was grit and foil, not paint.
+            // (biases in the map's texels: half the colour's)
+            float h0 = th(uv, 0.8);
+            float mid = th(uv, 1.6);
+            float body = th(uv, 2.6);
+            if (melt > 0.0) {
+                float run = th(uv, 3.2);
+                h0 = mix(h0, run, melt);
+                mid = mix(mid, run, melt);
+                body = mix(body, run, melt);
+            }
+            float r = body + 0.75 * (mid - body) + 0.35 * detail * (h0 - mid);
+            float soft = th(uv, 3.2);
+            r += edges * max(mid - soft, 0.0) * min(mid * 3.0, 1.0);
+            // thin paint lies in the weave - the threads stand in its relief; thick paint fills them
+            r += weaveK * threads(uv) * (1.0 - thick(body));
             return r;
         }
+        // how far a point *d* texels towards the light, standing higher, shadows this one
+        float cast(vec2 uv, vec2 dir, float d, float here) {
+            float up = th(uv + dir * d, 1.0 + 0.15 * d);
+            return clamp(((up - here) * reach - d) / (0.6 * d + 1.0), 0.0, 1.0);
+        }
         vec4 lit(vec2 uv) {
-            vec4 c = tooth(TEXB(colour, uv, 0.0), uv);         // (🧵 thin paint off the gaps)
+            vec4 c = tooth(col(uv), uv);                       // (🧵 thin paint off the gaps)
             if (c.a <= 0.0) return vec4(0.0);
             vec2 dx = vec2(texel.x, 0.0), dy = vec2(0.0, texel.y);
             float gx = (rel(uv + dx) - rel(uv - dx)) * bump;
             float gy = (rel(uv + dy) - rel(uv - dy)) * bump;
+            if (streakK > 0.0) {
+                // Each hair carried its own load: the fine streaks of colour it combed
+                // into the paint stand as ridges and grooves. Only the fine ones - the
+                // slope over a texel less the slope over three, and never steep: an
+                // edge between two colours is one low ridge, not a wall. (A solid
+                // stroke's thickness is its coverage: flat, a slab, without this.)
+                vec2 fx = vec2(texel.x, 0.0), fy = vec2(0.0, texel.y);
+                vec2 g = vec2(lum(uv + fx) - lum(uv - fx) - (lum(uv + 3.0 * fx) - lum(uv - 3.0 * fx)) / 3.0,
+                              lum(uv + fy) - lum(uv - fy) - (lum(uv + 3.0 * fy) - lum(uv - 3.0 * fy)) / 3.0);
+                g = clamp(g, vec2(-0.04), vec2(0.04)) * (0.25 + 0.75 * thick(th(uv, 0.8)));
+                gx += streakK * g.x;
+                gy += streakK * g.y;
+            }
+            // Thin paint is a film: it has little relief of its own (a dry scumble's
+            // specks, each lit as a tiny wall, made the paint a grainy foil). And no
+            // slope is a cliff: steep ones are eased (SLOPE), gentle ones as they are.
+            float film = 0.3 + 0.7 * thick(th(uv, 0.8));
+            gx *= film;
+            gy *= film;
+            float ease = inversesqrt(1.0 + (gx * gx + gy * gy) / (1.5 * 1.5));
+            gx *= ease;
+            gy *= ease;
             vec3 n = normalize(vec3(-gx, -gy, 1.0));
             float wrap = 0.45;
             float now = max((dot(n, L) + wrap) / (1.0 + wrap), 0.0);
             float level = (L.z + wrap) / (1.0 + wrap);     // what flat paint gets
-            float shade = 1.0 + 0.9 * (now - level) / level;
+            // (a flank turned to the light is a little lighter, one turned away clearly
+            // darker - paint is not a mirror: lit as much as shaded it bleached to white)
+            float turn = (now - level) / level;
+            float shade = 1.0 + (turn > 0.0 ? 0.45 : 0.9) * turn;
             float r0 = rel(uv);
             float around = th(uv, 3.6);
             float occ = clamp((around - r0) * occl, 0.0, 1.0);
             shade *= 1.0 - 0.38 * occ;
-            shade = clamp(shade, 0.5, 1.45);
+            shade = clamp(shade, 0.5, 1.2);
+            if (shadowK > 0.0) {
+                vec2 dir = L.xy / max(length(L.xy), 0.0001) * texel;
+                float here = th(uv, 1.0);
+                float sh = max(max(cast(uv, dir, 1.5, here), cast(uv, dir, 3.0, here)),
+                               max(cast(uv, dir, 5.0, here), cast(uv, dir, 8.0, here)));
+                shade *= 1.0 - shadowK * sh;
+            }
             float sp = 0.0;
             if (gloss > 0.0) {
-                float ndh = max(dot(n, Hv), 0.0);
-                float ridge = clamp((r0 - around) * 6.0 + 0.5, 0.0, 1.0);
-                sp = max(pow(ndh, 28.0) - pow(Hv.z, 28.0), 0.0) * (0.3 + 0.7 * ridge) * gloss;
+                // The shine comes off the paint's own forms - a ridge's flank, a stroke's
+                // lip, a heap - not off every thread of the canvas, hair gap and streak.
+                // Taken from the full relief it glittered on each of those: a sheet of
+                // foil, shining nearly everywhere. So: the slope of the thickness a little
+                // smoothed (none of the threads or streaks in it), only on the upper part
+                // of what stands above its surroundings, and little on thin paint (a dry
+                // scumble is matt).
+                float hs = th(uv, 1.0);
+                float sx = (th(uv + dx, 1.0) - th(uv - dx, 1.0)) * bump;
+                float sy = (th(uv + dy, 1.0) - th(uv - dy, 1.0)) * bump;
+                float crest = smoothstep(0.35, 0.75, clamp((hs - around) * 6.0 + 0.5, 0.0, 1.0))
+                              * (0.15 + 0.85 * thick(th(uv, 0.8)));
+                vec3 ns = normalize(vec3(-sx, -sy, 1.0));
+                sp = 0.12 * max(pow(max(dot(ns, Hv), 0.0), 28.0) - pow(Hv.z, 28.0), 0.0);
+                // the glint: a thin bright line where a ridge's flank turns to the light
+                vec3 n2 = normalize(vec3(-sx * 1.8, -sy * 1.8, 1.0));
+                sp += 1.1 * max(pow(max(dot(n2, Hv), 0.0), 90.0) - pow(Hv.z, 90.0), 0.0);
+                sp *= gloss * crest;
             }
             vec3 rgb = min(c.rgb * shade + sp * c.a, vec3(c.a));
+            if (hasCover == 1) {
+                // Thick paint covers the canvas. The weave is laid over the whole view
+                // after the layers (light and shade: w over this, rgb (1 - w.a) + w.rgb),
+                // so the paint is given here what that takes back out - by as much as
+                // the paint is thick. (Exact through whatever lies over this layer:
+                // laying over is linear.)
+                vec3 q = vec3(uv, 1.0);
+                vec2 t = vec2(dot(tX, q), dot(tY, q));
+                if (t.x >= 0.0 && t.y >= 0.0 && t.x <= hLimit.x && t.y <= hLimit.y) {
+                    vec4 w = TOOTHTEX(weaveTile, t);
+                    float cov = coverK * thick(th(uv, 0.8));
+                    float back = 1.0 / max(1.0 - w.a, 0.2);
+                    rgb = max(rgb * (1.0 - w.a * (1.0 - cov)) * back - w.rgb * (cov * c.a * back), vec3(0.0));
+                }
+            }
+            if (showK > 0.0) {
+                // thin paint is not opaque: a scumble, a dry trail, a stroke's thin end
+                // let what is under them show; from a Body 100 stroke's thickness on it
+                // covers (impasto.SHOW_THIN / SHOW_FULL)
+                float keep = 1.0 - showK * (1.0 - smoothstep(0.02, 0.30, th(uv, 0.8)));
+                return vec4(rgb, c.a) * (opacity * keep);
+            }
             return vec4(rgb, c.a) * opacity;
         }
     """
@@ -1168,6 +2152,28 @@ class GpuView(QOpenGLWidget):
             tex.setMinMagFilters(QOpenGLTexture.LinearMipMapLinear, QOpenGLTexture.Linear)
             cache[spec['key']] = tex
         return tex
+
+    def _cover_texture(self, spec):
+        """The weave's light and shade (main_window._weave_cover_spec) as a
+        repeating texture, kept while it is the same picture."""
+        from PySide6.QtOpenGL import QOpenGLTexture
+        key = spec['image'].cacheKey()
+        kept = self.__dict__.get('_cover_tex')
+        if kept is None or kept[0] != key:
+            if kept is not None:
+                kept[1].destroy()
+            tex = QOpenGLTexture(spec['image'], QOpenGLTexture.DontGenerateMipMaps)
+            tex.setWrapMode(QOpenGLTexture.Repeat)
+            tex.setMinMagFilters(QOpenGLTexture.Linear, QOpenGLTexture.Linear)
+            kept = self._cover_tex = (key, tex)
+        return kept[1]
+
+    @staticmethod
+    def _cover_key(spec):
+        if spec is None:
+            return None
+        return (spec['image'].cacheKey(), tuple(round(v, 7) for v in spec['tX']),
+                tuple(round(v, 7) for v in spec['tY']))
 
     def _bind_tooth(self, prog, spec):
         """The tooth's uniforms on *prog* (bound) and its height map on unit
@@ -1365,11 +2371,25 @@ class GpuView(QOpenGLWidget):
                                                    transform.m31(), transform.m32(), transform.m33())),
                        round(float(opacity), 5),
                        tuple(sorted(imp['uniforms'].items())),
-                       self._tooth_key(note.get('tooth')))
+                       self._tooth_key(note.get('tooth')), self._cover_key(imp.get('cover')))
                 cache = self.__dict__.setdefault('_impasto_kept', {})
                 kept = cache.get(serial)
                 self.__dict__.setdefault('_impasto_used', set()).add(serial)
                 to_canvas = QTransform.fromScale(1.0 / dpr, 1.0 / dpr)
+                # the stroke being drawn on this very layer: lit with it, straight
+                # onto the screen (the picture kept is of the layer without it)
+                live = None
+                merge = getattr(self, 'live_merge_impasto', None)
+                if merge is not None:
+                    try:
+                        live = merge(self, image, area)
+                    except Exception as e:
+                        print(f"\u26F0 live stroke not lit with its layer: {e!r}")
+                if live is not None:
+                    self._impasto_lit(image, imp, tex, htex, transform, opacity, area, dw, dh, dpr,
+                                      tooth=self._tooth_of(note), live=live)
+                    self._live_merged = True        # (the overlay leaves it out this frame)
+                    return True
                 if kept is not None and kept[0] == key and kept[1] is not None and not pending:
                     self._blit(kept[1].texture(), dw, dh, to_canvas, 1.0, area)
                     return True
@@ -1415,7 +2435,7 @@ class GpuView(QOpenGLWidget):
             return False
 
     def _impasto_lit(self, image, imp, tex, htex, transform, opacity, area, dw, dh, dpr, flip=False,
-                     tooth=None):
+                     tooth=None, live=None):
         """The lit layer drawn into what is bound: the screen, or the picture
         kept (*flip*: row 0 at the top, a texture as _blit takes it)."""
         from PySide6.QtGui import QMatrix4x4
@@ -1424,6 +2444,12 @@ class GpuView(QOpenGLWidget):
         prog = self._impasto_program()
         f = self.context().functions()
         W, H = self.width(), self.height()
+        cover = imp.get('cover')
+        ctex = self._cover_texture(cover) if cover is not None else None   # (made before anything is bound)
+        amount = live[9] if (live is not None and len(live) > 9) else None
+        atex = self._amount_texture(amount) if amount is not None else None
+        ptex = live[10] if (live is not None and len(live) > 10) else None
+        f.glActiveTexture(GL_TEXTURE0)
         f.glViewport(0, 0, dw, dh)
         dev = getattr(self, '_area_dev', None) if area is not None else None
         if dev is not None:
@@ -1452,6 +2478,60 @@ class GpuView(QOpenGLWidget):
                 prog.setUniformValue1f(name, float(value))
         prog.setUniformValue1f("opacity", float(opacity))
         self._bind_tooth(prog, tooth)
+        if ctex is not None:
+            f.glActiveTexture(GL_TEXTURE0 + 4)
+            f.glBindTexture(GL_TEXTURE_2D, ctex.textureId())
+            f.glActiveTexture(GL_TEXTURE0)
+            prog.setUniformValue1i("weaveTile", 4)
+            prog.setUniformValue1i("hasCover", 1)
+            # (the canvas's tiles, as the tooth has them - set here too: the tooth may be off)
+            prog.setUniformValue("tX", *[float(v) for v in cover['tX']])
+            prog.setUniformValue("tY", *[float(v) for v in cover['tY']])
+            prog.setUniformValue("hLimit", float(cover['limit'][0]), float(cover['limit'][1]))
+        else:
+            prog.setUniformValue1i("hasCover", 0)
+        if live is not None:
+            # (texture id, w, h, stroke px per canvas px, x0, y0, alpha, levelled, thickness)
+            ltid, lw, lh, lk, lx, ly, la, level, thick = live[:9]
+            f.glActiveTexture(GL_TEXTURE0 + 2)
+            f.glBindTexture(GL_TEXTURE_2D, int(ltid))
+            f.glActiveTexture(GL_TEXTURE0)
+            to_canvas = quad * transform
+            prog.setUniformValue1i("live", 2)
+            prog.setUniformValue1i("hasLive", 1)
+            prog.setUniformValue("liveSize", float(lw), float(lh))
+            prog.setUniformValue1f("liveK", float(lk))
+            prog.setUniformValue("liveOrigin", float(lx), float(ly))
+            prog.setUniformValue1f("liveAlpha", float(la))
+            prog.setUniformValue("uvX", float(to_canvas.m11()), float(to_canvas.m21()), float(to_canvas.dx()))
+            prog.setUniformValue("uvY", float(to_canvas.m12()), float(to_canvas.m22()), float(to_canvas.dy()))
+            prog.setUniformValue1f("liveLevel", float(level))
+            prog.setUniformValue1f("liveThick", float(thick))
+        else:
+            prog.setUniformValue1i("hasLive", 0)
+        if ptex is not None:
+            f.glActiveTexture(GL_TEXTURE0 + 6)
+            f.glBindTexture(GL_TEXTURE_2D, int(ptex))
+            f.glActiveTexture(GL_TEXTURE0)
+            prog.setUniformValue1i("ploughTex", 6)
+            prog.setUniformValue1i("hasPlough", 1)
+            pctex = self.plough_colour_texture()
+            f.glActiveTexture(GL_TEXTURE0 + 7)
+            f.glBindTexture(GL_TEXTURE_2D, int(pctex) if pctex is not None else 0)
+            f.glActiveTexture(GL_TEXTURE0)
+            prog.setUniformValue1i("ploughCol", 7)
+        else:
+            prog.setUniformValue1i("hasPlough", 0)
+        if atex is not None:
+            f.glActiveTexture(GL_TEXTURE0 + 5)
+            f.glBindTexture(GL_TEXTURE_2D, atex.textureId())
+            f.glActiveTexture(GL_TEXTURE0)
+            prog.setUniformValue1i("amtTex", 5)
+            prog.setUniformValue1i("hasAmt", 1)
+            prog.setUniformValue("amtX", *[float(v) for v in amount['X']])
+            prog.setUniformValue("amtY", *[float(v) for v in amount['Y']])
+        else:
+            prog.setUniformValue1i("hasAmt", 0)
         self._blend_vao.bind()
         f.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
         self._blend_vao.release()
@@ -1460,6 +2540,20 @@ class GpuView(QOpenGLWidget):
             f.glDisable(GL_SCISSOR_TEST)
         if tooth is not None:
             self._unbind_tooth()
+        if ctex is not None:
+            f.glActiveTexture(GL_TEXTURE0 + 4)
+            f.glBindTexture(GL_TEXTURE_2D, 0)
+        if live is not None:
+            f.glActiveTexture(GL_TEXTURE0 + 2)
+            f.glBindTexture(GL_TEXTURE_2D, 0)
+        if atex is not None:
+            f.glActiveTexture(GL_TEXTURE0 + 5)
+            f.glBindTexture(GL_TEXTURE_2D, 0)
+        if ptex is not None:
+            f.glActiveTexture(GL_TEXTURE0 + 6)
+            f.glBindTexture(GL_TEXTURE_2D, 0)
+            f.glActiveTexture(GL_TEXTURE0 + 7)
+            f.glBindTexture(GL_TEXTURE_2D, 0)
         f.glActiveTexture(GL_TEXTURE0 + 1)
         f.glBindTexture(GL_TEXTURE_2D, 0)
         f.glActiveTexture(GL_TEXTURE0)
@@ -1475,6 +2569,7 @@ class GpuView(QOpenGLWidget):
         uniform vec2 strokeScale;   // the stroke's size / its texture's (it may be bigger)
         uniform float ink;
         uniform float hist;         // History: how much of the picture shows (1 - the tint)
+        uniform int asLayer;        // 1: the blended colour at the stroke's own coverage (⛰ laid into its layer)
         void main() {
             vec4 s = TEX(stroke, tc * strokeScale);
             if (s.a < 0.5 / 255.0) discard;
@@ -1497,6 +2592,12 @@ class GpuView(QOpenGLWidget):
             vec3 b = vec3(one(sc.r, dc.r), one(sc.g, dc.g), one(sc.b, dc.b));
             vec4 o = vec4((1.0 - s.a) * d.rgb + (1.0 - d.a) * s.rgb + s.a * d.a * b,
                           s.a + d.a - s.a * d.a);
+            if (asLayer == 1) {
+                // what the stroke lays into its layer: the blended colour where it is, at its coverage
+                vec3 c = o.a > 0.0 ? clamp(o.rgb / o.a, 0.0, 1.0) : sc;
+                OUT = vec4(c * s.a, s.a);
+                return;
+            }
             OUT = clamp(o, 0.0, 1.0) * opacity;
         }
     """
@@ -1587,7 +2688,8 @@ class GpuView(QOpenGLWidget):
         try:
             p.beginNativePainting()
             try:
-                tex = self._layer_texture(under, note)
+                # (*under*: a QImage sent up, or a texture on the card already - textureId())
+                tex = under if hasattr(under, 'textureId') else self._layer_texture(under, note)
                 if tex is None:
                     return False
                 prog = self._blend_program(brush=True)
@@ -1638,6 +2740,65 @@ class GpuView(QOpenGLWidget):
             print(f"\U0001F3AE Brush blend off on the GPU (the CPU blends): {e}")
             self._brush_blend_failed = True
             return False
+
+    def brush_blend_texture(self, stroke_id, stroke_size, size, under, note, ink, mode):
+        """⛰ 🖍 The live stroke in brush blend *mode* as it will be laid into
+        its layer - the blended colour at the stroke's own coverage - drawn into
+        a texture of *size* (row 0 at the top, premultiplied): for an impasto
+        layer to light the stroke with it while it is drawn. (The overlay draws
+        it over the view instead, unlit.) (texture id, w, h), or None.
+        Native painting must be on."""
+        code = self._blend_id(mode)
+        if code is None or self._brush_blend_failed:
+            return None
+        from PySide6.QtGui import QMatrix4x4
+        from PySide6.QtOpenGL import QOpenGLFramebufferObject
+        GL_TEXTURE_2D, GL_TEXTURE0, GL_BLEND, GL_SCISSOR_TEST = 0x0DE1, 0x84C0, 0x0BE2, 0x0C11
+        w, h = int(size[0]), int(size[1])
+        tex = self._layer_texture(under, note)
+        if tex is None:
+            return None
+        fbo = self.__dict__.get('_bb_layer_fbo')
+        if fbo is None or fbo.width() != w or fbo.height() != h:
+            fbo = self._bb_layer_fbo = QOpenGLFramebufferObject(w, h)
+            if not fbo.isValid():
+                self._bb_layer_fbo = None
+                return None
+        prog = self._blend_program(brush=True)
+        f = self.context().functions()
+        fbo.bind()
+        try:
+            f.glViewport(0, 0, w, h)
+            f.glDisable(GL_SCISSOR_TEST)
+            f.glDisable(GL_BLEND)
+            f.glClearColor(0.0, 0.0, 0.0, 0.0)
+            f.glClear(0x4000)                               # GL_COLOR_BUFFER_BIT
+            f.glActiveTexture(GL_TEXTURE0 + 1)
+            f.glBindTexture(GL_TEXTURE_2D, tex.textureId())
+            f.glActiveTexture(GL_TEXTURE0)
+            f.glBindTexture(GL_TEXTURE_2D, int(stroke_id))
+            prog.bind()
+            # (the unit square onto the whole framebuffer: texture row 0 = the stroke's row 0)
+            prog.setUniformValue("matrix", QMatrix4x4(2.0, 0, 0, -1.0, 0, 2.0, 0, -1.0, 0, 0, 1.0, 0, 0, 0, 0, 1.0))
+            prog.setUniformValue1i("stroke", 0)
+            prog.setUniformValue1i("under", 1)
+            prog.setUniformValue("strokeScale", float(w) / max(1, stroke_size[0]), float(h) / max(1, stroke_size[1]))
+            prog.setUniformValue1f("ink", float(ink))
+            prog.setUniformValue1f("hist", 0.0)
+            prog.setUniformValue1f("opacity", 1.0)
+            prog.setUniformValue1i("mode", int(code))
+            prog.setUniformValue1i("asLayer", 1)
+            self._brush_blend_vao.bind()
+            f.glDrawArrays(0x0005, 0, 4)                    # GL_TRIANGLE_STRIP
+            self._brush_blend_vao.release()
+            prog.setUniformValue1i("asLayer", 0)
+            prog.release()
+            f.glActiveTexture(GL_TEXTURE0 + 1)
+            f.glBindTexture(GL_TEXTURE_2D, 0)
+            f.glActiveTexture(GL_TEXTURE0)
+        finally:
+            f.glBindFramebuffer(0x8D40, self._grab_fbo or self.defaultFramebufferObject())   # GL_FRAMEBUFFER
+        return fbo.texture(), w, h
 
     def _impasto_picture(self, image, note, tex, transform, opacity):
         """For _blend_layer (native painting begun): the impasto layer
@@ -2249,6 +3410,8 @@ class GpuCanvasWindow(QOpenGLWindow):
     # the scene drawing, shared with GpuView
     set_scene = GpuView.set_scene
     grab_items = GpuView.grab_items
+    free_grab = GpuView.free_grab
+    read_grab_box = GpuView.read_grab_box
     _paint_scene = GpuView._paint_scene
     _grabbing = False
     _grab_fbo = 0
@@ -2289,6 +3452,36 @@ class GpuCanvasWindow(QOpenGLWindow):
     _impasto_program = GpuView._impasto_program
     _draw_impasto = GpuView._draw_impasto
     _impasto_lit = GpuView._impasto_lit
+    _cover_texture = GpuView._cover_texture
+    brush_blend_texture = GpuView.brush_blend_texture
+    _float_fbo = GpuView._float_fbo
+    _quad_program330 = GpuView._quad_program330
+    _plough_failed = False
+    plough_begin = GpuView.plough_begin
+    plough_texture = GpuView.plough_texture
+    plough_box = GpuView.plough_box
+    plough_steps = GpuView.plough_steps
+    _plough_foot_uniforms = GpuView._plough_foot_uniforms
+    plough_fields = GpuView.plough_fields
+    plough_fields_card = GpuView.plough_fields_card
+    plough_colour_card = GpuView.plough_colour_card
+    plough_colour_read = GpuView.plough_colour_read
+    plough_colour_texture = GpuView.plough_colour_texture
+    _plough_prev = GpuView._plough_prev
+    _plough_copy_prev = GpuView._plough_copy_prev
+    _GL_COLOR_ATTACHMENT0 = GpuView._GL_COLOR_ATTACHMENT0
+    _PUSHED_PAINT_FN = GpuView._PUSHED_PAINT_FN
+    _PLOUGH_NOISE = GpuView._PLOUGH_NOISE
+    _PLOUGH_COLOUR = GpuView._PLOUGH_COLOUR
+    plough_fields_read = GpuView.plough_fields_read
+    _PLOUGH_SCRAPE = GpuView._PLOUGH_SCRAPE
+    _PLOUGH_SCATTER_V = GpuView._PLOUGH_SCATTER_V
+    _PLOUGH_SCATTER_F = GpuView._PLOUGH_SCATTER_F
+    _PLOUGH_FIELDS = GpuView._PLOUGH_FIELDS
+    _PLOUGH_SETTLE = GpuView._PLOUGH_SETTLE
+    _PLOUGH_SPILL = GpuView._PLOUGH_SPILL
+    _amount_texture = GpuView._amount_texture
+    _cover_key = staticmethod(GpuView._cover_key)
     _sharp_filter = GpuView._sharp_filter
     _FX_FRAG = GpuView._FX_FRAG
     _shader_heads = GpuView._shader_heads

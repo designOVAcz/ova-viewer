@@ -22,16 +22,30 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
 
-enum class BrushTip(val label: String) { BRISTLES("Bristles"), ROUND("Round"), TEXTURE("Texture"), SPRAY("Spray"), WATER("Watercolor") }
+enum class BrushTip(val label: String) {
+    BRISTLES("Bristles"), ROUND("Round"), TEXTURE("Texture"), SPRAY("Spray"), WATER("Watercolor"),
+    // ✏ ✎ ✒ the dry media (see Dry.kt): laid on the graphics card
+    CHARCOAL("Charcoal"), PENCIL("Pencil"), INK("Ink"),
+    /** 🛢 Oil paint (the desktop's ':oil'): the hair brush tuned - many soft hairs packed close, a flat brush, wet into wet. */
+    OIL("Oil paint"),
+    /** 🟧 A flat brush (the desktop's ':flat'): square-ended, crisp-sided, opaque - the hairs in a rectangle. */
+    FLAT("Flat brush");
+
+    val dry: Boolean get() = this == CHARCOAL || this == PENCIL || this == INK
+    /** Laid by the hair brush's engine (BristleStroke): the Hair brush and Oil. */
+    val bristles: Boolean get() = this == BRISTLES || this == OIL || this == FLAT
+}
 enum class BrushMode(val label: String) {
     PAINT("Paint"), KNIFE("Knife"), SMUDGE("Smudge"), BLEND("Blend"), SMEAR("Smear"), PUSH("Push"), ERASE("Erase"),
-    NOISE("Noise"), DISTORT("Distort"), FAN("Fan");
+    NOISE("Noise"), DISTORT("Distort"), SHARPEN("Sharpen"), FAN("Fan"),
+    /** Water alone: the paint it passes is wet again and bleeds (see WaterBrush). */
+    WATER("Water");
 
     /** Moves the paint already there (no colour of its own). */
-    val movesPaint get() = this == SMUDGE || this == BLEND || this == SMEAR || this == PUSH || worksPixels
+    val movesPaint get() = this == SMUDGE || this == BLEND || this == SMEAR || this == PUSH || this == WATER || worksPixels
 
     /** 🌫 / ⚡ Works on the pixels under it (what shows, picture and paint), its Strength as "Amount". */
-    val worksPixels get() = this == NOISE || this == DISTORT
+    val worksPixels get() = this == NOISE || this == DISTORT || this == SHARPEN
 }
 
 /** 🌫 Noise brush: which grain (the desktop's noise.py kinds). */
@@ -41,6 +55,9 @@ enum class NoiseKind(val label: String) { FILM("Film"), EVEN("Even"), SPECKS("Sp
 enum class DistortKind(val label: String) {
     SLICES("Slices"), BLOCKS("Blocks"), STRETCH("Stretch"), MIXED("Mixed"), PARTICLES("Particles")
 }
+
+/** 🔍 Sharpen brush (the desktop's gpu_fx _SHARPEN kinds): unsharp mask, soft edges snapped crisp, local contrast. */
+enum class SharpenKind(val label: String) { SHARPEN("Unsharp"), CRISP("Crisp edges"), CLARITY("Clarity") }
 
 /** 🪭 Fan brush: what is laid between where the stroke started and the finger. */
 enum class FanKind(val label: String) { RAYS("Rays"), SPECKS("Specks"), ARCS("Arcs"), SWEEP("Sweep") }
@@ -101,6 +118,20 @@ data class BrushSettings(
     val hairs: Int = 48,          // bristles: how many
     val hairWidth: Float = 0.02f, // bristles: each hair's thickness, share of the size
     val wet: Float = 0f,          // bristles: how much paint the hairs pick up from the canvas
+    val dry: Float = 0f,          // bristles: a dry brush - hairs apart, bare streaks the way it goes (the desktop's Oil Dry)
+    // 🛢 Oil (the desktop's oil_wet, oil_streaks, oil_flat - its defaults): wet into wet,
+    // the hairs a touch uneven (streaks in the paint), 0 a round brush .. 1 a flat one
+    val oilWet: Float = 0.35f,
+    val oilStreaks: Float = 0.35f,
+    val oilFlat: Float = 0.7f,
+    // 🟧 Flat brush (the desktop's flat_width, flat_streaks, flat_dry, flat_wet - its defaults)
+    val flatWidth: Float = 0.25f,  // the bundle's thickness, a share of its width
+    val flatStreaks: Float = 0.2f,
+    val flatDry: Float = 0.15f,
+    val flatWet: Float = 0.1f,
+    // ⛰ Move: on an impasto layer how much of the paint it passes a Paint stroke pushes along
+    // (the desktop's 'move', its default) - shaped by the brush's own swatch (see Plougher)
+    val move: Float = 0.5f,
     val strength: Float = 0.7f,   // smudge / blend: how strongly it moves or mixes the paint
     val blend: PaintBlend = PaintBlend.NORMAL,
     val texture: String? = null,  // texture tip: the PNG in the library (TipLibrary)
@@ -110,9 +141,10 @@ data class BrushSettings(
     val hueJitter: Float = 0f,    // colour jitter, 0..1 (as the desktop's %, in OKLCH - see ColourJitter)
     val satJitter: Float = 0f,
     val valJitter: Float = 0f,
-    val jitterEach: JitterEach = JitterEach.STROKE,
+    val jitterEach: JitterEach = JitterEach.PARTICLE,     // (the user's choice of default: every speck its own colour)
     val sizeJitter: Float = 0f,   // round / texture / spray: dabs up to this share smaller
     val scatter: Float = 0f,      // ... dabs thrown off the stroke, up to this share of the size
+    val angleJitter: Float = 0f,  // texture: each stamp turned at random up to this many degrees either way
     val sprayDensity: Int = 150,  // spray: specks per dab (at size 60; more for a bigger cloud)
     val spraySpeck: Float = 2.5f, // spray: a speck's size, picture px
     val spraySpread: Int = 1,     // spray: the cloud is the size times this (1..60, as the desktop's) - fills big areas
@@ -130,9 +162,14 @@ data class BrushSettings(
     val noiseColour: Float = 0f,   // 0 grey .. 1 every channel its own
     // ⚡ Distort (Strength = Amount)
     val distortKind: DistortKind = DistortKind.SLICES,
+    val distortMore: Set<DistortKind> = emptySet(),     // ... more kinds laid together with it (Particles and Stretch ...)
     val distortSize: Int = 14,     // bands / blocks, picture px (particles: a seventh of it)
     val distortShift: Int = 40,    // how far at most they move, picture px
     val distortSplit: Int = 0,     // red and blue pulled apart, picture px
+    // 🔍 Sharpen (Strength = Amount)
+    val sharpenKind: SharpenKind = SharpenKind.SHARPEN,
+    val sharpenRadius: Int = 3,    // how wide an edge it works on, picture px (Clarity: six times this)
+    val sharpenThreshold: Int = 8, // lightness steps (of 255) smaller than this left alone (grain, canvas)
     // 🪭 Fan
     val fanKind: FanKind = FanKind.RAYS,
     val fanHairs: Int = 40,        // arcs: hairs; specks: specks a step
@@ -146,6 +183,17 @@ data class BrushSettings(
     val waterBleed: Float = 0.4f,  // the edge wanders
     val waterPaper: Float = 0.4f,  // the paper's tooth: fine .. rough
     val waterBody: Float = 0.35f,  // the pigment also covers (gouache); 0: a pure glaze, white lays nothing
+    // ✏ Charcoal, ✎ Pencil, ✒ Ink (the desktop's defaults)
+    val charcoalGrain: Float = 0.6f,   // how much of the paper's grain shows through
+    val charcoalStick: Float = 0.3f,   // 0 the stick's point .. 1 its side dragged flat
+    val charcoalDust: Float = 0.65f,   // crumbled to powder: fine specks, a haze in the valleys
+    val charcoalPaper: Float = 0.45f,  // the paper's tooth, fine .. coarse
+    val pencilHard: Float = 0.4f,      // the lead: 0 soft and dark (8B) .. 1 hard and pale (4H)
+    val pencilGrain: Float = 0.45f,
+    val pencilTilt: Float = 0f,        // 0 the point .. 1 the lead's side laid flat
+    val inkBleed: Float = 0.2f,        // the edge creeps into the paper's fibres
+    val inkRim: Float = 0.3f,          // pooled where it dried at the edge
+    val inkDry: Float = 0f,            // a light touch skips the paper's valleys
 )
 
 /** How far the brush reaches (picture px): its size, or for the Spray its cloud (size times Spread). */
@@ -159,8 +207,9 @@ fun BrushSettings.reach(): Float = when {
 /** The effect brushes that can take a library tip as their shape (see ShapeTip). */
 val BrushSettings.takesShapeTip: Boolean get() =
     tip == BrushTip.WATER || mode == BrushMode.SMUDGE || mode == BrushMode.SMEAR || mode == BrushMode.PUSH ||
-        mode == BrushMode.NOISE || mode == BrushMode.DISTORT
-// (Mix has its own: Texture mix, the tip stamped in the mixed colour)
+        mode == BrushMode.NOISE || mode == BrushMode.DISTORT || mode == BrushMode.SHARPEN || (mode == BrushMode.BLEND && !tip.bristles)
+// (🌀 Mix in a tip's shape: the soft Mix, colours mixed like paint pixel by pixel. The bristle
+// mix has its hairs for its shape.)
 
 /** ... and one is chosen. */
 val BrushSettings.shapeTipOn: Boolean get() = shaped && texture != null && takesShapeTip
@@ -185,6 +234,9 @@ interface Stroke {
     fun at(ms: Long, unit: Float) {}
 }
 
+/** 🎮 Whether a stroke on [layer] can be laid on the card: an impasto layer only where the card lights it too. */
+internal fun cardFor(doc: PaintDoc, layer: PaintLayer): Boolean = !layer.impasto || doc.card?.lights(doc) == true
+
 fun startStroke(
     doc: PaintDoc, layer: PaintLayer, s: BrushSettings, colour: Int, x: Float, y: Float, pressure: Float,
     // the finger's: picture px per screen px and the touch time (ms); null: an exact path (a
@@ -196,29 +248,54 @@ fun startStroke(
     val pal = JitterPalette(colour, s)
     // 🎨 paint load: this stroke's brush, dipped once (null: it never runs out)
     val res = Reservoir.of(s)
-    fun paintOn(target: PaintLayer): Stroke {
+    fun paintOn(target: PaintLayer, sink: CardSink? = null): Stroke {
         val erase = s.mode == BrushMode.ERASE
         val tip = if (s.tip == BrushTip.TEXTURE) s.texture?.let { TipLibrary.load(java.io.File(it)) } else null
+        // 🎮 on the card (see Card): the layer itself, plain paint (the relief's light and a
+        // blend mode's mix read the bitmap as the stroke goes), one colour a dab
+        // (*sink*: a blend mode's stroke on the card - its buffer there, see BlendStroke)
+        fun card(): CardSink? =
+            sink ?: if (target === layer && cardFor(doc, layer)) {
+                // ⛰ on an impasto layer a Paint stroke pushes the paint it passes (Move): see GlPlough
+                (if (layer.impasto && s.move > 0f && s.mode == BrushMode.PAINT && !erase) doc.card?.plough(doc, layer) else null)
+                    ?: doc.card?.sink(doc, layer, erase)
+            } else null
         return when {
-            s.tip == BrushTip.BRISTLES -> BristleStroke(doc, target, s, pal, erase, res = res)
-            s.tip == BrushTip.SPRAY -> SprayStroke(doc, target, s, pal, erase)
+            // (wet hairs read what is under them from the bitmap - which has the paint as it
+            // was when the stroke began, not the stroke's own: as the desktop's wet hairs do)
+            s.tip.bristles -> BristleStroke(doc, target, s, pal, erase, res = res, card = card())
+            s.tip == BrushTip.SPRAY -> SprayStroke(doc, target, s, pal, erase, card())
             // (in a blend mode: into BlendStroke's buffer, not a layer of the picture)
-            s.tip == BrushTip.WATER && !erase -> WaterStroke(doc, target, s, pal.next(), buffered = target !== layer)
-            tip != null -> TextureStroke(doc, target, s, pal, erase, tip, res = res)
-            else -> RoundStroke(doc, target, s, pal, erase, res)
+            s.tip == BrushTip.WATER && !erase -> WaterStroke(doc, target, s, pal.next(), buffered = sink != null || target !== layer, blendSink = sink)
+            // ✏ ✎ ✒ the dry media: on the card alone (as the desktop's) - where it does not show the
+            // painting, in a blend mode's buffer, or erasing: the round brush
+            s.tip.dry && !erase && sink == null && target === layer && cardFor(doc, layer) &&
+                doc.card != null -> DryStroke.kindOf(s.tip).let { kind ->
+                    doc.card?.dry(doc, layer, kind, pal.stroke, DryStroke.params(s, kind))?.let { DryStroke(doc, s, kind, res, it) }
+                        ?: RoundStroke(doc, target, s, pal, erase, res, card())
+                }
+            tip != null -> TextureStroke(doc, target, s, pal, erase, tip, res = res, card = card())
+            else -> RoundStroke(doc, target, s, pal, erase, res, card())
         }
     }
+    fun mixCard(): CardSink? = if (cardFor(doc, layer)) doc.card?.sink(doc, layer, false) else null
     val made: Stroke = when {
         s.mode == BrushMode.NOISE -> NoiseStroke(doc, layer, s)
         s.mode == BrushMode.DISTORT -> DistortStroke(doc, layer, s)
+        s.mode == BrushMode.SHARPEN -> SharpenStroke(doc, layer, s)
         s.mode == BrushMode.FAN -> FanStroke(doc, layer, s, pal)
+        s.mode == BrushMode.WATER -> WaterBrush(doc, s)
         s.mode == BrushMode.SMUDGE -> SmudgeStroke(doc, layer, s, blend = false)
         // Mix by its tip: bristles drag the colours they pass hair by hair; a texture stamps
         // its shape in the colour mixed from under it; round (and the rest): the soft blender
-        s.mode == BrushMode.BLEND && s.tip == BrushTip.BRISTLES -> BristleStroke(doc, layer, s, pal, erase = false, blender = true)
-        s.mode == BrushMode.BLEND && s.tip == BrushTip.TEXTURE && s.texture != null ->
-            s.texture.let { TipLibrary.load(java.io.File(it)) }?.let { TextureStroke(doc, layer, s, pal, false, it, blender = true) }
-                ?: SmudgeStroke(doc, layer, s, blend = true)
+        // (🎮 both on the card: what they pick up is read from the bitmap - the paint as it was
+        // when the stroke began)
+        s.mode == BrushMode.BLEND && s.tip.bristles ->
+            BristleStroke(doc, layer, s, pal, erase = false, blender = true, card = mixCard())
+        // (a texture tip - Texture mix, or a tip chosen as Mix's shape: the soft Mix in its shape,
+        // which mixes like paint pixel by pixel. Its stamps laid in one colour mixed from a
+        // wide average, over what was there, mixed like light: blue and yellow came out grey,
+        // washed towards the canvas)
         s.mode == BrushMode.BLEND -> SmudgeStroke(doc, layer, s, blend = true)
         s.mode == BrushMode.SMEAR -> SmearStroke(doc, layer, s)
         s.mode == BrushMode.PUSH -> PushStroke(doc, layer, s)
@@ -361,8 +438,13 @@ private class TextureStroke(
     // mixed into what it carries (as the round Mix), in the texture's shape
     private val blender: Boolean = false,
     private val res: Reservoir? = null,
+    private val card: CardSink? = null,
 ) : Stroke {
     private val canvas = Canvas(layer.bitmap)
+    private var cardColour = pal.stroke
+    private var specked = false
+    override fun flush() { card?.flush() }
+    override fun end() { card?.end() }
     private var carried = 0
     private var loaded = false
 
@@ -391,6 +473,7 @@ private class TextureStroke(
     private var atY = 0f
     private var dirX = 1f
     private var dirY = 0f
+    private val plougher = if (blender) null else card?.takeIf { it.ploughs }?.let { Plougher(it, s.move) }   // ⛰
 
     override fun moveTo(x: Float, y: Float, pressure: Float) {
         val w = s.size * (0.5f + 0.5f * pressure)
@@ -413,7 +496,11 @@ private class TextureStroke(
                 }
             }
             atX = dx; atY = dy
-            val deg = Math.toDegrees(atan2(dirY, dirX).toDouble()).toFloat()
+            // (Angle ±: each stamp turned off the way at random - the same picture laid at the
+            // same turn stamp after stamp read as a repeating pattern)
+            val deg = Math.toDegrees(atan2(dirY, dirX).toDouble()).toFloat() + jit.angle()
+            // ⛰ the paint under it pushed by the tip's own shape, turned as it is laid
+            plougher?.at(dx, dy, atan2(dirY, dirX), w, h, Plougher.tipSwatch(bmp), 0.5f * h)
             val k = jit.size()
             val cx = dx + jit.offX(w); val cy = dy + jit.offY
             if (blender) {
@@ -425,10 +512,20 @@ private class TextureStroke(
                 carried = if (!loaded) u else if (s.pigment) Pigment.mix(carried, u, take) else lerpRgb(carried, u, take)
                 loaded = true
                 paint.colorFilter = PorterDuffColorFilter(carried, PorterDuff.Mode.SRC_IN)
+            } else if (pal.particles && card != null) {
+                // 🎮 every speck its own colour, on the card: the speckle read by the picture's pixel
+                if (!specked) { card.speckle(pal.speckTile()); specked = true }
+                card.dab(bmp, cx, cy, w * k, h * k, deg, 0xFFFFFF, paint.alpha / 255f)
+                return@walk
             } else if (pal.particles) {
                 // every speck of the tip its own colour, fixed to the picture
                 paint.colorFilter = null
                 drawSpeckled(canvas, bmp, cx, cy, w * k, h * k, deg, paint, speck ?: pal.speckShader(1f).also { speck = it })
+                return@walk
+            }
+            if (card != null) {
+                if (blender) cardColour = carried else if (pal.perDab) cardColour = pal.next()
+                card.dab(bmp, cx, cy, w * k, h * k, deg, cardColour, paint.alpha / 255f)
                 return@walk
             }
             if (pal.perDab) paint.colorFilter = pal.nextFilter()
@@ -461,14 +558,18 @@ private class BlendStroke(
     private val doc: PaintDoc,
     private val layer: PaintLayer,
     private val s: BrushSettings,
-    makeEngine: (PaintLayer) -> Stroke,
+    makeEngine: (PaintLayer, CardSink?) -> Stroke,
 ) : Stroke {
-    private val tiles = DragTiles(doc, layer, disp = false)
-    private val backdrop = tiles.work        // under the stroke: the layers below, the layer's paint over them
-    private val original = tiles.own         // the layer's pixels before the stroke
+    // 🎮 on the card (gl/GlBlend): the buffer, what is under it and the mixing are textures there;
+    // the brush's engine lays into the buffer through the sink (Watercolor: its wash, GlWash)
+    private val card: CardSink? =
+        if (cardFor(doc, layer)) doc.card?.blend(doc, layer, s.blend.ordinal) else null
+    private val tiles by lazy { DragTiles(doc, layer, disp = false) }
+    private val backdrop by lazy { tiles.work }        // under the stroke: the layers below, the layer's paint over them
+    private val original by lazy { tiles.own }         // the layer's pixels before the stroke
     private val W = doc.width
-    private val buffer = StrokeBuffer.get(doc.width, doc.height)
-    private val engine = makeEngine(PaintLayer("stroke", buffer))
+    private val buffer by lazy { StrokeBuffer.get(doc.width, doc.height) }
+    private val engine = if (card != null) makeEngine(layer, card) else makeEngine(PaintLayer("stroke", buffer), null)
     private var lastX = Float.NaN
     private var lastY = 0f
     private var px = IntArray(0)
@@ -478,6 +579,7 @@ private class BlendStroke(
 
     override fun moveTo(x: Float, y: Float, pressure: Float) {
         engine.moveTo(x, y, pressure)
+        if (card != null) return
         val m = s.reach() * 1.3f + 4f
         val x0 = ((if (lastX.isNaN()) x else min(x, lastX)) - m).toInt().coerceIn(0, doc.width - 1)
         val y0 = ((if (lastX.isNaN()) y else min(y, lastY)) - m).toInt().coerceIn(0, doc.height - 1)
@@ -489,6 +591,7 @@ private class BlendStroke(
 
     override fun flush() {
         engine.flush()
+        if (card != null) { card.flush(); doc.touched(); return }
         if (px1 < px0) return
         tiles.ensure(px0, py0, px1, py1)
         composite(px0, py0, px1 - px0 + 1, py1 - py0 + 1)
@@ -497,6 +600,7 @@ private class BlendStroke(
     }
 
     override fun end() {
+        if (card != null) { engine.end(); card.end(); doc.touched(); return }
         flush()
         engine.end()
     }
@@ -656,16 +760,22 @@ private object SoftDab {
 private class RoundStroke(
     private val doc: PaintDoc, layer: PaintLayer, private val s: BrushSettings, private val pal: JitterPalette, erase: Boolean,
     private val res: Reservoir? = null,
+    private val card: CardSink? = null,
 ) : Stroke {
     private val canvas = Canvas(layer.bitmap)
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply {
         colorFilter = pal.nextFilter()
         if (erase) xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
     }
+    private var cardColour = pal.stroke
+    private var specked = false
+    override fun flush() { card?.flush() }
+    override fun end() { card?.end() }
     private val jit = DabJitter(s)
     private var speck: android.graphics.BitmapShader? = null
     private val spacer = Spacer { max(0.5f, s.size * s.spacing * 0.85f) }
     private val rect = RectF()
+    private val plougher = card?.takeIf { it.ploughs }?.let { Plougher(it, s.move) }     // ⛰ (see Plougher)
 
     override fun moveTo(x: Float, y: Float, pressure: Float) {
         val r = s.size * 0.5f * (0.5f + 0.5f * pressure)
@@ -675,11 +785,22 @@ private class RoundStroke(
         val op = s.opacity * (res?.factor(x, y, 2 * r, s.opacity) ?: 1f)       // 🎨 paint load
         paint.alpha = (255 * (1f - Math.pow((1f - op).toDouble(), flowExp).toFloat())).roundToInt().coerceIn(1, 255)
         spacer.walk(x, y) { dx, dy ->
+            plougher?.at(dx, dy, 0f, 2 * r, 2 * r, Plougher.disc, r)
             val rr = r * jit.size()
             val cx = dx + jit.offX(2 * r); val cy = dy + jit.offY
+            if (pal.particles && card != null) {
+                if (!specked) { card.speckle(pal.speckTile()); specked = true }
+                card.dab(SoftDab.bitmap, cx, cy, 2 * rr, 2 * rr, 0f, 0xFFFFFF, paint.alpha / 255f)
+                return@walk
+            }
             if (pal.particles) {
                 paint.colorFilter = null
                 drawSpeckled(canvas, SoftDab.bitmap, cx, cy, 2 * rr, 2 * rr, 0f, paint, speck ?: pal.speckShader(1f).also { speck = it })
+                return@walk
+            }
+            if (card != null) {
+                if (pal.perDab) cardColour = pal.next()
+                card.dab(SoftDab.bitmap, cx, cy, 2 * rr, 2 * rr, 0f, cardColour, paint.alpha / 255f)
                 return@walk
             }
             if (pal.perDab) paint.colorFilter = pal.nextFilter()
@@ -725,6 +846,8 @@ private class DabJitter(private val s: BrushSettings) {
     private val rng = Random(System.nanoTime())
     /** The next dab's size, a share of the full size. */
     fun size(): Float = if (s.sizeJitter <= 0f) 1f else 1f - s.sizeJitter * rng.nextFloat()
+    /** The next dab's turn off the stroke's way, degrees (the desktop's Angle ±). */
+    fun angle(): Float = if (s.angleJitter <= 0f) 0f else (rng.nextFloat() * 2f - 1f) * s.angleJitter
     /** The dab thrown off the stroke, up to Scatter of [size]: offX, then offY (same throw). */
     fun offX(size: Float): Float {
         if (s.scatter <= 0f) { offY = 0f; return 0f }
@@ -747,7 +870,10 @@ private class DabJitter(private val s: BrushSettings) {
  */
 private class SprayStroke(
     private val doc: PaintDoc, layer: PaintLayer, private val s: BrushSettings, private val pal: JitterPalette, erase: Boolean,
+    private val card: CardSink? = null,
 ) : Stroke {
+    override fun flush() { card?.flush() }
+    override fun end() { card?.end() }
     private val canvas = Canvas(layer.bitmap)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -783,7 +909,9 @@ private class SprayStroke(
             val alpha = (s.opacity * (150 + rng.nextInt(106))).roundToInt().coerceIn(1, 255)
             if (pal.perDab) rgb = pal.next()
             paint.color = (alpha shl 24) or rgb
-            canvas.drawCircle(cx + ux * big, cy + uy * big, rad, paint)
+            val sx = cx + ux * big; val sy = cy + uy * big
+            // (🎮 a speck: a hair of no length - its round ends alone)
+            if (card != null) card.line(sx, sy, sx, sy, 2f * rad, paint.color) else canvas.drawCircle(sx, sy, rad, paint)
         }
     }
 }
@@ -805,14 +933,49 @@ private class BristleStroke(
     // hair by hair as a dry blender brush does, not blurred
     private val blender: Boolean = false,
     private val res: Reservoir? = null,
+    private val card: CardSink? = null,
 ) : Stroke {
-    private val n = s.hairs.coerceIn(4, 200)
+    override fun flush() { card?.flush() }
+    override fun end() { card?.end() }
+    // 🛢 Oil: the hair brush with oil's hairs (brushes._oil_tip: 120, soft, 40 ‰, uneven by Streaks, Flat)
+    private val oil = s.tip == BrushTip.OIL && !blender
+    // 🟧 Flat brush (brushes._flat_tip): 160 fat hairs side by side in a rectangle, hardly ragged, hard-edged
+    private val flatTip = s.tip == BrushTip.FLAT && !blender
+    private val n = (if (flatTip) 160 else if (oil) 120 else s.hairs).coerceIn(4, 200)
+    private val wetNow = if (flatTip) s.flatWet else if (oil) s.oilWet else s.wet
+    private val dryAmt = if (flatTip) s.flatDry else s.dry
     private val u = FloatArray(n); private val v = FloatArray(n)
     private val thick = FloatArray(n); private val strength = FloatArray(n)
     private val contact = FloatArray(n); private val start = FloatArray(n)
     private val dry = FloatArray(n); private val lag = FloatArray(n)
     private val wet = FloatArray(n)
     private val dryFloor: Float
+    // Dry (the desktop's Oil Dry, brushes.BristleStroke "starve"): the gaps are the brush's own.
+    // Hairs thinner and uneven (clumps among single ones), starved in cells much longer than
+    // wide - across the brush, along the stroke -, each hair skipping in short dashes of its
+    // own, and every stroke reading the noise from its own place: no two alike, and a second
+    // pass fills in. A brush run out of paint (Paint load) is drier still.
+    private val dryOn = dryAmt > 0f && !blender
+    private val bareTable = if (dryOn) FloatArray(64 * 64) else FloatArray(0)
+    private val bareOwn = FloatArray(if (dryOn) n else 0)
+    private var bareA = 0f; private var bareB = 0f
+    private var bareK1 = 1f; private var bareK2 = 1f; private var bareK3 = 0.5f
+    private var stampNo = 0
+
+    // ⛰ the push (an impasto layer, Move, on the card): the hairs' swatch at each pressure step
+    private val plougher = card?.takeIf { it.ploughs }?.let { Plougher(it, s.move) }
+    private val feet: Array<Bitmap> by lazy {
+        Plougher.bristles(u, v, contact, 0.5f * (thick.maxOrNull() ?: 0.02f) * 1.4f)
+    }
+    /** How far across the hairs that touch at each pressure step reach, a share of the spread. */
+    private val halfAcross: FloatArray by lazy {
+        FloatArray(9) { b ->
+            val p = b / 8f
+            var m = 0f
+            for (i in 0 until n) if (contact[i] - 0.035f <= p) m = max(m, kotlin.math.abs(u[i]))
+            (if (m > 0f) m else 0.15f) + 0.5f * (thick.maxOrNull() ?: 0.02f)
+        }
+    }
 
     private val posX = FloatArray(n); private val posY = FloatArray(n)
     private var placed = false
@@ -822,6 +985,11 @@ private class BristleStroke(
 
     // each hair's own colour (jittered per hair, or the stroke's colour for all)
     private val hairColour = IntArray(n) { pal.next() }
+    // 🖌 Colour jitter "every speck": fine streaks inside every hair too, a pixel each (on the
+    // card - as the desktop's; the CPU's hairs keep one colour a hair). Not for the blender (Mix:
+    // no paint of its own) or an eraser.
+    private val fineStreaks = card != null && pal.particles && !blender && !erase
+    init { if (fineStreaks) card!!.streaks(pal.speckTile(), pal.mean) }
     private val baseR = IntArray(n) { (hairColour[it] shr 16) and 255 }
     private val baseG = IntArray(n) { (hairColour[it] shr 8) and 255 }
     private val baseB = IntArray(n) { hairColour[it] and 255 }
@@ -838,7 +1006,10 @@ private class BristleStroke(
     private val spacer = Spacer { max(1f, s.size * 0.06f) }
 
     init {
-        val vary = 0.5f; val ragged = 0.4f; val flat = 0.35f
+        val vary = if (flatTip) 0.04f + 0.6f * s.flatStreaks else if (oil) 0.10f + 0.5f * s.oilStreaks else 0.5f
+        val ragged = if (flatTip) 0.05f else if (oil) 0.15f else 0.4f
+        val flat = if (flatTip) 0.97f else if (oil) s.oilFlat.coerceIn(0f, 0.97f) else 0.35f
+        val hairW = if (oil || flatTip) 0.04f else s.hairWidth
         val rng = Random(7919 + 17)
         val golden = (PI * (3.0 - sqrt(5.0))).toFloat()
         for (i in 0 until n) {
@@ -847,17 +1018,49 @@ private class BristleStroke(
             val turn = (i + 0.5f) * golden + vary * 0.6f * (rng.nextFloat() - 0.5f)
             u[i] = 0.5f * rad * cos(turn)
             v[i] = 0.5f * rad * sin(turn) * (1f - flat)
-            val reach = min(1f, hypot(u[i], v[i] / max(1e-3f, 1f - flat)) * 2f)
-            thick[i] = s.hairWidth * (1f + vary * 0.9f * (rng.nextFloat() - 0.5f))
+            if (flatTip) {
+                // the hairs in a rectangle: evenly across the whole width, as thick as Thickness along it
+                u[i] = f - 0.5f + (rng.nextFloat() - 0.5f) * vary / n
+                v[i] = (rng.nextFloat() - 0.5f) * s.flatWidth.coerceIn(0.05f, 1f)
+            }
+            val reach = if (flatTip) min(1f, kotlin.math.abs(u[i]) * 2f) else min(1f, hypot(u[i], v[i] / max(1e-3f, 1f - flat)) * 2f)
+            thick[i] = hairW * (1f + vary * 0.9f * (rng.nextFloat() - 0.5f))
             strength[i] = 1f - vary * 0.5f * rng.nextFloat()
-            contact[i] = (0.03f + 0.72f * Math.pow(reach.toDouble(), 1.4).toFloat() + ragged * 0.25f * (rng.nextFloat() - 0.4f)).coerceIn(0f, 0.95f)
+            // (🟧 a flat brush: its whole width down at a moderate press)
+            contact[i] = ((0.03f + 0.72f * Math.pow(reach.toDouble(), 1.4).toFloat()) * (if (flatTip) 0.45f else 1f) +
+                ragged * 0.25f * (rng.nextFloat() - 0.4f)).coerceIn(0f, 0.95f)
             start[i] = ragged * 0.6f * rng.nextFloat()
             dry[i] = (10f + 45f * rng.nextFloat()) * (1.7f - ragged)
             lag[i] = 0.35f + 0.45f * rng.nextFloat()
-            wet[i] = (if (blender) 0.15f + 0.85f * s.wet else s.wet) * (0.45f + 0.55f * rng.nextFloat())
+            wet[i] = (if (blender) 0.15f + 0.85f * s.wet else wetNow) * (0.45f + 0.55f * rng.nextFloat())
         }
         dryFloor = 1f - 0.85f * ragged
+        if (dryOn) {
+            // (after the hairs: the same brush as without Dry, only starved)
+            for (i in bareTable.indices) bareTable[i] = rng.nextFloat()
+            for (i in 0 until n) {
+                bareOwn[i] = rng.nextFloat() * 64f
+                val r = rng.nextFloat()
+                // (uneven only: the phone's hairs are thin lines already - thinned as the
+                // desktop's packed ones are, nothing was left of the stroke)
+                thick[i] *= (1f - 0.3f * dryAmt) * (1f + dryAmt * (1.4f * r * r * r - 0.2f))
+            }
+        }
     }
+
+    /** The starve noise at ([x], [y]) cells: 0..1, smooth, wrapping. */
+    private fun bare(x: Float, y: Float): Float {
+        val x0 = kotlin.math.floor(x); val y0 = kotlin.math.floor(y)
+        var fx = x - x0; var fy = y - y0
+        fx = fx * fx * (3f - 2f * fx); fy = fy * fy * (3f - 2f * fy)
+        val xi = x0.toInt() and 63; val yi = y0.toInt() and 63
+        val xj = (xi + 1) and 63; val yj = (yi + 1) and 63
+        val t = bareTable
+        return (t[yi * 64 + xi] * (1f - fx) + t[yi * 64 + xj] * fx) * (1f - fy) +
+            (t[yj * 64 + xi] * (1f - fx) + t[yj * 64 + xj] * fx) * fy
+    }
+
+    private fun frac(v: Float): Float { val a = kotlin.math.abs(v); return a - kotlin.math.floor(a) }
 
     private fun smooth(e0: Float, e1: Float, x: Float): Float {
         val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
@@ -893,7 +1096,22 @@ private class BristleStroke(
         val fx = ay; val fy = -ax                  // along it
         val spread = size * (0.42f + 0.58f * pressure.coerceIn(0f, 1f))
         val loaded = if (blender) 1f else res?.factor(x, y, size, s.opacity) ?: 1f      // 🎨 paint load
+        plougher?.let { pl ->
+            // ⛰ the paint under it pushed by its hairs that touch now (their swatch, see Plougher)
+            val b = (pressure.coerceIn(0f, 1f) * 8f).roundToInt()
+            val span = Plougher.SPAN * spread
+            pl.at(x, y, ang, span, span, feet[b], spread * halfAcross[b])
+        }
 
+        stampNo++
+        if (!placed && dryOn) {
+            // every stroke its own places, and its own kind: how broad and long the bare
+            // streaks are and how much of the brush is bare
+            bareA = frac(sin(x * 12.9898f + y * 78.233f) * 43758.547f) * 64f
+            bareB = frac(sin(x * 39.3468f + y * 11.135f) * 24634.635f) * 64f
+            bareK1 = 0.6f + 0.9f * bareA / 64f; bareK2 = 0.5f + 1.1f * bareB / 64f
+            bareK3 = ((bareA * 7f + bareB * 3f) % 64f) / 64f
+        }
         if (!placed) {
             for (i in 0 until n) {
                 posX[i] = x + (ax * u[i] + fx * v[i]) * spread
@@ -912,7 +1130,7 @@ private class BristleStroke(
         }
         // Wet: what is under each hair where it comes to - all of them read before any is
         // drawn (a hair does not pick up what its neighbour laid in this same step)
-        val under: IntArray? = if (s.wet > 0f || blender) {
+        val under: IntArray? = if (wetNow > 0f || blender) {
             val at = sampleUnder()
             IntArray(n) { i ->
                 val tx = x + (ax * u[i] + fx * v[i]) * spread
@@ -933,6 +1151,22 @@ private class BristleStroke(
             val started = smooth(st, st + 0.15f * size, travel)
             val ink = max(dryFloor, 1f - ((travel - dry[i] * size) / (3f * size)).coerceIn(0f, 1f))
             var alpha = ((if (blender) s.strength else s.opacity) * strength[i] * touch * started * ink * loaded).coerceIn(0f, 1f)
+            if (dryOn && alpha > 0f) {
+                val way = travel / size + bareB
+                val across = u[i] + 0.5f
+                var b = 0.34f * bare(across * 9f * bareK1 + bareA, way * 0.8f * bareK2) +
+                    0.30f * bare(across * 31f * bareK2 + bareA, way * 2.6f * bareK1) +
+                    0.36f * bare(kotlin.math.floor(bareOwn[i] * 7f), way * 5f + bareOwn[i]) + 0.16f * (bareK3 - 0.5f)
+                b = smooth(0.40f, 0.62f, b)
+                alpha *= 1f - 0.95f * min(1f, 1.5f * dryAmt) * b
+                // ... and broken finely: the less paint a hair still has here (against the
+                // stroke's own strength), the more of its steps skip - specks, not a tint
+                val rel = (alpha / max(0.02f, s.opacity)).coerceIn(0f, 1f)
+                // (half as often as the desktop's specks: a step here is a dash 6 % of the brush long)
+                val need = 0.5f * (dryAmt * (0.95f - 0.80f * rel) - 0.05f)
+                if (need > 0f && frac(sin(i * 12.9898f + stampNo * 78.233f + bareA) * 43758.547f) < need) continue
+                alpha = (s.opacity * Math.pow(rel.toDouble(), 1.0 - 0.85 * dryAmt).toFloat()).coerceIn(0f, 1f)
+            }
             var width = thick[i] * size
             if (width < 0.8f) { alpha *= width / 0.8f; width = 0.8f }   // thinner than a pixel: fainter
             if (alpha <= 0.004f) continue
@@ -942,9 +1176,15 @@ private class BristleStroke(
                 val c = under[i]
                 // (💧 only wet paint is taken up)
                 val kk = (1f - exp(-wet[i] * step / (0.5f * size))) * doc.wet.wet(nx.roundToInt(), ny.roundToInt())
-                carryR[i] += (((c shr 16) and 255) - carryR[i]) * kk
-                carryG[i] += (((c shr 8) and 255) - carryG[i]) * kk
-                carryB[i] += ((c and 255) - carryB[i]) * kk
+                if (blender && s.pigment) {
+                    // 🌀 like paint: a hair with blue on it taking up yellow goes green, not grey
+                    val m = Pigment.mix(carried(i), c, kk)
+                    carryR[i] = ((m shr 16) and 255).toFloat(); carryG[i] = ((m shr 8) and 255).toFloat(); carryB[i] = (m and 255).toFloat()
+                } else {
+                    carryR[i] += (((c shr 16) and 255) - carryR[i]) * kk
+                    carryG[i] += (((c shr 8) and 255) - carryG[i]) * kk
+                    carryB[i] += ((c and 255) - carryB[i]) * kk
+                }
                 val reload = if (blender) 0f else (1f - wet[i]) * (1f - exp(-step / (0.8f * size)))
                 carryR[i] += (baseR[i] - carryR[i]) * reload
                 carryG[i] += (baseG[i] - carryG[i]) * reload
@@ -955,9 +1195,28 @@ private class BristleStroke(
                 (carryR[i].roundToInt().coerceIn(0, 255) shl 16) or
                 (carryG[i].roundToInt().coerceIn(0, 255) shl 8) or
                 carryB[i].roundToInt().coerceIn(0, 255)
-            canvas.drawLine(px, py, nx, ny, paint)
+            if (blender && s.pigment && under != null) {
+                // 🌀 ... and worked into the paint under it like paint: the hair is laid over it at
+                // its alpha (mixing like light), so its colour is the one that, laid so, gives the
+                // paint mix of the two. (Laid as it carried it, blue over yellow read grey.)
+                val cu = under[i]
+                val p = Pigment.mix(cu, carried(i), alpha)
+                fun ch(sh: Int): Int {
+                    val u = (cu shr sh) and 255
+                    return (u + (((p shr sh) and 255) - u) / alpha).roundToInt().coerceIn(0, 255)
+                }
+                paint.color = ((alpha * 255).roundToInt() shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+            }
+            if (card != null) {
+                if (fineStreaks) card.lineFine(px, py, nx, ny, width, paint.color, i)
+                else card.line(px, py, nx, ny, width, paint.color)
+            } else canvas.drawLine(px, py, nx, ny, paint)
         }
     }
+
+    /** Hair [i]'s carried colour (opaque ARGB). */
+    private fun carried(i: Int): Int = (0xFF shl 24) or (carryR[i].roundToInt().coerceIn(0, 255) shl 16) or
+        (carryG[i].roundToInt().coerceIn(0, 255) shl 8) or carryB[i].roundToInt().coerceIn(0, 255)
 
     /** What is under the brush now (the picture and the layers), for the wet hairs. */
     private fun sampleUnder(): (Float, Float) -> Int {
@@ -1001,7 +1260,9 @@ private class SmudgeStroke(
     private val doc: PaintDoc, layer: PaintLayer, private val s: BrushSettings, private val blend: Boolean,
 ) : Stroke {
     // a library tip as its shape (ShapeTip), turned with the stroke - else its own soft round one
-    private val shapeTip = ShapeTip.of(s)
+    // (🌀 Texture mix: its texture tip)
+    private val shapeTip = ShapeTip.of(s) ?: if (blend && s.tip == BrushTip.TEXTURE)
+        s.texture?.let { TipLibrary.load(java.io.File(it)) }?.let { ShapeTip(it, s.size) } else null
     private val heading = Heading()
     private var maskTurn = -1
     // (the patch arrays grow with r²: ~14 MB at 300)
@@ -1037,7 +1298,24 @@ private class SmudgeStroke(
     private val blurR = IntArray(d * d); private val blurG = IntArray(d * d); private val blurB = IntArray(d * d)
     private val rowR = IntArray(d * d); private val rowG = IntArray(d * d); private val rowB = IntArray(d * d)
 
+    // 🎮 on the card (gl/GlSmudge): its own round brush, or a library tip as its shape
+    private val card: CardSmudge? =
+        if (cardFor(doc, layer)) doc.card?.smudge(doc, layer, r, blend, s.pigment, s.strength,
+            shapeTip?.bitmap, shapeTip?.w ?: 0f, shapeTip?.h ?: 0f) else null
+    override fun flush() { card?.flush() }
+    override fun end() { card?.end() }
+
     override fun moveTo(x: Float, y: Float, pressure: Float) {
+        if (card != null) {
+            spacer.walk(x, y) { cx, cy ->
+                heading.update(cx, cy)
+                // (a shape tip turns in the steps the CPU's mask is made again at)
+                val (hc, hs) = if (shapeTip != null) heading.angleOf(heading.bucket(TURNS), TURNS) else (1f to 0f)
+                card.dab(cx.roundToInt(), cy.roundToInt(), s.strength * pressure.coerceIn(0.3f, 1f), hc, hs)
+            }
+            doc.touched()
+            return
+        }
         val fx = if (segX.isNaN()) x else segX; val fy = if (segX.isNaN()) y else segY
         val m = r + 3f
         tiles.ensure((min(fx, x) - m).toInt(), (min(fy, y) - m).toInt(), (max(fx, x) + m).toInt(), (max(fy, y) + m).toInt())
@@ -1192,6 +1470,37 @@ private fun lerpRgb(a: Int, b: Int, t: Float): Int {
  * 💧 Where a painting stroke goes, wet from now (drying on): its way, the brush's reach round
  * it. 💦 On a wet canvas the stroke then bleeds into it when the finger lifts (see Bleed).
  */
+/**
+ * Water alone (the desktop's Water mode, here by the phone's means): it lays no paint. Where it
+ * passes the paint is wet again (the drying clock: Smudge, Mix and wet hairs move it once more)
+ * and, when the finger lifts, runs: its edges soften and its colours flow into each other
+ * (Bleed.soften) - how much by its Wetness (the Strength knob). Only under the water; the
+ * active layer's. (The wet canvas's halo, lifted to carry a thin stroke's colour out, flooded
+ * everything between the strokes when laid over paint that is already there.)
+ */
+private class WaterBrush(private val doc: PaintDoc, private val s: BrushSettings) : Stroke {
+    private val r = s.reach() * 0.5f
+    private var x0 = Float.MAX_VALUE; private var y0 = Float.MAX_VALUE
+    private var x1 = -Float.MAX_VALUE; private var y1 = -Float.MAX_VALUE
+    private var path = FloatArray(256)
+    private var pathN = 0
+    override fun moveTo(x: Float, y: Float, pressure: Float) {
+        doc.wet.record(x, y, r)
+        x0 = min(x0, x - r); y0 = min(y0, y - r); x1 = max(x1, x + r); y1 = max(y1, y + r)
+        if (2 * pathN + 2 > path.size) path = path.copyOf(path.size * 2)
+        path[2 * pathN] = x; path[2 * pathN + 1] = y; pathN++
+    }
+    override fun end() {
+        if (x1 < x0) return
+        doc.activeLayer?.let { l ->
+            // (🎮 on the card where it shows the painting - gl/GlWater -, else here)
+            val onCard = cardFor(doc, l) && doc.card?.soften(doc, l, path, pathN, r, s.size, s.strength) == true
+            if (!onCard) Bleed.soften(l, x0, y0, x1, y1, s.size, path, pathN, r, s.strength)
+            doc.touched()
+        }
+    }
+}
+
 private class WetRecord(private val inner: Stroke, private val doc: PaintDoc, private val s: BrushSettings) : Stroke {
     private val r = s.reach() * 0.55f
     private var x0 = Float.MAX_VALUE; private var y0 = Float.MAX_VALUE

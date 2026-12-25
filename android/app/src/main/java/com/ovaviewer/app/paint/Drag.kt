@@ -134,12 +134,14 @@ internal class Dirty(private val doc: PaintDoc, private val layer: PaintLayer, p
  * stands out. Edge: how much it must stand out. Strength: how much of the smear shows.
  */
 internal class SmearStroke(private val doc: PaintDoc, layer: PaintLayer, private val s: BrushSettings) : Stroke {
-    private val tiles = DragTiles(doc, layer, disp = false)
-    private val w = tiles.w
-    private val h = tiles.h
-    private val work = tiles.work                                          // what the hairs see (smeared as they go)
-    private val own = tiles.own
-    private val dirty = Dirty(doc, layer, tiles)
+    // (the CPU's own arrays: made only when the card does not do it)
+    private val tiles by lazy { DragTiles(doc, layer, disp = false) }
+    private val w = doc.width
+    private val h = doc.height
+    private val work by lazy { tiles.work }                                // what the hairs see (smeared as they go)
+    private val own by lazy { tiles.own }
+    private val dirty by lazy { Dirty(doc, layer, tiles) }
+    private val cardLayer = layer
 
     private val carry = 4f + 400f * s.smearDrag * s.smearDrag              // how far a grabbed load lasts
     private val pull = max(1f, 120f * s.smearDrag.pow(1.5f))               // how far the passed colour is dragged
@@ -168,8 +170,21 @@ internal class SmearStroke(private val doc: PaintDoc, layer: PaintLayer, private
     private var segX = Float.NaN; private var segY = 0f
     private var dirX = 0f; private var dirY = 0f
     private val spacer = Spacer { 0.8f }
+    // 🎮 On the card (gl/GlSmear) it is the same smear - and slower: the hairs go on under a pixel
+    // at a time, each step reading what the one before laid, so a touch event is ~140 small draws.
+    // On the phone (SM-A576B, 200 px): 12.8 ms an event handing them over and ~4.7 ms of the card's
+    // own time, against 8 ms here; the pen-up 141 ms against under one. So it stays here.
+    private val card: CardSmear? =
+        if (SMEAR_ON_CARD && cardFor(doc, cardLayer)) doc.card?.smear(doc, cardLayer, n, rim, edge, grab) else null
+    override fun flush() { card?.flush() }
+    override fun end() { card?.end() }
 
     override fun moveTo(x: Float, y: Float, pressure: Float) {
+        if (card != null) {
+            spacer.walk(x, y) { px, py -> step(px, py, pressure) }
+            doc.touched()
+            return
+        }
         // the tiles this stretch reaches, read in once
         val fx = if (segX.isNaN()) x else segX; val fy = if (segX.isNaN()) y else segY
         val m = radius + 3f
@@ -196,6 +211,7 @@ internal class SmearStroke(private val doc: PaintDoc, layer: PaintLayer, private
         val kPull = 1f - exp(-d / pull)
         val decay = exp(-d / carry)
         val str = s.strength * pressure.coerceIn(0.4f, 1f)
+        if (card != null) { card.step(x, y, nx, ny, kA, kPull, decay, str); return }
         var bx0 = Int.MAX_VALUE; var by0 = Int.MAX_VALUE; var bx1 = -1; var by1 = -1
         for (i in 0 until n) {
             if (rim[i] <= 0.004f) continue      // (a gap in a shape tip: that hair does not touch)
@@ -243,6 +259,9 @@ internal class SmearStroke(private val doc: PaintDoc, layer: PaintLayer, private
         if (bx1 >= 0) dirty.addBox(bx0, by0, bx1, by1)
     }
 }
+
+/** Smear laid on the graphics card (see SmearStroke.card: measured slower there - off). */
+internal const val SMEAR_ON_CARD = false
 
 /**
  * 🧊 Push: liquify, as a forward-warp tool does it. The paint under the tip goes along with
@@ -304,6 +323,12 @@ internal class PushStroke(private val doc: PaintDoc, layer: PaintLayer, private 
         }
     }
 
+    // 🎮 on the card (gl/GlPush) with the round brush - a library tip as its shape: as before
+    private val card: CardPush? =
+        if (cardFor(doc, layer)) doc.card?.push(doc, layer, r, s.ice, shapeTip?.bitmap, shapeTip?.w ?: 0f, shapeTip?.h ?: 0f) else null
+    override fun flush() { card?.flush() }
+    override fun end() { card?.end() }
+
     override fun moveTo(x: Float, y: Float, pressure: Float) {
         if (lastX.isNaN()) { lastX = x; lastY = y; return }
         val stepLen = max(2f, s.size * 0.06f)
@@ -311,6 +336,18 @@ internal class PushStroke(private val doc: PaintDoc, layer: PaintLayer, private 
         val d = hypot(dx, dy)
         if (d < stepLen) return
         val steps = (d / stepLen).toInt().coerceAtLeast(1)
+        if (card != null) {
+            val str = s.strength * pressure.coerceIn(0.4f, 1f)
+            for (k in 1..steps) {
+                val px = lastX + dx * k / steps; val py = lastY + dy * k / steps
+                heading.update(px, py)
+                val (hc, hs) = if (shapeTip != null) heading.angleOf(heading.bucket(TURNS), TURNS) else (1f to 0f)
+                card.step(px, py, dx / steps, dy / steps, str, hc, hs)
+            }
+            lastX = x; lastY = y
+            doc.touched()
+            return
+        }
         val m = r + stepLen + 3f
         tiles.ensure((min(lastX, x) - m).toInt(), (min(lastY, y) - m).toInt(), (max(lastX, x) + m).toInt(), (max(lastY, y) + m).toInt())
         for (k in 1..steps) {
@@ -390,7 +427,7 @@ internal class PushStroke(private val doc: PaintDoc, layer: PaintLayer, private 
 }
 
 /** Push's Ice: each pixel's own lag, 0..1, in small clumps (value noise on 2 px cells), as a 64 px tile. */
-private object LagTile {
+internal object LagTile {
     val values: FloatArray by lazy {
         val out = FloatArray(64 * 64)
         fun hash(x: Int, y: Int): Float {

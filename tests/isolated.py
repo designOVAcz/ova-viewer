@@ -34,6 +34,17 @@ def run(tag, body):
             while time.perf_counter() - t < s:
                 app.processEvents()
                 time.sleep(0.005)
+        # no dialog may come up on the screen (a test's "save the project?" once did):
+        # every question answered No, every file dialog cancelled
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        v._project_may_close = lambda *a, **k: True
+        QMessageBox.exec = lambda *a, **k: int(QMessageBox.No)
+        QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.No)
+        for name in ('warning', 'information', 'critical'):
+            setattr(QMessageBox, name, staticmethod(lambda *a, **k: QMessageBox.Ok))
+        for name in ('getOpenFileName', 'getSaveFileName'):
+            setattr(QFileDialog, name, staticmethod(lambda *a, **k: ('', '')))
+        QFileDialog.getExistingDirectory = staticmethod(lambda *a, **k: '')
         try:
             pump(0.8)
             v.showNormal()

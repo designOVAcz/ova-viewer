@@ -18,6 +18,18 @@ class Prefs(context: Context) {
             ?: emptyList()
         set(v) = p.edit().putString("folders", v.joinToString("\n")).apply()
 
+    /** Folders opened lately, the newest first (the start screen's Recent; their access is kept). */
+    var recentFolders: List<Uri>
+        get() = p.getString("recentFolders", null)?.split('\n')?.filter { it.isNotBlank() }?.map(Uri::parse) ?: emptyList()
+        set(v) = p.edit().putString("recentFolders", v.joinToString("\n")).apply()
+
+    /** 💼 Projects opened or saved lately, the newest first: where each is, and its name. */
+    var recentProjects: List<Pair<Uri, String>>
+        get() = p.getString("recentProjects", null)?.split('\n')?.filter { it.isNotBlank() }?.map {
+            Uri.parse(it.substringBefore('\t')) to it.substringAfter('\t', "project.ova")
+        } ?: emptyList()
+        set(v) = p.edit().putString("recentProjects", v.joinToString("\n") { "${it.first}\t${it.second.replace('\t', ' ').replace('\n', ' ')}" }).apply()
+
     var order: Order
         get() = runCatching { Order.valueOf(p.getString("order", null)!!) }.getOrDefault(Order.RANDOM)
         set(v) = p.edit().putString("order", v.name).apply()
@@ -50,6 +62,16 @@ class Prefs(context: Context) {
     var guideOpacity: Float
         get() = p.getFloat("guideOpacity", 0.85f)
         set(v) = p.edit().putFloat("guideOpacity", v).apply()
+
+    /** ▦ The guide lines' thickness, device px (1: a hairline). */
+    var guideWidth: Float
+        get() = p.getFloat("guideWidth", 1f)
+        set(v) = p.edit().putFloat("guideWidth", v).apply()
+
+    /** ▦ One colour for all the guide lines (ARGB), 0: each grid its own. */
+    var guideColour: Int
+        get() = p.getInt("guideColour", 0)
+        set(v) = p.edit().putInt("guideColour", v).apply()
 
     var lutFolder: Uri?
         get() = p.getString("lutFolder", null)?.let(Uri::parse)

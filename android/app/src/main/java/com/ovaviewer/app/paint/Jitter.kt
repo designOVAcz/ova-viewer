@@ -92,6 +92,13 @@ class JitterPalette(colour: Int, s: BrushSettings, private val rng: Random = Ran
     val perDab = (s.jitterEach == JitterEach.DAB || s.jitterEach == JitterEach.PARTICLE) && colours.size > 1
     val particles = s.jitterEach == JitterEach.PARTICLE && colours.size > 1
     val stroke: Int get() = colours[strokeIndex]
+    /** The palette's mean colour (0xRRGGBB): fine streaks are each colour's difference from it. */
+    val mean: Int = run {
+        var r = 0; var g = 0; var b = 0
+        for (c in colours) { r += (c shr 16) and 255; g += (c shr 8) and 255; b += c and 255 }
+        val n = colours.size
+        ((r + n / 2) / n shl 16) or ((g + n / 2) / n shl 8) or ((b + n / 2) / n)
+    }
     private val filters = arrayOfNulls<PorterDuffColorFilter>(colours.size)
 
     private fun u() = rng.nextFloat() * 2f - 1f
@@ -109,16 +116,19 @@ class JitterPalette(colour: Int, s: BrushSettings, private val rng: Random = Ran
 
     private var speckTile: android.graphics.Bitmap? = null
 
+    /** The speckle itself: 256 x 256 of the palette's colours, repeated over the picture (the card reads it too). */
+    fun speckTile(): android.graphics.Bitmap = speckTile ?: android.graphics.Bitmap.createBitmap(
+        IntArray(TILE * TILE) { colours[rng.nextInt(colours.size)] or (0xFF shl 24) }, TILE, TILE,
+        android.graphics.Bitmap.Config.ARGB_8888,
+    ).also { speckTile = it }
+
     /**
      * The desktop's particles: a speckle of the palette's colours, one per [cell] px (1: every
      * pixel its own colour; bigger: blocks, for a shape's Each dab), repeated over the picture -
      * drawn through a tip's alpha (an ALPHA_8 bitmap takes the shader's colours) or a shape.
      */
     fun speckShader(cell: Float): android.graphics.BitmapShader {
-        val tile = speckTile ?: android.graphics.Bitmap.createBitmap(
-            IntArray(TILE * TILE) { colours[rng.nextInt(colours.size)] or (0xFF shl 24) }, TILE, TILE,
-            android.graphics.Bitmap.Config.ARGB_8888,
-        ).also { speckTile = it }
+        val tile = speckTile()
         return android.graphics.BitmapShader(tile, android.graphics.Shader.TileMode.REPEAT, android.graphics.Shader.TileMode.REPEAT).apply {
             if (cell != 1f) setLocalMatrix(android.graphics.Matrix().apply { setScale(cell, cell) })
         }

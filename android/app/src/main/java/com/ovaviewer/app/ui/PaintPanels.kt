@@ -85,6 +85,8 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tune
@@ -157,13 +159,13 @@ internal fun BrushPanel(vm: ViewerViewModel, onReset: () -> Unit) {
     Section("Brush")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         BrushTip.entries.forEach { t ->
-            FilterChip(selected = b.tip == t, onClick = { vm.brush = b.copy(tip = t); vm.paintTool = PaintTool.FREEHAND }, label = { Text(t.label) })
+            FilterChip(selected = b.tip == t, onClick = { vm.brush = vm.brushSwitched(b.copy(tip = t)); vm.paintTool = PaintTool.FREEHAND }, label = { Text(t.label) })
         }
     }
     Section("Mode")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         BrushMode.entries.forEach { m ->
-            FilterChip(selected = b.mode == m, onClick = { vm.brush = b.copy(mode = m); vm.paintTool = PaintTool.FREEHAND }, label = { Text(m.label) })
+            FilterChip(selected = b.mode == m, onClick = { vm.brush = vm.brushSwitched(b.copy(mode = m)); vm.paintTool = PaintTool.FREEHAND }, label = { Text(m.label) })
         }
     }
     if (b.mode == BrushMode.PAINT) {
@@ -175,7 +177,7 @@ internal fun BrushPanel(vm: ViewerViewModel, onReset: () -> Unit) {
         }
     }
     TypeSettings(vm)
-    val dabs = b.tip != BrushTip.BRISTLES && (b.mode == BrushMode.PAINT || b.mode == BrushMode.ERASE)
+    val dabs = !b.tip.bristles && (b.mode == BrushMode.PAINT || b.mode == BrushMode.ERASE)
     // the stroke itself, as the desktop's: Smoothing, Firmness, Spacing
     Section("Stroke")
     SliderRow("Smoothing", "${(b.smoothing * 100).roundToInt()} %", b.smoothing, 0f..1f) { vm.brush = b.copy(smoothing = it) }
@@ -187,6 +189,10 @@ internal fun BrushPanel(vm: ViewerViewModel, onReset: () -> Unit) {
         Section("Dabs")
         SliderRow("Size jitter", "${(b.sizeJitter * 100).roundToInt()} %", b.sizeJitter, 0f..1f) { vm.brush = b.copy(sizeJitter = it) }
         SliderRow("Scatter", "${(b.scatter * 100).roundToInt()} %", b.scatter, 0f..2f) { vm.brush = b.copy(scatter = it) }
+        if (b.tip == BrushTip.TEXTURE) {
+            // each stamp turned at random: no repeating pattern of the same picture
+            SliderRow("Angle jitter (±)", "${b.angleJitter.roundToInt()}°", b.angleJitter, 0f..180f) { vm.brush = b.copy(angleJitter = it) }
+        }
     }
     if (b.mode == BrushMode.PAINT || b.mode == BrushMode.FAN) {
         Section("Colour jitter")
@@ -196,7 +202,7 @@ internal fun BrushPanel(vm: ViewerViewModel, onReset: () -> Unit) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             JitterEach.entries.forEach { e ->
                 val label = if (e == JitterEach.DAB) when (b.tip) {
-                    BrushTip.BRISTLES -> "Each hair"
+                    BrushTip.BRISTLES, BrushTip.OIL, BrushTip.FLAT -> "Each hair"
                     BrushTip.SPRAY -> "Each speck"
                     else -> "Each dab"
                 } else e.label
@@ -230,10 +236,10 @@ internal fun BrushPanel(vm: ViewerViewModel, onReset: () -> Unit) {
 @Composable
 internal fun TypeSettings(vm: ViewerViewModel) {
     val b = vm.brush
-    val dabs = b.tip != BrushTip.BRISTLES && (b.mode == BrushMode.PAINT || b.mode == BrushMode.ERASE)
+    val dabs = !b.tip.bristles && (b.mode == BrushMode.PAINT || b.mode == BrushMode.ERASE)
     Spacer(Modifier.height(8.dp))
     if (b.mode.movesPaint) {
-        SliderRow(if (b.mode.worksPixels) "Amount" else "Strength", "${(b.strength * 100).roundToInt()} %", b.strength, 0.05f..1f) {
+        SliderRow(if (b.mode.worksPixels) "Amount" else if (b.mode == BrushMode.WATER) "Wetness" else "Strength", "${(b.strength * 100).roundToInt()} %", b.strength, 0.05f..1f) {
             vm.brush = b.copy(strength = it)
         }
         if (b.mode == BrushMode.NOISE) {
@@ -249,8 +255,17 @@ internal fun TypeSettings(vm: ViewerViewModel) {
         if (b.mode == BrushMode.DISTORT) {
             // ⚡ as the desktop's: whole-pixel, hard-edged moves - a glitch, not a liquify
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                // several at once (Particles and Stretch ...): a tap adds a kind or takes it out again; one stays
                 DistortKind.entries.forEach { k ->
-                    FilterChip(selected = b.distortKind == k, onClick = { vm.brush = b.copy(distortKind = k) }, label = { Text(k.label) })
+                    val on = b.distortKind == k || k in b.distortMore
+                    FilterChip(selected = on, onClick = {
+                        vm.brush = when {
+                            !on -> b.copy(distortMore = b.distortMore + k)
+                            k in b.distortMore -> b.copy(distortMore = b.distortMore - k)
+                            b.distortMore.isNotEmpty() -> b.distortMore.first().let { n -> b.copy(distortKind = n, distortMore = b.distortMore - n) }
+                            else -> b
+                        }
+                    }, label = { Text(k.label) })
                 }
             }
             SliderRow("Bands", "${b.distortSize} px", b.distortSize.toFloat(), 1f..200f) { vm.brush = b.copy(distortSize = it.roundToInt()) }
@@ -258,6 +273,26 @@ internal fun TypeSettings(vm: ViewerViewModel) {
             SliderRow("Split (red / blue apart)", "${b.distortSplit} px", b.distortSplit.toFloat(), 0f..40f) {
                 vm.brush = b.copy(distortSplit = it.roundToInt())
             }
+        }
+        if (b.mode == BrushMode.SHARPEN) {
+            // 🔍 as the desktop's: Unsharp, Crisp edges (a soft edge snapped into a step), Clarity
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                com.ovaviewer.app.paint.SharpenKind.entries.forEach { k ->
+                    FilterChip(selected = b.sharpenKind == k, onClick = { vm.brush = b.copy(sharpenKind = k) }, label = { Text(k.label) })
+                }
+            }
+            SliderRow("Radius", "${b.sharpenRadius} px", b.sharpenRadius.toFloat(), 1f..60f) { vm.brush = b.copy(sharpenRadius = it.roundToInt()) }
+            SliderRow("Threshold (leave grain alone)", "${b.sharpenThreshold}", b.sharpenThreshold.toFloat(), 0f..50f) {
+                vm.brush = b.copy(sharpenThreshold = it.roundToInt())
+            }
+            Text(
+                when (b.sharpenKind) {
+                    com.ovaviewer.app.paint.SharpenKind.CRISP -> "Soft, smudged edges snapped into clean, hard ones: each pixel on the edge takes the darkest or lightest colour within Radius."
+                    com.ovaviewer.app.paint.SharpenKind.CLARITY -> "Local contrast over a wide area (six times Radius), colours kept: flat, muddy passages get form again."
+                    else -> "Classic sharpening: each edge's light side lighter and its dark side darker, Radius px wide."
+                },
+                color = Color.Gray, style = MaterialTheme.typography.bodySmall,
+            )
         }
         if (b.mode == BrushMode.SMUDGE || b.mode == BrushMode.BLEND) {
             LabeledRow("Mix like paint (blue + yellow = green)") {
@@ -301,13 +336,66 @@ internal fun TypeSettings(vm: ViewerViewModel) {
             // 🌀 Bristle mix: how fast each hair takes up the colours it passes (low: long streaks)
             SliderRow("Pick-up (takes up what it passes)", "${(b.wet * 100).roundToInt()} %", b.wet, 0f..1f) { vm.brush = b.copy(wet = it) }
         }
+        if (b.mode != BrushMode.BLEND) {
+            // a dry brush: hairs apart, bare streaks the way it goes (more as the paint runs out)
+            SliderRow("Dry (bare streaks)", "${(b.dry * 100).roundToInt()} %", b.dry, 0f..1f) { vm.brush = b.copy(dry = it) }
+        }
         if (b.mode == BrushMode.PAINT) {
             SliderRow("Wet (picks up paint)", "${(b.wet * 100).roundToInt()} %", b.wet, 0f..1f) { vm.brush = b.copy(wet = it) }
         }
     }
-    if (b.tip == BrushTip.TEXTURE && b.mode == BrushMode.BLEND) {
-        // 🌀 Texture mix: how fast the stamps take up the colours they pass (low: a long drag)
-        SliderRow("Pick-up (takes up what it passes)", "${(b.wet * 100).roundToInt()} %", b.wet, 0f..1f) { vm.brush = b.copy(wet = it) }
+    if (b.tip == BrushTip.OIL && (b.mode == BrushMode.PAINT || b.mode == BrushMode.ERASE)) {
+        // 🛢 Oil paint, as the desktop's: wet into wet, streaks, a flat or round brush
+        Section("Oil paint")
+        SliderRow("Wet (into the wet paint)", "${(b.oilWet * 100).roundToInt()} %", b.oilWet, 0f..1f) { vm.brush = b.copy(oilWet = it) }
+        SliderRow("Streaks (hairs uneven)", "${(b.oilStreaks * 100).roundToInt()} %", b.oilStreaks, 0f..1f) { vm.brush = b.copy(oilStreaks = it) }
+        SliderRow("Flat (round .. flat brush)", "${(b.oilFlat * 100).roundToInt()} %", b.oilFlat, 0f..1f) { vm.brush = b.copy(oilFlat = it) }
+        if (b.mode == BrushMode.PAINT) {
+            SliderRow("Dry (bare streaks)", "${(b.dry * 100).roundToInt()} %", b.dry, 0f..1f) { vm.brush = b.copy(dry = it) }
+        }
+    }
+    if (b.tip == BrushTip.FLAT && (b.mode == BrushMode.PAINT || b.mode == BrushMode.ERASE)) {
+        // 🟧 the Flat brush, as the desktop's: a square-ended band of opaque colour
+        Section("Flat brush")
+        SliderRow("Thickness (of its width)", "${(b.flatWidth * 100).roundToInt()} %", b.flatWidth, 0.05f..1f) { vm.brush = b.copy(flatWidth = it) }
+        SliderRow("Streaks (hairs uneven)", "${(b.flatStreaks * 100).roundToInt()} %", b.flatStreaks, 0f..1f) { vm.brush = b.copy(flatStreaks = it) }
+        if (b.mode == BrushMode.PAINT) {
+            SliderRow("Dry (breaks on the canvas)", "${(b.flatDry * 100).roundToInt()} %", b.flatDry, 0f..1f) { vm.brush = b.copy(flatDry = it) }
+            SliderRow("Wet (picks up paint)", "${(b.flatWet * 100).roundToInt()} %", b.flatWet, 0f..1f) { vm.brush = b.copy(flatWet = it) }
+        }
+    }
+    if (b.mode == BrushMode.PAINT && vm.paintDoc?.activeLayer?.impasto == true &&
+        (b.tip.bristles || b.tip == BrushTip.ROUND || b.tip == BrushTip.TEXTURE)) {
+        // ⛰ on an impasto layer the brush pushes the paint it passes - by its own swatch
+        Section("Impasto")
+        SliderRow("Move (pushes the paint)", "${(b.move * 100).roundToInt()} %", b.move, 0f..1f) { vm.brush = b.copy(move = it) }
+        Text(
+            "The paint under the brush is pushed to its own front and sides - its hairs, its tip's shape - as you paint.",
+            color = Color.Gray, style = MaterialTheme.typography.bodySmall,
+        )
+    }
+    // (🌀 Texture mix is the soft Mix in the tip's shape: Strength is how much it mixes)
+    if (b.tip.dry && b.mode == BrushMode.PAINT) {
+        // ✏ ✎ ✒ the dry media, as the desktop's tips (laid by the graphics card: with the GPU canvas showing)
+        Section(b.tip.label)
+        when (b.tip) {
+            BrushTip.CHARCOAL -> {
+                SliderRow("Grain (paper shows through)", "${(b.charcoalGrain * 100).roundToInt()} %", b.charcoalGrain, 0f..1f) { vm.brush = b.copy(charcoalGrain = it) }
+                SliderRow("Stick (point .. its side)", "${(b.charcoalStick * 100).roundToInt()} %", b.charcoalStick, 0f..1f) { vm.brush = b.copy(charcoalStick = it) }
+                SliderRow("Dust", "${(b.charcoalDust * 100).roundToInt()} %", b.charcoalDust, 0f..1f) { vm.brush = b.copy(charcoalDust = it) }
+                SliderRow("Paper (fine .. coarse)", "${(b.charcoalPaper * 100).roundToInt()} %", b.charcoalPaper, 0f..1f) { vm.brush = b.copy(charcoalPaper = it) }
+            }
+            BrushTip.PENCIL -> {
+                SliderRow("Hard (8B .. 4H)", "${(b.pencilHard * 100).roundToInt()} %", b.pencilHard, 0f..1f) { vm.brush = b.copy(pencilHard = it) }
+                SliderRow("Grain", "${(b.pencilGrain * 100).roundToInt()} %", b.pencilGrain, 0f..1f) { vm.brush = b.copy(pencilGrain = it) }
+                SliderRow("Tilt (point .. its side)", "${(b.pencilTilt * 100).roundToInt()} %", b.pencilTilt, 0f..1f) { vm.brush = b.copy(pencilTilt = it) }
+            }
+            else -> {
+                SliderRow("Bleed (into the fibres)", "${(b.inkBleed * 100).roundToInt()} %", b.inkBleed, 0f..1f) { vm.brush = b.copy(inkBleed = it) }
+                SliderRow("Rim (pooled edge)", "${(b.inkRim * 100).roundToInt()} %", b.inkRim, 0f..1f) { vm.brush = b.copy(inkRim = it) }
+                SliderRow("Dry (skips the valleys)", "${(b.inkDry * 100).roundToInt()} %", b.inkDry, 0f..1f) { vm.brush = b.copy(inkDry = it) }
+            }
+        }
     }
     if (b.tip == BrushTip.WATER && b.mode == BrushMode.PAINT) {
         // 💧 the wash, as the desktop's Watercolor tip
@@ -378,19 +466,41 @@ internal fun LayersPanel(doc: PaintDoc, onBake: () -> Unit = {}, onEdges: () -> 
                 .clickable { doc.active = i }
                 .padding(horizontal = 8.dp, vertical = 4.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { l.visible = !l.visible; doc.touched() }) {
-                    if (l.visible) Icon(Icons.Filled.Visibility, "Hide layer")
-                    else Icon(Icons.Filled.VisibilityOff, "Show layer", tint = Color.Gray)
+            // (five buttons at the usual 48 dp beside the name left it a sliver: it broke a
+            // letter a line, down the panel. Compact buttons; and where the panel is narrow (a
+            // big display size or font, the side panel) they go on a line under the name)
+            androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val small = Modifier.size(36.dp)
+                val twoLines = maxWidth < 300.dp
+                val eye = @Composable {
+                    IconButton(onClick = { l.visible = !l.visible; doc.touched() }, small) {
+                        if (l.visible) Icon(Icons.Filled.Visibility, "Hide layer")
+                        else Icon(Icons.Filled.VisibilityOff, "Show layer", tint = Color.Gray)
+                    }
                 }
-                Text(l.name, Modifier.weight(1f), color = if (selected) Color.White else Color.LightGray)
-                IconButton(onClick = { doc.moveLayer(i, up = true) }, enabled = i < doc.layers.lastIndex) {
-                    Icon(Icons.Filled.KeyboardArrowUp, "Move up")
+                val buttons = @Composable {
+                    // 🔒 locked: nothing is painted, erased, cleared or moved on it
+                    IconButton(onClick = { l.locked = !l.locked }, small) {
+                        if (l.locked) Icon(Icons.Filled.Lock, "Unlock layer", tint = Color(0xFFFFE08A))
+                        else Icon(Icons.Filled.LockOpen, "Lock layer", tint = Color.Gray)
+                    }
+                    IconButton(onClick = { doc.moveLayer(i, up = true) }, small, enabled = i < doc.layers.lastIndex) {
+                        Icon(Icons.Filled.KeyboardArrowUp, "Move up")
+                    }
+                    IconButton(onClick = { doc.moveLayer(i, up = false) }, small, enabled = i > 0) {
+                        Icon(Icons.Filled.KeyboardArrowDown, "Move down")
+                    }
+                    IconButton(onClick = { doc.removeLayer(i) }, small) { Icon(Icons.Filled.Delete, "Delete layer") }
                 }
-                IconButton(onClick = { doc.moveLayer(i, up = false) }, enabled = i > 0) {
-                    Icon(Icons.Filled.KeyboardArrowDown, "Move down")
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        eye()
+                        Text(l.name, Modifier.weight(1f).padding(horizontal = 4.dp), color = if (selected) Color.White else Color.LightGray,
+                            maxLines = if (twoLines) 2 else 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                        if (!twoLines) buttons()
+                    }
+                    if (twoLines) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { buttons() }
                 }
-                IconButton(onClick = { doc.removeLayer(i) }) { Icon(Icons.Filled.Delete, "Delete layer") }
             }
             if (selected) {
                 SliderRow("Opacity", "${(l.opacity * 100).roundToInt()} %", l.opacity, 0f..1f) { l.opacity = it; doc.touched() }
@@ -408,8 +518,24 @@ internal fun LayersPanel(doc: PaintDoc, onBake: () -> Unit = {}, onEdges: () -> 
                     })
                 }
                 if (l.impasto) {
-                    SliderRow("Depth", "${(l.impastoDepth * 100).roundToInt()} %", l.impastoDepth, 0.05f..1f) { l.impastoDepth = it }
-                    SliderRow("Gloss", "${(l.impastoGloss * 100).roundToInt()} %", l.impastoGloss, 0f..1f) { l.impastoGloss = it }
+                    // looks to start from (the desktop's Layers panel has the same two)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        androidx.compose.material3.OutlinedButton(onClick = { l.setLook(com.ovaviewer.app.paint.ImpastoLook.THICK_OIL) }) {
+                            Text("Thick oil")
+                        }
+                        androidx.compose.material3.OutlinedButton(onClick = { l.setLook(com.ovaviewer.app.paint.ImpastoLook.LOW_RELIEF) }) {
+                            Text("Low relief")
+                        }
+                    }
+                    fun pc(v: Float) = "${(v * 100).roundToInt()} %"
+                    SliderRow("Depth", pc(l.impastoDepth), l.impastoDepth, 0.05f..2f) { l.impastoDepth = it }
+                    SliderRow("Grooves", pc(l.impastoGrooves), l.impastoGrooves, 0f..1f) { l.impastoGrooves = it }
+                    SliderRow("Gloss", pc(l.impastoGloss), l.impastoGloss, 0f..1f) { l.impastoGloss = it }
+                    SliderRow("Shadow", pc(l.impastoShadow), l.impastoShadow, 0f..1f) { l.impastoShadow = it }
+                    // 🧵 (with a canvas on: Real paint)
+                    SliderRow("Canvas", pc(l.impastoCanvas), l.impastoCanvas, 0f..1f) { l.impastoCanvas = it }
+                    SliderRow("Cover", pc(l.impastoCover), l.impastoCover, 0f..1f) { l.impastoCover = it }
+                    SliderRow("Wet", pc(l.impastoWet), l.impastoWet, 0f..1f) { l.impastoWet = it }
                 }
             }
         }
@@ -457,7 +583,10 @@ internal fun LayersPanel(doc: PaintDoc, onBake: () -> Unit = {}, onEdges: () -> 
             Text("New layer")
         }
         TextButton(onClick = {
-            doc.activeLayer?.let { doc.snapshot(it); it.bitmap.eraseColor(0); doc.touched() }
+            doc.activeLayer?.let {
+                if (it.locked) return@let       // (🔒 locked: not cleared)
+                doc.snapshot(it); it.bitmap.eraseColor(0); doc.touched()
+            }
         }) { Text("Clear layer") }
     }
     Text(

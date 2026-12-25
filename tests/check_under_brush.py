@@ -43,7 +43,7 @@ def body(v, pump, r, home):
         return np.frombuffer(im.constBits(), np.uint8).reshape(im.height(), im.bytesPerLine())[:, :im.width() * 4].reshape(im.height(), im.width(), 4).astype(int)
 
     failed = []
-    for mode in ('noise', 'distort', 'smudge', 'blend', 'smear', 'push'):
+    for mode in ('noise', 'distort', 'smudge', 'blend', 'smear', 'push', 'sharpen'):
         while v.has_marks():
             v.undo_last_line(); pump(0.05)
         v.set_brush_setting('mode', mode); pump(0.1)

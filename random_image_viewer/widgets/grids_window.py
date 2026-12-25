@@ -7,6 +7,9 @@ Signals:
     grid_toggled(str, bool)      a tile clicked on / off
     orient_changed(str, int)     a tile turned (right-click)
     opacity_changed(int)         0..100
+    width_changed(int)           the lines' thickness, 1..8 screen px
+    colour_requested()           the colour swatch clicked (one colour for all)
+    own_colours()                each grid its own colour again
     clear_requested()            every grid off (now only from ▦'s right-click menu)
     shown_toggled(bool)          On / Off: all the chosen ones shown or hidden, kept chosen
     closed()                     ✕
@@ -29,6 +32,9 @@ class GridsWindow(QWidget):
     opacity_changed = Signal(int)
     clear_requested = Signal()
     shown_toggled = Signal(bool)    # all the chosen grids shown / hidden (kept chosen)
+    width_changed = Signal(int)     # the lines' thickness, screen px
+    colour_requested = Signal()     # the swatch clicked: pick one colour for all
+    own_colours = Signal()          # each grid its own colour again
     closed = Signal()
     drag_finished = Signal()
 
@@ -126,6 +132,48 @@ class GridsWindow(QWidget):
         row.addWidget(self._opacity_value)
         inner.addLayout(row)
 
+        # how thick the lines are (screen px) - thin ones get lost on a busy canvas
+        row = QHBoxLayout()
+        label = QLabel("Thickness")
+        label.setStyleSheet("QLabel { color: #b7bcc1; font-size: 9pt; }")
+        row.addWidget(label)
+        self._width = ClickableSlider(Qt.Horizontal)
+        self._width.setRange(1, 8)
+        self._width.setToolTip("How thick the grid lines are, in screen pixels")
+        self._width_value = QLabel("")
+        self._width_value.setFixedWidth(36)
+        self._width_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._width_value.setStyleSheet("QLabel { color: #b7bcc1; font-size: 9pt; }")
+        self._width.valueChanged.connect(self._on_width)
+        row.addWidget(self._width, 1)
+        row.addWidget(self._width_value)
+        inner.addLayout(row)
+
+        # one colour for all of them (one that shows on this canvas), or each its own
+        row = QHBoxLayout()
+        label = QLabel("Colour")
+        label.setStyleSheet("QLabel { color: #b7bcc1; font-size: 9pt; }")
+        row.addWidget(label)
+        row.addStretch(1)
+        self._colour_btn = QToolButton()
+        self._colour_btn.setFixedSize(46, 18)
+        self._colour_btn.setToolTip("One colour for all the grid lines - pick one that stands out "
+                                    "on your canvas")
+        self._colour_btn.clicked.connect(self.colour_requested.emit)
+        row.addWidget(self._colour_btn)
+        self._own = QToolButton()
+        self._own.setText("Own")
+        self._own.setCheckable(True)
+        self._own.setToolTip("Each grid in its own colour (as on its tile)")
+        self._own.setStyleSheet(
+            "QToolButton { color: #c8c8c8; font-size: 9pt; padding: 0 8px; border: 1px solid #4a4d50;"
+            " border-radius: 4px; background: #232528; min-height: 0; }"
+            "QToolButton:checked { color: #fff; background: #2f3a48; border-color: #7aa2ff; }")
+        self._own.clicked.connect(lambda: self.own_colours.emit())
+        row.addWidget(self._own)
+        inner.addLayout(row)
+        self._show_colour(None)
+
     def _paint_tile(self, key):
         """The tile's picture: the grid itself on a small landscape sheet."""
         size = self.TILE
@@ -154,6 +202,26 @@ class GridsWindow(QWidget):
         self._opacity_value.setText(f"{v}%")
         self.opacity_changed.emit(v)
 
+    def _on_width(self, v):
+        self._width_value.setText(f"{v} px")
+        self.width_changed.emit(v)
+
+    def _show_colour(self, colour):
+        """The swatch: *colour* (one for all), or None - each grid its own."""
+        own = colour is None or not QColor(colour).isValid()
+        if own:
+            style = ("QToolButton { border: 1px solid #4a4d50; border-radius: 3px; background:"
+                     " qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #ffd400, stop:0.33 #ff6060,"
+                     " stop:0.66 #60c0ff, stop:1 #78f0aa); }")
+        else:
+            c = QColor(colour)
+            style = (f"QToolButton {{ border: 1px solid #7aa2ff; border-radius: 3px;"
+                     f" background: rgb({c.red()}, {c.green()}, {c.blue()}); }}")
+        self._colour_btn.setStyleSheet(style)
+        self._own.blockSignals(True)
+        self._own.setChecked(own)
+        self._own.blockSignals(False)
+
     def _show_label(self, on):
         self._shown.setText("👁 On" if on else "Off")
 
@@ -175,9 +243,16 @@ class GridsWindow(QWidget):
             elif effect is not None:
                 effect.setOpacity(1.0)
 
-    def set_state(self, grids, opacity, shown=True):
+    def set_state(self, grids, opacity, shown=True, width=None, colour=None):
         """Show *grids* ({key: orient}) as on, the rest off; *opacity* 0..100;
-        *shown*: the on / off for all of them."""
+        *shown*: the on / off for all of them; *width* the lines' px; *colour*
+        one colour for all (None: each its own)."""
+        if width is not None:
+            self._width.blockSignals(True)
+            self._width.setValue(int(width))
+            self._width.blockSignals(False)
+            self._width_value.setText(f"{int(width)} px")
+        self._show_colour(colour)
         if self._shown.isChecked() != bool(shown):
             self._shown.blockSignals(True)
             self._shown.setChecked(bool(shown))

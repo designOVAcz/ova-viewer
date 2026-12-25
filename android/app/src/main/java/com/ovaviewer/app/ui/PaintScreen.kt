@@ -83,6 +83,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tune
@@ -256,6 +257,12 @@ private const val HOLD_TO_PICK_MS = 450L
 @Composable
 fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
+    // 🛟 the work kept on disk too: when the app goes to the background (Android may end it
+    // there), and every minute while painting - only when something changed (see vm.rescue)
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_STOP) { vm.rescue() }
+    LaunchedEffect(Unit) {
+        while (true) { delay(60_000); vm.rescue() }
+    }
     val doc = vm.paintDoc
     if (doc == null) {
         LaunchedEffect(Unit) { onBack() }
@@ -278,6 +285,13 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
     }
     // 👁 the wet paint's sheen fades as it dries: drawn again every second while shown
     var wetTick by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    // 🎮 the GPU canvas (see below, where it is shown)
+    val gl = remember { com.ovaviewer.app.paint.gl.GlCanvas() }
+    var glTick by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    var glFailed by remember { mutableStateOf<String?>(null) }
+    val glPost = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
+    DisposableEffect(doc) { onDispose { doc.card = null } }
+    DisposableEffect(Unit) { onDispose { gl.release() } }
     LaunchedEffect(RealPaint.wetView, RealPaint.dryS) {
         while (RealPaint.wetView && RealPaint.dryS > 0) { kotlinx.coroutines.delay(1000); wetTick++ }
     }
@@ -373,13 +387,21 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
             // (throttled, not restarted: along a stroke the relief follows every ~120 ms over
             // the new piece alone - restarted at each change it waited for the pen to stop,
             // then lit the whole stroke's box at once: ~100 ms, a visible delay)
+            // 🎮 the card lights the screen's impasto itself (GlLight): this one - the bitmap's,
+            // for the viewer's picture of the painting - waits until the painting rests
+            if (doc.card?.lights(doc) == true) {
+                val v = doc.version
+                delay(1500)
+                if (doc.version != v) return@collect
+            }
             for (l in doc.layers.toList()) {
                 if (!l.impasto || l.litKey == l.impastoKey()) continue
                 val key = l.impastoKey()
                 val w = l.bitmap.width; val h = l.bitmap.height
-                val depth = l.impastoDepth; val gloss = l.impastoGloss
-                // (🧵 a new canvas: all of it lit again, with its tooth)
-                val settings = (depth * 99).toInt() * 100 + (gloss * 99).toInt() + RealPaint.canvasGen * 10000
+                val look = l.look()
+                val amount = RealPaint.shownAmount
+                // (🧵 a new canvas: all of it lit again, with its tooth; the weave shown fainter or stronger: Cover)
+                val settings = look.key() * 31 + RealPaint.canvasGen * 977 + (amount * 16).toInt()
                 // Only what the strokes since the last lighting changed is read and lit again
                 // (their box, grown by the lighting's reach) - the whole layer the first time,
                 // when depth / gloss / the canvas change, or after a change no stroke made
@@ -404,12 +426,12 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
                             prev = IntArray(w * h).also { l.bitmap.getPixels(it, 0, w, 0, 0, w, h) }
                             RealPaint.applyTooth(prev, w, h, 0, 0, w, h)       // 🧵 thin paint off the gaps
                             out = IntArray(w * h)
-                            Impasto.light(prev, w, h, depth, gloss, out)
+                            Impasto.light(prev, w, h, look, out, amount = amount)
                         } else {
                             val piece = IntArray(bw * bh).also { l.bitmap.getPixels(it, 0, bw, bx0, by0, bw, bh) }
                             RealPaint.applyTooth(piece, bw, bh, bx0, by0, w, h)
                             for (j in 0 until bh) System.arraycopy(piece, j * bw, prev!!, (by0 + j) * w + bx0, bw)
-                            Impasto.light(prev!!, w, h, depth, gloss, out!!, intArrayOf(bx0, by0, bx1, by1))
+                            Impasto.light(prev!!, w, h, look, out!!, intArrayOf(bx0, by0, bx1, by1), amount)
                         }
                         l.litSrc = prev; l.litPx = out; l.litSettings = settings
                         out!!
@@ -492,6 +514,41 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
                 }
             }
         }
+        // 🎮 The GPU canvas: the picture and its layers put together and shown by the graphics
+        // card on a surface under the Compose canvas (paint/gl/GlCanvas). Where it cannot show
+        // what the Compose canvas does, that one draws as before: the canvas's tooth (worked
+        // into the tiles' pixels), effects over the canvas (a RenderEffect on that canvas),
+        // Studio's picture under the paint.
+        val fxOnCanvas = effectsShow && (target == StudioFx.BOTH || target == StudioFx.CANVAS)
+        val gpuOn = RealPaint.gpuCanvas && glFailed == null && !fxOnCanvas &&
+            !(doc.isStudio && target == StudioFx.INSTEAD)
+        // (... and the brushes lay their strokes on it, see paint/Card)
+        androidx.compose.runtime.SideEffect { doc.card = if (gpuOn && RealPaint.gpuBrushes) gl else null }
+        if (gpuOn) {
+            if (!doc.backgroundVisible && doc.backdrop == Backdrop.TRANSPARENT) {
+                Canvas(Modifier.fillMaxSize()) { drawChecker(view.rect(doc)) }
+            }
+            androidx.compose.ui.viewinterop.AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    android.view.TextureView(ctx).apply {
+                        isOpaque = false
+                        surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(st: android.graphics.SurfaceTexture, w: Int, h: Int) {
+                                gl.attach(st, w, h); glTick++
+                            }
+                            override fun onSurfaceTextureSizeChanged(st: android.graphics.SurfaceTexture, w: Int, h: Int) {
+                                gl.resize(w, h); glTick++
+                            }
+                            override fun onSurfaceTextureDestroyed(st: android.graphics.SurfaceTexture): Boolean {
+                                gl.detach(); return true
+                            }
+                            override fun onSurfaceTextureUpdated(st: android.graphics.SurfaceTexture) = Unit
+                        }
+                    }
+                },
+            )
+        }
         // The picture and its layers (with the view effects), and the painting gestures:
         // one finger paints; two fingers zoom and move (a quick two-finger tap undoes);
         // press and hold picks a colour.
@@ -564,7 +621,9 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
                                 val pressed = ev.changes.filter { it.pressed }
                                 if (pressed.isEmpty()) break
                                 val k = view.rect(doc).width / doc.width       // screen px per picture px
-                                if (pressed.size >= 2) {
+                                if (layer.locked) {
+                                    vm.message = "🔒 The layer is locked"
+                                } else if (pressed.size >= 2) {
                                     val c = view.toDoc(doc, ev.calculateCentroid(useCurrent = true))
                                     val pan = ev.calculatePan()
                                     doc.transformLayer(layer, pan.x / k, pan.y / k, ev.calculateZoom(), ev.calculateRotation(), c.x, c.y)
@@ -599,6 +658,10 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
                             }
                             if (layer == null || !layer.visible) {
                                 vm.message = "The layer is hidden: show it to paint on it"
+                                return
+                            }
+                            if (layer.locked) {
+                                vm.message = "🔒 The layer is locked: unlock it in Layers to paint on it"
                                 return
                             }
                             // Studio: a touch on the picture's half paints nothing (the canvas is beside it)
@@ -637,7 +700,7 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
                                 continue
                             }
                             if (pressed.size >= 2) {
-                                if (mode == 1 && stroke != null) { stroke = null; doc.undo(); com.ovaviewer.app.paint.PaintPerf.cancel() } // it was a pinch
+                                if (mode == 1 && stroke != null) { stroke = null; doc.card?.abort(); doc.undo(); com.ovaviewer.app.paint.PaintPerf.cancel() } // it was a pinch
                                 draft = null
                                 if (mode != 2) { twoFingerStart = pressed[0].uptimeMillis; twoFingerMoved = 0f }
                                 mode = 2
@@ -719,9 +782,18 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
             val size = IntSize(r.width.roundToInt().coerceAtLeast(1), r.height.roundToInt().coerceAtLeast(1))
             // close up, show the picture's pixels as they are
             val q = if (r.width / doc.width > 2f) FilterQuality.None else FilterQuality.Low
+            // 🎮 on the card: the picture and the layers are on the surface under this
+            glTick
+            val onCard = gpuOn && gl.ready &&
+                gl.render(doc, r.left, r.top, r.right, r.bottom, r.width / doc.width > 2f, !vm.paintHidden)
+            if (gpuOn && gl.failed != null && glFailed == null) {
+                val why = gl.failed
+                glPost.post { glFailed = why; vm.message = "🎮 GPU canvas off: $why" }
+            }
             // (◧ the picture beside it is drawn under this, on its own layer - see above;
             // ◧✨← Canvas instead: the study under the paint takes the canvas's place)
-            if (doc.isStudio && target == StudioFx.INSTEAD) Unit
+            if (onCard) Unit
+            else if (doc.isStudio && target == StudioFx.INSTEAD) Unit
             else if (doc.backgroundVisible) drawImage(doc.sourceImage, dstOffset = off, dstSize = size, filterQuality = q)
             else when (doc.backdrop) {
                 // the picture hidden: the paint on black / white, or alone (over a checkerboard)
@@ -729,7 +801,7 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
                 Backdrop.WHITE -> drawRect(Color.White, r.topLeft, r.size)
                 Backdrop.TRANSPARENT -> drawChecker(r)
             }
-            if (!vm.paintHidden) {
+            if (!vm.paintHidden && !onCard) {
                 for (l in doc.layers) {
                     if (!l.visible || l.opacity <= 0f) continue
                     // in tiles: after a stroke only the tiles it touched go to the graphics card
@@ -755,7 +827,7 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
             // 🧵 the canvas's light and shade over the painting; 👁 the wet paint's sheen
             if (RealPaint.weave.isNotEmpty()) drawIntoCanvas {
                 RealPaint.strength; RealPaint.canvasGen
-                RealPaint.drawCanvas(it.nativeCanvas, android.graphics.RectF(r.left, r.top, r.right, r.bottom), doc.width, doc.height)
+                RealPaint.drawCanvas(it.nativeCanvas, android.graphics.RectF(r.left, r.top, r.right, r.bottom), doc.width, doc.height, shown = true)
             }
             if (RealPaint.wetView && RealPaint.dryS > 0) {
                 wetTick
@@ -767,9 +839,9 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
         }
 
         if (vm.guidesOn) {
-            GuidesOverlay(vm.guides, vm.guideOpacity, vm.guidesThick) { view.rect(doc) }
+            GuidesOverlay(vm.guides, vm.guideOpacity, vm.guideStyle) { view.rect(doc) }
             // Studio: the same guides on the picture, to measure the copy against its model
-            if (doc.isStudio) GuidesOverlay(vm.guides, vm.guideOpacity, vm.guidesThick) { view.refRect(doc) ?: Rect.Zero }
+            if (doc.isStudio) GuidesOverlay(vm.guides, vm.guideOpacity, vm.guideStyle) { view.refRect(doc) ?: Rect.Zero }
         }
 
         // The brush outline under the finger; the size preview in the middle; the eyedropper loupe
@@ -978,10 +1050,16 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
             if (!landscape) subBoxes()
             // the last five colours, small (75 % of an icon), at the right: a tap paints with it
             // (not moved to the front - the boxes stay put under the finger); the one in use ringed
-            if (vm.recentColours.isNotEmpty()) Row(
+            Row(
                 Modifier.align(Alignment.End).padding(end = 14.dp, bottom = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
+                // 🎨 five colours taken from the picture into these boxes
+                Box(
+                    Modifier.size(26.dp).clip(RoundedCornerShape(6.dp)).background(Color(0x55000000)).clickable { vm.samplePalette() },
+                    contentAlignment = Alignment.Center,
+                ) { Icon(Icons.Filled.Palette, "Five colours from the picture", Modifier.size(18.dp), tint = Color(0xFFE0E0E0)) }
                 for (c in vm.recentColours.take(5)) {
                     val on = (c or (0xFF shl 24)) == (vm.brushColour or (0xFF shl 24))
                     Box(
@@ -1052,7 +1130,7 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
             ) {
                 Text("Transform", color = Color.LightGray, style = MaterialTheme.typography.labelMedium,
                     modifier = Modifier.padding(horizontal = 6.dp))
-                fun nudge(dx: Float, dy: Float) { doc.activeLayer?.takeIf { it.visible }?.let { doc.transformLayer(it, dx, dy) } }
+                fun nudge(dx: Float, dy: Float) { doc.activeLayer?.takeIf { it.visible && !it.locked }?.let { doc.transformLayer(it, dx, dy) } }
                 IconButton(onClick = { nudge(-step, 0f) }) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Left") }
                 IconButton(onClick = { nudge(step, 0f) }) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Right") }
                 IconButton(onClick = { nudge(0f, -step) }) { Icon(Icons.Filled.KeyboardArrowUp, "Up") }

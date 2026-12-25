@@ -18,6 +18,8 @@ internal class ShapeTip(tip: TipTexture, diameter: Float) {
     private val bw: Int
     private val bh: Int
     private val alpha: FloatArray
+    /** The tip's own picture at the size used (its alpha is the shape): for the card (gl/...). */
+    val bitmap: android.graphics.Bitmap
     /** The tip's size in picture px at full pressure. */
     val w = max(1f, diameter)
     val h = max(1f, diameter * tip.aspect)
@@ -26,6 +28,7 @@ internal class ShapeTip(tip: TipTexture, diameter: Float) {
 
     init {
         val b = tip.level(max(w, h))
+        bitmap = b
         bw = b.width; bh = b.height
         val px = IntArray(bw * bh)
         b.getPixels(px, 0, bw, 0, 0, bw, bh)

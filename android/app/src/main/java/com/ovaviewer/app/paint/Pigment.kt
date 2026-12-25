@@ -33,7 +33,7 @@ object Pigment {
     private fun peak(c: Float, w: Float, l: Float) = exp(-0.5f * ((l - c) / w).let { it * it })
 
     // reflectance of the primaries: white cyan magenta yellow red green blue
-    private val prim: Array<FloatArray> = Array(7) { k ->
+    internal val prim: Array<FloatArray> = Array(7) { k ->
         FloatArray(BANDS) { i ->
             val l = lam[i]
             when (k) {
@@ -49,7 +49,7 @@ object Pigment {
     }
 
     // reflectance -> linear RGB: three broad sensitivities, flat white -> 1, 1, 1
-    private val sense: Array<FloatArray> = run {
+    internal val sense: Array<FloatArray> = run {
         val s = arrayOf(
             FloatArray(BANDS) { peak(605f, 35f, lam[it]) },
             FloatArray(BANDS) { peak(540f, 30f, lam[it]) },

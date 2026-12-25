@@ -71,7 +71,7 @@ fun VideoPage(
     lut: CubeLut?,
     guides: List<GuideSel>?,
     guideOpacity: Float,
-    guidesThick: Boolean,
+    guideStyle: GuideStyle,
     onTap: () -> Unit,
 ) {
     val rules = rememberRules(item.uri, effects)
@@ -115,7 +115,7 @@ fun VideoPage(
                 player.addListener(l)
                 onDispose { player.removeListener(l) }
             }
-            GuidesOverlay(guides, guideOpacity, guidesThick) { fitRect(videoSize, boxW, boxH) }
+            GuidesOverlay(guides, guideOpacity, guideStyle) { fitRect(videoSize, boxW, boxH) }
         }
 
         // On top: catches taps for the bars, lets drags through to the pager.

@@ -43,9 +43,30 @@ DEFAULTS = {
     'edge_width': 6,    # picture px: how wide that rim is
     'light': 91,        # degrees the light comes from (0 right, 90 below, 225 top left)
     'gloss': 0,         # % wet highlight
+    # (2026-12-19, after Kala Paint's impasto: paint that lies in the canvas, casts a shadow)
+    'canvas': 50,       # % the canvas's threads standing in thin paint's relief
+    'shadow': 35,       # % the shadow thick paint casts, away from the light
+    'wet': 0,           # % the fine relief run together, as in wet paint
+    'cover': 85,        # % how much of the canvas's weave thick paint hides
+    # (2026-12-20) thin paint is not opaque: a scumble, a dry brush's trail, a
+    # stroke's thin end let what is under them show; thick paint covers
+    'show': 0,          # % show-through of thin paint (0: all paint as opaque as laid)
 }
 
+WEAVE = 0.5             # thickness the threads stand at Canvas 100 %
+SHADOW = 0.55           # how dark a full shadow is at Shadow 100 %
+REACH = 16.0            # a shadow's length, in px of the thickness map, per unit of thickness at Depth 100 %
+MELT = 0.9              # how much of the fine relief Wet 100 % takes
+STREAK = 0.0            # the slope a streak of colour gives per unit of lightness, Grooves and Depth 100 %
+
+# The look of Kala Paint's impasto video (2026-12-19): heavy, glossy oil. With the brush's Body up.
+THICK_OIL = {'depth': 120, 'grooves': 75, 'edges': 60, 'edge_width': 5, 'light': 225, 'gloss': 60,
+             'canvas': 50, 'cover': 90, 'shadow': 60, 'wet': 0, 'show': 50}
+
 SHINE = 40.0            # highlight tightness
+SHOW_THIN = 0.02        # Show-through: paint this thin (its thickness) shows what is under it most ...
+SHOW_FULL = 0.30        # ... and from this thick on covers (a Body 100 stroke stands ~0.5)
+SHOW_MOST = 0.85        # ... at 100 %: the thinnest paint this transparent (a glaze still tints)
 
 _KERNEL = r"""
 inline float height_at(__global const uchar4 *src, __global const uchar *ab,
@@ -203,11 +224,15 @@ def _height_array(height):
     return data[:, :w * 4].reshape(h, w, 4)[:, :, 3].astype(np.float32) * np.float32(1.0 / 65535.0)
 
 
-def light_height(image, height, settings=None, scale=1.0, boxes=None, into=None):
+def light_height(image, height, settings=None, scale=1.0, boxes=None, into=None, threads=None, over=None):
     """*image* (premultiplied ARGB32, a layer's colour) lit from *height*
     (its thickness map, same size). *scale*: image px per picture px.
     *boxes*: only these QRects (what changed) - the rest of *into* (the
-    last lit image) kept; None: all of it. Returns the lit QImage."""
+    last lit image) kept; None: all of it. *threads*: the canvas's thread
+    heights under each pixel (uint8, the image's size) - they stand in thin
+    paint's relief. *over*: the weave as it is laid over the result
+    afterwards (premultiplied ARGB32 QImage, the image's size) - thick paint
+    is given what that takes back out. Returns the lit QImage."""
     if cv2 is None or image.isNull() or height is None or height.isNull():
         return light(image, settings, scale)
     s = dict(DEFAULTS, **(settings or {}))
@@ -217,6 +242,12 @@ def light_height(image, height, settings=None, scale=1.0, boxes=None, into=None)
     if into is None or boxes is None or into.size() != src.size():
         boxes = None
     pixels = _array(src)
+    if threads is not None and threads.shape != pixels.shape[:2]:
+        threads = None
+    over_px = None
+    if over is not None and not over.isNull() and over.size() == src.size():
+        over_px = _array(over if over.format() == QImage.Format_ARGB32_Premultiplied
+                         else over.convertToFormat(QImage.Format_ARGB32_Premultiplied))
     H_all = _height_array(height)
     if H_all.shape != pixels.shape[:2]:
         # (the map is kept smaller than the colour: brought up to its size)
@@ -242,7 +273,9 @@ def light_height(image, height, settings=None, scale=1.0, boxes=None, into=None)
         if x1 <= x0 or y1 <= y0:
             continue
         part = np.ascontiguousarray(pixels[y0:y1, x0:x1])
-        lit = _light_height_part(part, H_all[y0:y1, x0:x1], s, scale, fine, edge_sigma, ao_sigma)
+        lit = _light_height_part(part, H_all[y0:y1, x0:x1], s, scale, fine, edge_sigma, ao_sigma,
+                                 None if threads is None else threads[y0:y1, x0:x1],
+                                 None if over_px is None else over_px[y0:y1, x0:x1])
         # only the box itself goes back (the margin was context for the blurs)
         bx0, by0 = max(0, x) - x0, max(0, y) - y0
         bx1, by1 = min(Ww, x + w) - x0, min(Hh, y + h) - y0
@@ -250,20 +283,67 @@ def light_height(image, height, settings=None, scale=1.0, boxes=None, into=None)
     return out
 
 
-def _light_height_part(part, H, s, scale, fine, edge_sigma, ao_sigma):
+def _shifted(a, dx, dy):
+    """*a* as seen (dx, dy) px away: out[p] = a[p + (dx, dy)]."""
+    M = np.float64([[1.0, 0.0, dx], [0.0, 1.0, dy]])
+    return cv2.warpAffine(a, M, (a.shape[1], a.shape[0]), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                          borderMode=cv2.BORDER_REPLICATE)
+
+
+def _light_height_part(part, H, s, scale, fine, edge_sigma, ao_sigma, threads=None, over=None):
     f32 = np.float32
     a = part[:, :, 3].astype(f32) * f32(1 / 255.0)
     # relief: the broad body of the paint, its fine detail (hairs) by Grooves
-    base = cv2.GaussianBlur(H, (0, 0), fine)
+    # Paint is a paste, it runs together (see GpuView._IMPASTO_FRAG): its body
+    # over several px, the brush's marks in it shallower, single specks a trace
+    H_raw = H
+    base = cv2.GaussianBlur(H, (0, 0), max(1.2, 5.0 * scale))
+    mid = cv2.GaussianBlur(H, (0, 0), max(0.8, 2.6 * scale))
+    H = cv2.GaussianBlur(H, (0, 0), max(0.6, 1.3 * scale))
+    melt = f32(MELT * s['wet'] / 100.0)
+    if melt > 0:
+        # wet: the fine relief run together
+        run = cv2.GaussianBlur(H_raw, (0, 0), max(1.5, 7.5 * scale))
+        H = H + melt * (run - H)
+        mid = mid + melt * (run - mid)
+        base = base + melt * (run - base)
     detail = f32(0.25 + 0.9 * s['grooves'] / 100.0)
-    rel = base + detail * (H - base)
+    rel = base + f32(0.75) * (mid - base) + f32(0.35) * detail * (H - mid)
+    H = mid                         # (the ridges along a stroke's edges: from the marks, not the specks)
     # ridges: paint pushed up just inside a stroke's edge
     if s['edges']:
-        soft = cv2.GaussianBlur(H, (0, 0), edge_sigma)
+        soft = cv2.GaussianBlur(H_raw, (0, 0), edge_sigma)
         rel += f32(1.2 * s['edges'] / 100.0) * np.maximum(H - soft, 0) * np.minimum(H * 3.0, 1.0)
+    # how thick the paint is: 0 a thin coat, lying in the weave .. 1 it fills the weave
+    t = np.clip((cv2.GaussianBlur(H_raw, (0, 0), fine) - f32(0.12)) / f32(0.38), 0.0, 1.0)
+    thick = t * t * (3.0 - 2.0 * t)
+    if threads is not None and s['canvas']:
+        # the canvas's threads stand in thin paint's relief; thick paint fills them
+        rel += f32(WEAVE * s['canvas'] / 100.0) * (threads.astype(f32) * f32(1 / 255.0) - f32(0.5)) * (1.0 - thick)
     bump = f32(8.4 * s['depth'] / 100.0 * scale / 8.0)     # (as the GPU's: 4.2·depth·k per 2 px)
     gx = cv2.Sobel(rel, cv2.CV_32F, 1, 0, ksize=3, scale=float(bump), borderType=cv2.BORDER_REPLICATE)
     gy = cv2.Sobel(rel, cv2.CV_32F, 0, 1, ksize=3, scale=float(bump), borderType=cv2.BORDER_REPLICATE)
+    if s['grooves'] and STREAK > 0:
+        # the bristles' streaks of colour as ridges (see GpuView._IMPASTO_FRAG)
+        per = max(0.3, 0.5 * scale)
+        d = 0.5 * scale / per                       # half a px of the screen's thickness map, in image px
+        lum = (part[:, :, 0].astype(f32) * f32(0.114) + part[:, :, 1].astype(f32) * f32(0.587)
+               + part[:, :, 2].astype(f32) * f32(0.299)) / np.maximum(part[:, :, 3].astype(f32), f32(12.75))
+        k = f32(STREAK * s['grooves'] / 100.0 * s['depth'] / 100.0 * per) * (0.25 + 0.75 * thick)
+        for axis, (ux, uy) in enumerate(((1.0, 0.0), (0.0, 1.0))):
+            fine = _shifted(lum, ux * d, uy * d) - _shifted(lum, -ux * d, -uy * d)
+            wide = _shifted(lum, 3 * ux * d, 3 * uy * d) - _shifted(lum, -3 * ux * d, -3 * uy * d)
+            g = np.clip(fine - wide / 3.0, -0.06, 0.06) * k
+            if axis == 0:
+                gx = gx + g
+            else:
+                gy = gy + g
+    # thin paint is a film with little relief of its own, and no slope is a cliff
+    # (see GpuView._IMPASTO_FRAG)
+    film = 0.3 + 0.7 * thick
+    gx, gy = gx * film, gy * film
+    ease = 1.0 / np.sqrt(1.0 + (gx * gx + gy * gy) / f32(1.5 * 1.5))
+    gx, gy = gx * ease, gy * ease
     inv = 1.0 / np.sqrt(gx * gx + gy * gy + 1.0)
     nx, ny, nz = -gx * inv, -gy * inv, inv
     az = math.radians(s['light'])
@@ -273,28 +353,75 @@ def _light_height_part(part, H, s, scale, fine, edge_sigma, ao_sigma):
     wrap = f32(0.45)
     lit_now = np.maximum((ndl + wrap) / (1.0 + wrap), 0.0)
     lit_flat = f32((lz + 0.45) / 1.45)
-    shade = 1.0 + f32(0.9) * (lit_now - lit_flat) / lit_flat
+    # (lit a little lighter, shaded clearly darker: see GpuView._IMPASTO_FRAG)
+    turn = (lit_now - lit_flat) / lit_flat
+    shade = 1.0 + np.where(turn > 0, f32(0.45), f32(0.9)) * turn
     # hollows: lower than their surroundings - grooves, gaps, valleys
     around = cv2.GaussianBlur(rel, (0, 0), ao_sigma)
     occ = np.clip((around - rel) * f32(3.0 * s['depth'] / 100.0 + 0.5), 0.0, 1.0)
     shade *= 1.0 - f32(0.38) * occ
-    shade = np.clip(shade, 0.5, 1.45)
+    shade = np.clip(shade, 0.5, 1.2)
+    if s['shadow']:
+        # the shadow thick paint casts: a point towards the light, standing higher
+        # (the screen's shader: its thickness map is at half the picture's size)
+        per = max(0.3, 0.5 * scale)                 # the map's px per picture px, as on screen
+        step = scale / per                          # image px per px of that map
+        reach = f32(REACH * s['depth'] / 100.0 * per)
+        here = cv2.GaussianBlur(H_raw, (0, 0), max(0.6, 0.6 * step))
+        flat = math.hypot(lx, ly) or 1.0
+        sh = np.zeros_like(here)
+        for d in (1.5, 3.0, 5.0, 8.0):
+            wide = cv2.GaussianBlur(H_raw, (0, 0), max(0.6, (0.6 + 0.1 * d) * step))
+            up = _shifted(wide, lx / flat * d * step, ly / flat * d * step)
+            sh = np.maximum(sh, np.clip(((up - here) * reach - f32(d)) / f32(0.6 * d + 1.0), 0.0, 1.0))
+        shade = shade * (1.0 - f32(SHADOW * s['shadow'] / 100.0) * sh)
     # gloss: a highlight where a ridge faces the light (half vector), its
     # strength broken up by the relief - wet paint, not a plastic sheen
     sp = 0.0
     if s['gloss']:
         hx, hy, hz = lx, ly, lz + 1.0
         hn = math.sqrt(hx * hx + hy * hy + hz * hz)
-        ndh = np.maximum(nx * f32(hx / hn) + ny * f32(hy / hn) + nz * f32(hz / hn), 0.0)
-        flat_spec = f32((hz / hn) ** 28)
-        ridge = np.clip((rel - around) * 6.0 + 0.5, 0.0, 1.0)
-        sp = np.maximum(ndh ** f32(28) - flat_spec, 0.0) * (0.35 + 0.65 * ridge)
-        sp = sp * f32(1.6 * s['gloss'] / 100.0) * 255.0 * a
+        # The shine off the paint's own forms only, not off every thread, hair gap
+        # and streak (see GpuView._IMPASTO_FRAG): the thickness a little smoothed,
+        # the upper part of what stands above its surroundings, little on thin paint
+        hs = cv2.GaussianBlur(H_raw, (0, 0), max(0.8, 1.6 * scale))
+        sx = cv2.Sobel(hs, cv2.CV_32F, 1, 0, ksize=3, scale=float(bump), borderType=cv2.BORDER_REPLICATE)
+        sy = cv2.Sobel(hs, cv2.CV_32F, 0, 1, ksize=3, scale=float(bump), borderType=cv2.BORDER_REPLICATE)
+        up = np.clip((np.clip((hs - around) * 6.0 + 0.5, 0.0, 1.0) - f32(0.35)) / f32(0.40), 0.0, 1.0)
+        crest = up * up * (3.0 - 2.0 * up) * (0.15 + 0.85 * thick)
+        ndh = np.maximum((-sx * f32(hx / hn) - sy * f32(hy / hn) + f32(hz / hn))
+                         / np.sqrt(sx * sx + sy * sy + 1.0), 0.0)
+        sp = f32(0.12) * np.maximum(ndh ** f32(28) - f32((hz / hn) ** 28), 0.0)
+        # the glint: a thin bright line where a ridge's flank turns to the light
+        inv2 = 1.0 / np.sqrt((sx * sx + sy * sy) * f32(1.8 * 1.8) + 1.0)
+        ndh2 = np.maximum((-sx * f32(1.8 * hx / hn) - sy * f32(1.8 * hy / hn) + f32(hz / hn)) * inv2, 0.0)
+        sp = sp + f32(1.1) * np.maximum(ndh2 ** f32(90) - f32((hz / hn) ** 90), 0.0)
+        sp = sp * crest * f32(1.6 * s['gloss'] / 100.0) * 255.0 * a
     out = part.copy()
     alpha = part[:, :, 3].astype(f32)
+    keep = None
+    if s.get('show'):
+        # thin paint lets what is under it show (see GpuView._IMPASTO_FRAG)
+        t2 = np.clip((cv2.GaussianBlur(H_raw, (0, 0), fine) - f32(SHOW_THIN)) / f32(SHOW_FULL - SHOW_THIN), 0.0, 1.0)
+        keep = 1.0 - f32(SHOW_MOST * s['show'] / 100.0) * (1.0 - t2 * t2 * (3.0 - 2.0 * t2))
+    cover = None
+    if over is not None and s['cover']:
+        # thick paint covers the canvas: what the weave laid over it afterwards
+        # takes back out (see GpuView._IMPASTO_FRAG) - never past the paint's own
+        # alpha here: Qt lays premultiplied images over without clamping
+        wa = over[:, :, 3].astype(f32) * f32(1 / 255.0)
+        cov = f32(s['cover'] / 100.0) * thick
+        back = 1.0 / np.maximum(1.0 - wa, 0.2)
+        cover = ((1.0 - wa * (1.0 - cov)) * back, cov * a * back)
     for c in range(3):
-        v = part[:, :, c].astype(f32) * shade + sp
-        out[:, :, c] = (np.clip(np.minimum(v, alpha), 0, 255) + 0.5).astype(np.uint8)
+        v = np.minimum(part[:, :, c].astype(f32) * shade + sp, alpha)
+        if cover is not None:
+            v = np.minimum(np.maximum(v * cover[0] - over[:, :, c].astype(f32) * cover[1], 0.0), alpha)
+        if keep is not None:
+            v = v * keep
+        out[:, :, c] = (np.clip(v, 0, 255) + 0.5).astype(np.uint8)
+    if keep is not None:
+        out[:, :, 3] = (np.clip(alpha * keep, 0, 255) + 0.5).astype(np.uint8)
     return out
 
 

@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Brush
+import androidx.compose.material.icons.filled.BusinessCenter
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Edit
@@ -128,8 +129,9 @@ private fun StartScreen(vm: ViewerViewModel) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Ova Viewer", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
-            vm.lastSketch?.let { last ->
-                IconButton(onClick = { vm.openSketch(last) }) { Icon(Icons.Filled.Edit, "Continue sketch", tint = Color.Gray) }
+            // ✎ back to the painting left last - a sketch, a picture's, a project's - as it was left
+            if (vm.lastPainted != null || vm.lastSketch != null || vm.rescuedAt > 0L) {
+                IconButton(onClick = { vm.continuePainting() }) { Icon(Icons.Filled.Edit, "Continue painting", tint = Color.Gray) }
             }
             IconButton(onClick = { vm.newSketch((config.screenWidthDp * density).toInt(), (config.screenHeightDp * density).toInt()) }) {
                 Icon(Icons.Filled.Brush, "New sketch", tint = Color.Gray)
@@ -172,6 +174,31 @@ private fun StartScreen(vm: ViewerViewModel) {
                     )
                     IconButton(onClick = { vm.removeFolder(folder) }) {
                         Icon(Icons.Filled.Close, "Remove folder", tint = Color.Gray)
+                    }
+                }
+            }
+            // Recent, as the desktop's list: projects opened or saved lately, then folders (those not open now)
+            val recentFolders = vm.recentFolders.filter { it !in vm.folders }
+            if (vm.recentProjects.isNotEmpty() || recentFolders.isNotEmpty()) {
+                item(key = "recent-head") {
+                    Text("Recent", Modifier.padding(top = 18.dp, bottom = 4.dp), color = Color.Gray, style = MaterialTheme.typography.labelLarge)
+                }
+                items(vm.recentProjects, key = { "p" + it.first }) { (uri, name) ->
+                    Row(Modifier.fillMaxWidth().clickable(enabled = !vm.paintLoading) { vm.openRecentProject(uri, name) },
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.BusinessCenter, null, tint = Color(0xFFFFE08A))
+                        Spacer(Modifier.width(12.dp))
+                        Text(name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        IconButton(onClick = { vm.forgetRecentProject(uri) }) { Icon(Icons.Filled.Close, "Take off the list", tint = Color.DarkGray) }
+                    }
+                }
+                items(recentFolders, key = { "f" + it }) { folder ->
+                    Row(Modifier.fillMaxWidth().clickable(enabled = !vm.loading) { vm.addFolder(folder, true) },
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.FolderOpen, null, tint = Color.DarkGray)
+                        Spacer(Modifier.width(12.dp))
+                        Text(MediaScanner.folderLabel(folder), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, color = Color.LightGray)
+                        IconButton(onClick = { vm.forgetRecentFolder(folder) }) { Icon(Icons.Filled.Close, "Take off the list", tint = Color.DarkGray) }
                     }
                 }
             }

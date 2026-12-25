@@ -51,8 +51,9 @@ DEFAULT_SETTINGS = {
     'sat_jitter': 0,            # %
     'val_jitter': 0,            # %
     'jitter_on': True,          # False: the colour jitter is switched off, its amounts kept
-    'jitter_settle': 50,        # %: the jitter fades as the brush paints (its colours mix on
-                                # the hairs) and is back with a new colour; 0: it never fades
+    'jitter_settle': 0,         # %: the jitter fades as the brush paints (its colours mix on
+                                # the hairs) - never below SETTLE_FLOOR of it - and is back with
+                                # a new colour or brush; 0 (as it comes): it never fades
     'jitter_marks': False,      # lines and shapes get a jittered colour too (one each)
     'lines_paint': True,        # new straight lines / polylines are paint (brushes smudge,
                                 #   blend and cover them); off: guides drawn over the paint
@@ -106,6 +107,7 @@ DEFAULT_SETTINGS = {
     'water_body': 35,           # 💧 ... body: % the pigment also covers (gouache); 0 a pure glaze - white lays nothing
     'charcoal_grain': 60,       # ✏ Charcoal: % how much of the paper's grain shows through
     'charcoal_stick': 30,       # ✏ ... 0 the point of the stick, 100 its side dragged flat (a wide bar)
+    'charcoal_dust': 65,        # ... % crumbled to powder: fine specks and a haze in the valleys (0: the paper's grain alone)
     'charcoal_paper': 45,       # ✏ ... the paper's tooth: % fine to coarse (the watercolour's paper)
     'pencil_hard': 40,          # ✎ Pencil: % 0 a soft, dark lead (8B), 100 a hard, pale one (4H)
     'pencil_grain': 45,         # ✎ ... % how much of the paper's grain shows through
@@ -115,9 +117,18 @@ DEFAULT_SETTINGS = {
     'ink_dry': 0,               # ✒ ... % a light touch skips the paper's valleys (dry pen / brush)
     'oil_wet': 35,              # 🛢 Oil: % the brush picks up the wet paint it passes and mixes it in
     'oil_streaks': 35,          # 🛢 ... % the hairs differ - bristle streaks in the paint
+    'oil_dry': 0,               # 🛢 ... % dry brush: the paint breaks on the canvas's tooth, pigment missing in patches
+    'oil_load': 100,            # 🛢 ... % paint on the brush: under 100 the hairs run out along the stroke
+    'body': 100,                # ⛰ % how thick the brush lays its paint on an impasto layer (its relief)
+    'heap': 100,                # ⛰ % the paint heaped where the brush lifts off (0: none)
+    'move': 50,                 # ⛰ % how much of the paint it passes the brush pushes along (impasto layers)
     'oil_flat': 70,             # 🛢 ... 0 a round brush, 100 a flat one (a thin line edgeways)
     'oil_tip': '',              # 🛢 ... its shape: '' the bundle, else a tip's path - the hairs stand where that tip is
     'hair_tip': '',             # 🖌 Hair brush: the same
+    'flat_width': 25,           # 🟧 Flat brush: how thick the bundle is, % of its width
+    'flat_streaks': 20,         # 🟧 ... % the hairs differ - streaks combed into the paint
+    'flat_dry': 15,             # 🟧 ... % dry brush: the paint breaks on the canvas's tooth
+    'flat_wet': 10,             # 🟧 ... % it picks up the wet paint it crosses
     'charcoal_tip': '',         # ✏ ✎ ✒ ... the dab's shape: '' the stick / point / nib, else a tip's path
     'pencil_tip': '',
     'ink_tip': '',
@@ -134,6 +145,9 @@ DEFAULT_SETTINGS = {
     'distort_size': 14,         # ⚡ ... the bands' / blocks' size, screen px as drawn
     'distort_shift': 40,        # ⚡ ... how far at most they move, screen px
     'distort_split': 0,         # ⚡ ... red and blue pulled apart, screen px
+    'sharpen_kind': 'sharpen',  # 🔍 Sharpen: 'sharpen', 'crisp', 'clarity' (see gpu_fx._SHARPEN)
+    'sharpen_radius': 3,        # 🔍 ... how wide an edge it works on, screen px as drawn
+    'sharpen_threshold': 8,     # 🔍 ... lightness steps (of 255) smaller than this left alone
     'fan_kind': 'rays',         # 🪭 Fan: 'rays', 'specks', 'arcs', 'sweep' (see FanStroke)
     'fan_hairs': 40,            # 🪭 ... hairs ('arcs') / specks a step ('specks')
     'fan_width': 8,             # 🪭 ... a hair's thickness, % of the brush size
@@ -144,7 +158,11 @@ DEFAULT_SETTINGS = {
 }
 
 MODES = ('paint', 'knife', 'blend', 'smudge', 'history', 'pick', 'erase', 'smear', 'push', 'noise',
-         'distort', 'fan')
+         'distort', 'fan', 'water', 'sharpen')
+# 'sharpen': 🔍 what is under it sharpened - unsharp mask, soft edges snapped
+# crisp, or local contrast (gpu_fx: on the graphics card only)
+# 'water': clean water - no paint of its own: the paint under it on its layer comes
+# loose and runs in the wet-paint flow (see main_window._water_start, gpu_flow)
 # 'knife': 🔪 the palette knife - Paint with a blade (KNIFE): laid flat, kept
 # crosswise to the stroke, sharp-sided. Strokes are laid as Paint (see
 # main_window._trail_settings), so it is Paint everywhere past the brush.
@@ -154,7 +172,7 @@ MODES = ('paint', 'knife', 'blend', 'smudge', 'history', 'pick', 'erase', 'smear
 # 'smear': drags the very pixels under it into streaks (see DragStroke)
 # 'push': liquify - moves the pixels under it along, crisp, cracking like ice (PushStroke)
 # Modes that work on the pixels under the pen and are kept as those pixels
-PIXEL_MODES = ('blend', 'pick', 'smear', 'push', 'smudge', 'noise', 'distort', 'fan')
+PIXEL_MODES = ('blend', 'pick', 'smear', 'push', 'smudge', 'noise', 'distort', 'fan', 'sharpen')
 # 'erase': the stroke - tip, size, pressure, opacity - rubs paint out of the
 # layer it is drawn on instead of laying any (see main_window: Stroke.erase)
 # Modes that blend like Blend ('pick': Blend with the colour picked under the
@@ -163,7 +181,8 @@ BLENDING = ('blend', 'pick')
 # Each mode keeps its own slider (Mix / Carry / Tint): what suits one makes
 # no sense in another - Carry 100 % made Blend invisible.
 MODE_MIX = {'paint': 50, 'knife': 50, 'blend': 50, 'smudge': 70, 'history': 0, 'pick': 50, 'erase': 0,
-            'smear': 60, 'push': 85, 'noise': 35, 'distort': 45, 'fan': 0}
+            'smear': 60, 'push': 85, 'noise': 35, 'distort': 45, 'fan': 0, 'water': 60,
+            'sharpen': 50}
 BLEND_SHOW_MAX = 0.65   # Blend at Mix 100 %: at most this much of what is under shows through
 OPACITY_STEPS = 32      # flat strokes: stamp opacities are rounded to these
 # ... but the swept body (a one-pixel profile, cheap to keep per opacity) at
@@ -185,6 +204,7 @@ CHARCOAL = ':charcoal'  # ✏ charcoal: a stick catching on the paper's grain (l
 PENCIL = ':pencil'      # ✎ graphite pencil: fine grain, hard to soft lead (the card: gpu_charcoal)
 INK = ':ink'            # ✒ ink: a crisp, opaque line, its rim, bleed and dry skips (the card: gpu_charcoal)
 OIL = ':oil'            # 🛢 oil paint: a dense, soft, wet-into-wet hair brush (the bristles, see oil_path)
+FLAT = ':flat'          # 🟧 a flat brush: square-ended, crisp-sided, opaque (the bristles, see flat_path)
 SPRAY_SPREAD_MAX = 60      # (20 was too little to cover a large canvas)
 PARTICLE_COLOURS = 16   # 'particles' jitter: colours a stamp's specks are spread over
 PARTICLE_SETS = 16      # ... and the different colourings a stroke picks from
@@ -308,6 +328,8 @@ def _speck_tile(rgb):
 
 
 SETTLE_STEPS = 24       # steps a settling jitter fades in (see StampTrail._settle_level)
+SETTLE_FLOOR = 0.35     # what Settle always leaves of the jitter: it faded to the plain colour,
+                        # a brush with jitter on soon painted no variation at all (the user)
 PARTICLE_STEP = 32      # a particles tuple's number: its set + PARTICLE_STEP x its settle step
 
 
@@ -1467,12 +1489,12 @@ def water_path(settings):
 def water_shape_ok(path):
     """💧 Whether the tip at *path* can shape a wash: a picture tip (a PNG,
     bristles, dust, soft) - not another procedural brush."""
-    return bool(path) and not path.startswith((WATER, SPRAY, RAKE, HAIRS, CHARCOAL, OIL, PENCIL, INK))
+    return bool(path) and not path.startswith((WATER, SPRAY, RAKE, HAIRS, CHARCOAL, OIL, PENCIL, INK, FLAT))
 
 
 # -- ✏ Charcoal -------------------------------------------------------------------
 
-_CHARCOAL_KEYS = (('g', 'charcoal_grain'), ('s', 'charcoal_stick'), ('p', 'charcoal_paper'))
+_CHARCOAL_KEYS = (('g', 'charcoal_grain'), ('s', 'charcoal_stick'), ('p', 'charcoal_paper'), ('d', 'charcoal_dust'))
 
 
 def charcoal_path(settings):
@@ -1500,13 +1522,14 @@ def _charcoal_image(edge=128, squash=1.6, rough=0.25, holes=0.35):
     return QImage(bgra.data, edge, edge, edge * 4, QImage.Format_ARGB32).copy()
 
 
-def _dry_tip(path, keys, kind, name, image, extra=None):
+def _dry_tip(path, keys, kind, name, image, extra=None, older=None):
     """✏ ✎ ✒ A tip laid by gpu_charcoal for *path*: its settings (*keys*:
     (letter, setting) pairs) read from the path, as 0..1 under the
     setting's name without its prefix, in .charcoal with the *kind*
     (0 charcoal, 1 pencil, 2 ink) and *extra* fixed values."""
     values = {k: DEFAULT_SETTINGS[setting] for k, setting in keys}
     if '?' in path:
+        values.update(older or {})      # (a stroke kept from before a setting was there: as it was)
         for part in path.split('?', 1)[1].split('&'):
             try:
                 key, value = part.split('=', 1)
@@ -1531,7 +1554,8 @@ def _dry_tip(path, keys, kind, name, image, extra=None):
 
 def _charcoal_tip(path):
     """✏ A Charcoal tip for *path* (see charcoal_path, or CHARCOAL for the defaults)."""
-    return _dry_tip(path, _CHARCOAL_KEYS, 0, "Charcoal", _charcoal_image())     # grain, stick, paper
+    return _dry_tip(path, _CHARCOAL_KEYS, 0, "Charcoal", _charcoal_image(),     # grain, stick, paper, dust
+                    older={'d': 0})
 
 
 # -- ✎ Pencil, ✒ Ink -----------------------------------------------------------------
@@ -1597,7 +1621,7 @@ def _charcoal_on_gpu(texture, stamps, view, box):
 # and again at a zoom / undo / export (_bristles_on_gpu) - and on an impasto
 # layer its hairs groove the relief like the Hair brush's.
 
-_OIL_KEYS = (('x', 'oil_wet'), ('v', 'oil_streaks'), ('f', 'oil_flat'))
+_OIL_KEYS = (('x', 'oil_wet'), ('v', 'oil_streaks'), ('f', 'oil_flat'), ('d', 'oil_dry'), ('l', 'oil_load'))
 
 
 def oil_path(settings):
@@ -1629,9 +1653,74 @@ def _oil_tip(path):
                         'hair_shape': 15, 'hair_wet': values['x'], 'hair_size': values.get('b', 0),
                         'hair_tip': _shape_of(path) or ''})
     tip = copy.copy(_hairs_tip(hairs))
+    # Load: the hairs run out; Dry: bands of them starved (BristleStroke._make)
+    tip.hair_params = dict(tip.hair_params, l=values['l'], d=values['d'])
     tip.path = path
     tip.name = "Oil paint"
     tip.oil = dict(values)
+    return tip
+
+
+# -- 🟧 Flat brush ----------------------------------------------------------------------
+#
+# A flat brush loaded with opaque paint, as the Fauves laid colour: a broad,
+# even band with square ends and crisp sides - no soft rim, no round bundle's
+# tapering edge - the colour covering, a few streaks combed in, breaking on
+# the canvas's tooth where the brush runs dry. The hairs stand in a rectangle
+# (BristleStroke._make 'q': its thickness), so it is laid by the bristle
+# engine on the card like Oil, and it is oil paint (tip.oil: it picks up the
+# wet paint on its own layer, Dry breaks it, it never runs on a wet canvas).
+
+_FLAT_KEYS = (('q', 'flat_width'), ('v', 'flat_streaks'), ('d', 'flat_dry'), ('x', 'flat_wet'))
+
+
+def flat_path(settings):
+    """🟧 The Flat brush with its settings: ':flat?q=<thickness>&v=<streaks>&d=<dry>&x=<wet>',
+    all % (and b=<brush px> past HAIR_SIZE_CAP, see hairs_path)."""
+    path = FLAT + "?" + "&".join(
+        f"{k}={max(0, min(100, int(settings.get(name, DEFAULT_SETTINGS[name]))))}"
+        for k, name in _FLAT_KEYS)
+    b = int(settings.get('hair_size', 0) or 0)
+    if b > HAIR_SIZE_CAP:
+        path += f"&b={min(b, 4000)}"
+    return path
+
+
+def _flat_image(thick=0.25, edge=128):
+    """🟧 The Flat brush's picture (the list's thumbnail): a short, square-ended band
+    of opaque paint, a few streaks along it."""
+    rng = np.random.default_rng(53)
+    img = np.zeros((edge, edge), np.float32)
+    h = max(6, int(edge * max(0.12, min(0.6, thick + 0.15))))
+    y0 = (edge - h) // 2
+    streak = np.clip(0.82 + 0.18 * rng.random(edge - 16), 0.0, 1.0)
+    img[y0:y0 + h, 8:edge - 8] = streak[None, :]
+    bgra = np.empty((edge, edge, 4), np.uint8)
+    bgra[..., :3] = 255
+    bgra[..., 3] = (img * 255.0 + 0.5).astype(np.uint8)
+    return QImage(bgra.data, edge, edge, edge * 4, QImage.Format_ARGB32).copy()
+
+
+def _flat_tip(path):
+    """🟧 A Flat brush for *path* (see flat_path): hairs in a rectangle, crisp, opaque."""
+    values = {k: DEFAULT_SETTINGS[name] for k, name in _FLAT_KEYS}
+    if '?' in path:
+        for part in path.split('?', 1)[1].split('&'):
+            try:
+                key, value = part.split('=', 1)
+                values[key] = max(0, min(4000 if key == 'b' else 100, int(value)))
+            except ValueError:
+                pass
+    tip = BrushTexture(path, _flat_image(values['q'] / 100.0), "Flat brush")
+    # many fat hairs packed side by side (they cover: no gaps), even (Streaks
+    # alone parts them), square-ended (hardly ragged), hard-edged (hardly soft)
+    tip.hair_params = {'n': 160, 'v': int(4 + 0.6 * values['v']), 'r': 5, 's': 8, 'k': 53,
+                       'w': 40, 'f': 100, 'h': 25, 'x': values['x'], 'e': 2,
+                       'q': max(5, values['q']), 'd': values['d'], 'l': 100}
+    if values.get('b'):
+        tip.hair_params['b'] = values['b']
+    tip.bristle_engine = True
+    tip.oil = {'x': values['x'], 'v': values['v'], 'f': 100, 'd': values['d'], 'l': 100}
     return tip
 
 
@@ -1754,6 +1843,10 @@ def load_texture(path):
     if path and (path == OIL or path.startswith(OIL + '?')):
         if path not in _textures:
             _textures[path] = _oil_tip(path)
+        return _textures[path]
+    if path and (path == FLAT or path.startswith(FLAT + '?')):
+        if path not in _textures:
+            _textures[path] = _flat_tip(path)
         return _textures[path]
     if path in _BUILT_IN:
         if path not in _textures:
@@ -1944,7 +2037,8 @@ class StampTrail:
         """How much of the colour jitter is left now, 1 all .. 0 none."""
         if self._settle_sizes <= 0.0:
             return 1.0
-        return self._fresh0 * math.exp(-self._worn / self._settle_sizes)
+        left = self._fresh0 * math.exp(-self._worn / self._settle_sizes)
+        return SETTLE_FLOOR + (1.0 - SETTLE_FLOOR) * left
 
     def _settle_level(self):
         """The jitter's fade as a step, 0 (all of it) .. SETTLE_STEPS (none):
@@ -2952,6 +3046,47 @@ def wet_only(image, wet):
     return _array_image(out)
 
 
+def _card_layer_only(stroke, card):
+    """🎮 A smudge / push on its layer alone started on the card: what is
+    under the layer (card['backdrop']) and the layer's own paint
+    (card['paint']) as the GPU canvas's grabs (framebuffers, or 'blank') -
+    drag_gl copies them in there. Their images are made only if the CPU
+    paints the stroke after all (_card_layer_cpu)."""
+    stroke.card_backdrop = card.get('backdrop') if card else None
+    stroke.card_paint = card.get('paint') if card else None
+    stroke._card_layer = card
+    if stroke.card_backdrop is not None:
+        stroke.backdrop = True
+    if stroke.card_paint is not None:
+        stroke.paint = True
+
+
+def _card_layer_cpu(stroke):
+    """The CPU's images of what _card_layer_only kept on the card, made now
+    (the CPU paints the stroke)."""
+    card = getattr(stroke, '_card_layer', None)
+    if not card:
+        return
+    size = stroke.rect.size()
+
+    def made(key):
+        got = card.get(key)
+        got = got() if got is not None else None
+        if got is not None and got.size() == size:
+            return got.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        return None
+    if getattr(stroke, 'card_backdrop', None) is not None and stroke.backdrop_image is None:
+        got = made('backdrop_cpu')
+        if got is None:
+            got = _clear_image(size)
+        stroke.backdrop_image = got
+    if getattr(stroke, 'card_paint', None) is not None and getattr(stroke, 'paint_image', None) is None:
+        stroke.paint_image = made('paint_cpu')
+        if stroke.paint_image is None:
+            stroke.paint = None
+    stroke._card_layer = None
+
+
 class SmearStroke:
     """💧 Blend: a blender brush. It carries a patch of the actual pixels -
     the tip's size and shape - lays it down at each stamp, so what is under
@@ -2967,27 +3102,29 @@ class SmearStroke:
 
     REPLACES = False    # the carried patch laid over what is there (Smudge: in place of it)
 
-    def __init__(self, rect, work, mix, spacing, paint_like=False, wet=None):
+    def __init__(self, rect, work, mix, spacing, paint_like=False, wet=None, card=None):
         self.rect = rect
         # Pigment: what is taken up and the brush colour mix into the carried
         # patch like paint (see pigment.py), not like light.
         self.paint_like = paint_like
-        self.work = work.convertToFormat(QImage.Format_ARGB32_Premultiplied).copy()
-        # What the brush takes up comes from the view as it was: taken from
-        # the live copy, each stamp - a few % of the tip past the last - took
-        # up mostly what the last one had just laid, and the first colour
-        # was dragged the whole way, whatever it passed.
-        self.before = self.work.copy()
+        # 🎮 *card*: {'under': the GPU canvas's grab of what is under the stroke
+        # (a framebuffer, or 'blank'), 'wet': (_wet_card_spec's, the stroke's px ->
+        # picture px) or None, 'work'() / 'wet_map'(work): the CPU's, made only
+        # if the CPU paints it} - then *work* is None and nothing is read back.
+        self.card_under = card['under'] if card else None
+        self.wet_card = card.get('wet') if card else None
+        self._card_cpu = card
+        self.work = work.convertToFormat(QImage.Format_ARGB32_Premultiplied) if work is not None else None
         # 💧 Drying (*wet*, see wet_only): only wet paint is taken up -
         # and where it was dry, what the brush lays goes over it, never in
         # its place (see _over_dry).
-        self.dry = None
-        if wet is not None and wet.shape == (self.work.height(), self.work.width()):
-            self.before = wet_only(self.work, wet)
-            if self.REPLACES:
-                self.dry = (_image_array(self.work), wet)
-        self.mask = QImage(rect.size(), QImage.Format_RGB32)
-        self.mask.fill(Qt.black)
+        self.wet_map = (wet if wet is not None and self.work is not None
+                        and wet.shape == (self.work.height(), self.work.width()) else None)
+        # (the CPU's own buffers - the work copied, what it takes up from, the
+        # mask - only when it paints: 🎮 on the card none of them is made)
+        self.before = self.mask = self.dry = None
+        self._cpu = False
+        self._gl = None
         self.carried = None
         mix = max(0.0, min(1.0, mix))
         frac = max(0.005, spacing / 100.0)
@@ -3002,8 +3139,73 @@ class SmearStroke:
         # stamps would have together. It is still laid at every stamp.
         self.every = max(1, round(0.10 / frac)) if paint_like else 1
         self.waiting = 0
+        if type(self) is SmearStroke:
+            self._gl_start()
+
+    def _gl_start(self):
+        """🎮 The stroke's work on the card (drag_gl.BlendGL), else the CPU's."""
+        try:
+            from . import drag_gl
+            if drag_gl.available():
+                self._gl = drag_gl.BlendGL(self)
+        except Exception as e:
+            from . import drag_gl
+            drag_gl.failed(e)
+            self._gl = None
+        if self._gl is None:
+            self._cpu_ready()
+
+    def _gl_off(self, error):
+        """The card failed mid-stroke: the CPU from here on (from the view as
+        it was - the stroke's state stayed on the card)."""
+        from . import drag_gl
+        drag_gl.failed(error)
+        self._gl = None
+        self.carried = None
+        self._cpu_ready()
+
+    def _cpu_ready(self):
+        """The CPU's buffers, made when it paints the stroke."""
+        if self._cpu:
+            return
+        self._cpu = True
+        if self.work is None:
+            # (started on the card: what is under it read now, as the CPU paints it)
+            got = self._card_cpu['work']()
+            if got is None:
+                got = QImage(self.rect.size(), QImage.Format_ARGB32_Premultiplied)
+                got.fill(0)
+            self.work = got.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            make = self._card_cpu.get('wet_map')
+            wet = make(self.work) if make is not None else None
+            if wet is not None and wet.shape == (self.work.height(), self.work.width()):
+                self.wet_map = wet
+        self.work = self.work.copy()
+        # What the brush takes up comes from the view as it was: taken from
+        # the live copy, each stamp - a few % of the tip past the last - took
+        # up mostly what the last one had just laid, and the first colour
+        # was dragged the whole way, whatever it passed.
+        self.before = self.work.copy()
+        if self.wet_map is not None:
+            self.before = wet_only(self.work, self.wet_map)
+            if self.REPLACES:
+                self.dry = (_image_array(self.work), self.wet_map)
+        self.mask = QImage(self.rect.size(), QImage.Format_RGB32)
+        self.mask.fill(Qt.black)
+        _card_layer_cpu(self)
+        bd = getattr(self, 'backdrop_image', None)
+        if bd is not None:
+            self.backdrop = _image_array(bd)
+
+    def _card_layer_only(self, card):
+        _card_layer_only(self, card)
 
     def add(self, texture, stamps, view):
+        if self._gl is not None:
+            try:
+                return self._gl.add(texture, stamps, view)      # 🎮
+            except Exception as e:
+                self._gl_off(e)
         offset = QTransform.fromTranslate(-self.rect.x(), -self.rect.y())
         scale = math.sqrt(abs(view.determinant()))
         dirty = None
@@ -3103,6 +3305,11 @@ class SmearStroke:
 
     def compose(self, rect):
         """The smeared pixels inside device *rect*, where the brush went."""
+        if self._gl is not None:
+            try:
+                return self._gl.compose(rect)       # 🎮 (read back from the card)
+            except Exception as e:
+                self._gl_off(e)
         local = rect.translated(-self.rect.x(), -self.rect.y())
         out = self.work.copy(local)
         if self.dry is not None and self.work.rect().contains(local):
@@ -3144,15 +3351,20 @@ class SmudgeStroke(SmearStroke):
 
     REPLACES = True
 
-    def __init__(self, rect, work, carry, spacing, backdrop=None, wet=None):
-        super().__init__(rect, work, 1.0, spacing, wet=wet)
+    def __init__(self, rect, work, carry, spacing, backdrop=None, wet=None, card=None):
+        super().__init__(rect, work, 1.0, spacing, wet=wet, card=card)
         carry = max(0.0, min(1.0, carry))
         frac = max(0.005, spacing / 100.0)
         self.pickup = 1.0 - (1.0 - (0.95 - 0.75 * carry)) ** frac
         self.tint = 0.0
         self.backdrop = None
-        if backdrop is not None and backdrop.size() == self.work.size():
-            self.backdrop = _image_array(backdrop.convertToFormat(QImage.Format_ARGB32_Premultiplied))
+        self.backdrop_image = None
+        # 🎮 (the card's grab of it: card['backdrop'] - see _card_layer_only)
+        self._card_layer_only(card)
+        if backdrop is not None and backdrop.size() == rect.size():
+            self.backdrop_image = backdrop.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            self.backdrop = True        # (its array made when the CPU paints: _cpu_ready)
+        self._gl_start()
 
     def _reached(self, local):
         """Where the tip went in *local*, as its own (h, w) uint8 array - a
@@ -3171,6 +3383,11 @@ class SmudgeStroke(SmearStroke):
         shows what is under the layer); without, the smudged pixels."""
         if self.backdrop is None:
             return super().compose(rect)
+        if self._gl is not None:
+            try:
+                return self._gl.compose(rect)       # 🎮
+            except Exception as e:
+                self._gl_off(e)
         local = rect.translated(-self.rect.x(), -self.rect.y()).intersected(self.work.rect())
         if local.isEmpty():
             return _clear_image(rect.size())
@@ -3186,11 +3403,21 @@ class SmudgeStroke(SmearStroke):
 
     def compose_layer(self, rect):
         """The layer's own smudged paint in device *rect*, where the brush went."""
+        if self._gl is not None:
+            try:
+                return self._gl.compose_layer(rect)     # 🎮
+            except Exception as e:
+                self._gl_off(e)
         return SmearStroke.compose(self, rect)
 
     def cut(self, rect):
         """Where the smudge replaces the layer's paint, in device *rect*: an
         alpha mask (premultiplied ARGB, black)."""
+        if self._gl is not None:
+            try:
+                return self._gl.cut(rect)       # 🎮
+            except Exception as e:
+                self._gl_off(e)
         local = rect.translated(-self.rect.x(), -self.rect.y()).intersected(self.work.rect())
         if local.isEmpty():
             return _clear_image(rect.size())
@@ -3591,19 +3818,20 @@ class DragStroke:
     Same face as SmearStroke (add / compose). *work*: the view under the
     stroke (as Sample reads it), device-sized; *rect*: the device area."""
 
-    def __init__(self, rect, work, drag, grab=0.7, edge=0.25, blur=0.2):
+    def __init__(self, rect, work, drag, grab=0.7, edge=0.25, blur=0.2, card=None):
         self.rect = rect
-        self.work = work.convertToFormat(QImage.Format_ARGB32_Premultiplied).copy()
-        w, h, line = self.work.width(), self.work.height(), self.work.bytesPerLine()
-        self.pixels = np.frombuffer(self.work.bits(), np.uint8, count=line * h).reshape(
-            h, line)[:, :w * 4].reshape(h, w, 4)
-        self.reached = np.zeros((h, w), np.uint8)     # where the tip went (compose's alpha)
+        # 🎮 *card*: as SmearStroke's - what is under the stroke as the GPU
+        # canvas's grab (*work* None: nothing read back), the CPU's 'work'()
+        # made only if numpy paints the stroke
+        self.card_under = card['under'] if card else None
+        self._card_cpu = card
+        self.work = work.convertToFormat(QImage.Format_ARGB32_Premultiplied) if work is not None else None
+        # (numpy's arrays - the pixels, where the tip went (compose's alpha), and
+        # how far along the stroke each pixel was laid (the ends feathered) -
+        # made only when numpy paints: on the card none of them, _arrays_ready)
+        self.pixels = self.reached = self.laid_at = None
         self._cl = None         # the arrays on the graphics card (drag_gpu.DragGpu), or None
         self._cl_tried = False
-        # The stroke's ends feathered: how far along the stroke (device px)
-        # each pixel was laid, so compose() fades the smear in over the first
-        # stretch and out over the last - it began and ended in a straight cut.
-        self.laid_at = np.zeros((h, w), np.float32)
         self.travel = 0.0       # device px the hairs have moved so far
         self.fade = 0.0         # how long each end's feather is (half the tip, the widest yet)
         self._recent = []       # (travel, device box) of the last stretch: its fade changes
@@ -3637,6 +3865,25 @@ class DragStroke:
         self._gl = None
         if type(self) is DragStroke:
             self._gl_start('SmearGL')
+            if self._gl is None:
+                self._arrays_ready()
+
+    def _arrays_ready(self):
+        """numpy's arrays (see __init__), made when it paints the stroke."""
+        if self.reached is not None:
+            return
+        if self.work is None:
+            got = self._card_cpu['work']() if self._card_cpu else None
+            if got is None:
+                got = QImage(self.rect.size(), QImage.Format_ARGB32_Premultiplied)
+                got.fill(0)
+            self.work = got.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+        self.work = self.work.copy()
+        w, h, line = self.work.width(), self.work.height(), self.work.bytesPerLine()
+        self.pixels = np.frombuffer(self.work.bits(), np.uint8, count=line * h).reshape(
+            h, line)[:, :w * 4].reshape(h, w, 4)
+        self.reached = np.zeros((h, w), np.uint8)
+        self.laid_at = np.zeros((h, w), np.float32)
 
     def _gl_start(self, kind):
         """The stroke's work on the card (drag_gl.SmearGL / PushGL), or None."""
@@ -3655,6 +3902,7 @@ class DragStroke:
         from . import drag_gl
         drag_gl.failed(error)
         self._gl = None
+        self._arrays_ready()
 
     # The graphics card pays from about this tip size (screen px): each step
     # costs ~0.5 ms there whatever its size, so smaller tips are quicker in
@@ -3748,6 +3996,7 @@ class DragStroke:
                 return self._gl.add(texture, stamps, view)      # 🎮
             except Exception as e:
                 self._gl_off(e)
+        self._arrays_ready()
         scale = math.sqrt(abs(view.determinant()))
         h, w = self.reached.shape
         ox, oy = self.rect.x(), self.rect.y()
@@ -3981,6 +4230,7 @@ class DragStroke:
                 return self._gl.compose(rect)       # 🎮 (read back from the card)
             except Exception as e:
                 self._gl_off(e)
+        self._arrays_ready()
         local = rect.translated(-self.rect.x(), -self.rect.y()).intersected(self.work.rect())
         if self._cl is not None:
             # The pixels live on the graphics card: this part of them back.
@@ -4034,12 +4284,12 @@ class PushStroke(DragStroke):
 
     CL_MIN_TIP = 10 ** 9        # cv2.remap does it - the old OpenCL kernel moved whole pixels
 
-    def __init__(self, rect, work, strength, ice=0.4, backdrop=None, paint=None):
-        super().__init__(rect, work, 0.5)
+    def __init__(self, rect, work, strength, ice=0.4, backdrop=None, paint=None, card=None):
+        super().__init__(rect, work, 0.5, card=card)
         clamp = lambda v: max(0.0, min(1.0, v))
         self.strength = clamp(strength)
         self.ice = clamp(ice)
-        h, w = self.reached.shape
+        h, w = rect.height(), rect.width()
         # *backdrop* (the view without this layer, device-sized): *work* is
         # this layer alone, and the push REPLACES its paint where it went -
         # the empty canvas pushed into a shape cuts it away. Shown live as
@@ -4059,6 +4309,8 @@ class PushStroke(DragStroke):
             if (own.width(), own.height()) == (w, h):
                 self.paint_image = own
                 self.paint = True
+        # 🎮 (or both grabbed on the card: card['backdrop'], card['paint'] - see _card_layer_only)
+        _card_layer_only(self, card)
         self._cpu = False
         # 🎮 the whole push on the graphics card (drag_gl.PushGL), numpy the fallback
         self._gl_start('PushGL')
@@ -4071,8 +4323,10 @@ class PushStroke(DragStroke):
         if self._cpu:
             return
         self._cpu = True
+        self._arrays_ready()
         h, w = self.reached.shape
         self.source = self.pixels.copy()                # the paint as it was: sampled, never changed
+        _card_layer_cpu(self)
         if self.backdrop_image is not None:
             self.backdrop = _image_array(self.backdrop_image)
         if self.paint_image is not None:
@@ -4096,6 +4350,7 @@ class PushStroke(DragStroke):
                 return self._gl.add(texture, stamps, view)      # 🎮
             except Exception as e:
                 self._gl_off(e)
+        self._arrays_ready()
         scale = math.sqrt(abs(view.determinant()))
         h, w = self.reached.shape
         ox, oy = self.rect.x(), self.rect.y()
@@ -4326,6 +4581,9 @@ class BristleStroke(FlatStroke):
         self._under = None          # Wet: what is under the stroke (device px, BGRA), see sample_from
         self._carry = None          # Wet: (n, 3) the colour each hair carries now
         self.recorded = []          # Wet: per stamp, each hair's colour - kept in the stroke
+        # Wet on the card (gpu_flat.WetCarry): the carry is worked out there; segments
+        # leaves in wet_rows where the hairs went and the brush's own colours
+        self.gpu_wet = False
 
     def sample_from(self, image):
         """Wet: *image* - what is under the stroke, in this stroke's device
@@ -4417,6 +4675,12 @@ class BristleStroke(FlatStroke):
         v = 0.5 * rad * np.sin(turn) * (1.0 - flat)                     # along it
         if flat >= 0.999:
             u = (np.arange(n) + 0.5) / n - 0.5 + (rng.random(n) - 0.5) * vary / n
+        square = params.get('q')
+        if square is not None:
+            # 🟧 a flat brush: the hairs in a rectangle - across the whole width
+            # evenly, along it as thick as 'q' % of the width (square ends, straight sides)
+            u = (np.arange(n) + 0.5) / n - 0.5 + (rng.random(n) - 0.5) * vary / n
+            v = (rng.random(n) - 0.5) * max(0.05, min(1.0, int(square) / 100.0))
         reach = np.clip(np.hypot(u, v / max(1e-3, 1.0 - flat)) * 2.0 if flat < 0.999
                         else np.abs(u) * 2.0, 0.0, 1.0)                 # 0 middle .. 1 edge
         density = None
@@ -4425,14 +4689,15 @@ class BristleStroke(FlatStroke):
             # A tip's shape: the hairs stand where that tip is (a fan, a filbert, a
             # worn stub, a split brush) - Flatness has no say then
             u, v, reach, density = placed
-        return {
+        made = {
             'u': u,
             'v': v,
             'thick': width * (1.0 + vary * 0.9 * (rng.random(n) - 0.5)),
             'strength': (1.0 - vary * 0.5 * rng.random(n)) * (1.0 if density is None else 0.45 + 0.55 * density),
             # the pressure a hair needs to touch: the middle ones first
-            'contact': np.clip(0.03 + 0.72 * reach ** 1.4 + ragged * 0.25 * (rng.random(n) - 0.4),
-                               0.0, 0.95),
+            'contact': np.clip((0.03 + 0.72 * reach ** 1.4) * (0.45 if square is not None else 1.0)
+                               + ragged * 0.25 * (rng.random(n) - 0.4),
+                               0.0, 0.95),      # (🟧 a flat brush: its whole width down at a moderate press)
             'start': ragged * 0.6 * rng.random(n),                      # x size: frayed start
             'dry': (10.0 + 45.0 * rng.random(n)) * (1.7 - ragged),      # x size: the ink it holds
             'dry_floor': 1.0 - 0.85 * ragged,
@@ -4445,6 +4710,30 @@ class BristleStroke(FlatStroke):
             # Wet: how readily each hair takes up the paint it passes
             'wet': wet * (0.45 + 0.55 * rng.random(n)),
         }
+        # 🛢 Load (Oil): the paint on the brush. Under 100 every hair holds only so
+        # much - it starts to run out after a few brush widths (each hair at its
+        # own length) and fades to nearly nothing; a new stroke is a new dip
+        load = max(0, min(100, int(params.get('l', 100)))) / 100.0
+        if load < 1.0:
+            made['dry'] = (0.4 + 1.2 * rng.random(n)) * (0.3 + 9.0 * load * load)
+            made['dry_floor'] = min(made['dry_floor'], 0.5 * load * load)
+            made['fade'] = 1.0 + 4.0 * load
+        # 🛢 Dry (Oil): a dry brush is not evenly dry - hairs side by side share
+        # what paint there is, so bands of them are starved, here and there along
+        # the stroke (see segments): streaks of bare canvas the way the brush went
+        starve = max(0, min(100, int(params.get('d', 0)))) / 100.0
+        if starve > 0.0:
+            made['starve'] = starve
+            made['starve_at'] = rng.random((64, 64))        # (noise: across the brush, along the stroke)
+            made['starve_own'] = rng.random(n) * 64.0       # (each hair's own column in it)
+            # a dry brush's hairs stand apart: thinner, each its own scratch
+            # (and uneven: clumps of hair stuck together among thin single ones)
+            made['thick'] = made['thick'] * (1.0 - 0.6 * starve) * (1.0 + starve * (2.2 * rng.random(n) ** 3 - 0.3))
+            # (a Shape: where that tip is thin the hairs have the least paint)
+            made['starve_thin'] = np.zeros(n) if density is None else 1.0 - density
+            if density is not None:
+                made['strength'] = made['strength'] * density ** (1.5 * starve)
+        return made
 
     @staticmethod
     def _smooth(edge0, edge1, x):
@@ -4526,6 +4815,9 @@ class BristleStroke(FlatStroke):
                     j += run
                 dealt = self._dealt = dealt
                 self._dealt_which = (particles_step(rgb)[0], len(colours), which)
+            # (for the graphics card: fine streaks of these inside every hair -
+            # gpu_flat.GpuBristleStroke._bristle_instances)
+            self._fine_set = tuple(c for c in rgb[1:] if isinstance(c, int))
             base = list(dealt)
             # The jitter settling (StampTrail): a later stamp of the same set
             # brings that set's colours nearer the brush's own - each hair
@@ -4644,8 +4936,47 @@ class BristleStroke(FlatStroke):
         start = hairs['start'] * size
         started = self._smooth(start, start + 0.15 * size, travel)
         ink = np.maximum(hairs['dry_floor'],
-                         1.0 - np.clip((travel - hairs['dry'] * size) / (3.0 * size), 0.0, 1.0))
+                         1.0 - np.clip((travel - hairs['dry'] * size) / (hairs.get('fade', 3.0) * size), 0.0, 1.0))
         alpha = np.clip(opacity * hairs['strength'] * touch * started * ink, 0.0, 1.0)
+        starve = hairs.get('starve', 0.0)
+        if starve > 0.0:
+            # 🛢 Dry: where the hairs have no paint - cells a few hairs wide and
+            # much longer than wide, the way the brush goes (broad ones, and
+            # fine scratches in them): bare streaks, not specks
+            table = hairs['starve_at']
+            # (every stroke its own places: read from where it began)
+            off = self.__dict__.get('_starve_off')
+            if off is None:
+                x0, y0 = stamps[laid[0]][0], stamps[laid[0]][1]
+                off = self._starve_off = (math.fmod(abs(math.sin(x0 * 12.9898 + y0 * 78.233) * 43758.5453), 1.0) * 64.0,
+                                          math.fmod(abs(math.sin(x0 * 39.3468 + y0 * 11.135) * 24634.6345), 1.0) * 64.0)
+            way = travel / size + off[1]
+
+            def noise(across, along):
+                x, y = (u + 0.5) * across + off[0] + np.zeros_like(way), way * along + np.zeros_like(u)
+                x0, y0 = np.floor(x), np.floor(y)
+                fx, fy = x - x0, y - y0
+                fx, fy = fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy)
+                xi, yi = x0.astype(np.int64) % 64, y0.astype(np.int64) % 64
+                xj, yj = (xi + 1) % 64, (yi + 1) % 64
+                return ((table[yi, xi] * (1.0 - fx) + table[yi, xj] * fx) * (1.0 - fy)
+                        + (table[yj, xi] * (1.0 - fx) + table[yj, xj] * fx) * fy)
+
+            # ... and each hair skipping on its own, in short dashes
+            y = way * 5.0 + hairs['starve_own']
+            yi = np.floor(y)
+            fy = y - yi
+            col = (hairs['starve_own'] * 7.0).astype(np.int64) % 64
+            yi = yi.astype(np.int64)
+            own = table[yi % 64, col] * (1.0 - fy) + table[(yi + 1) % 64, col] * fy
+            # (no two strokes alike: how broad and how long the bare places are,
+            # and how much of the brush is bare at all, differ stroke by stroke)
+            k1, k2 = 0.6 + 0.9 * off[0] / 64.0, 0.5 + 1.1 * off[1] / 64.0
+            k3 = ((off[0] * 7.0 + off[1] * 3.0) % 64.0) / 64.0
+            bare = (0.34 * noise(9.0 * k1, 0.8 * k2) + 0.30 * noise(31.0 * k2, 2.6 * k1) + 0.36 * own
+                    + 0.16 * (k3 - 0.5))
+            bare = self._smooth(0.40, 0.62, bare + 0.5 * hairs['starve_thin'])
+            alpha = alpha * (1.0 - 0.95 * min(1.0, 1.5 * starve) * bare)
         # each hair's trace: its flat tip's width across the way it moves
         mv = new - prev
         mx, my = mv.real, mv.imag
@@ -4664,7 +4995,7 @@ class BristleStroke(FlatStroke):
         p1 = np.stack([m11 * px1 + m21 * py1 + ox, m12 * px1 + m22 * py1 + oy], 2)
         for r, i_stamp in enumerate(laid):
             rgb = stamps[i_stamp][5]
-            if self._under is not None or (isinstance(rgb, tuple) and rgb and rgb[0] == self.PER_HAIR):
+            if self._under is not None or self.gpu_wet or (isinstance(rgb, tuple) and rgb and rgb[0] == self.PER_HAIR):
                 self.carries = True         # each hair's own colour, changing as it goes
             out.append((p0[r], p1[r], width[r], alpha[r], colours[r]))
             index.append(i_stamp)
@@ -4691,6 +5022,25 @@ class BristleStroke(FlatStroke):
 
         per_hair = [isinstance(s[5], tuple) and s[5] and s[5][0] == self.PER_HAIR
                     and len(s[5]) == n + 1 for s in stamps]
+        if self.gpu_wet and not any(per_hair):
+            # 🖌 Wet on the card: what each hair carries is worked out there
+            # (gpu_flat.WetCarry) - here only the brush's own colours, and where
+            # the hairs are for every laid stamp
+            b = np.stack([base_of(stamp[5]) for stamp in stamps]) if stamps else np.zeros((0, n), np.int64)
+            lay = [i for i, (kind, _r) in enumerate(keys) if kind == 'lay']
+            first = next((i for i, (kind, _r) in enumerate(keys) if kind != 'skip'), 0)
+            self.wet_rows = {
+                'keys': [kind for kind, _r in keys],
+                'new': new if m else None,
+                'step': np.asarray(steps, np.float64),
+                'size': np.array([stamps[i][2] for i in lay], np.float64),
+                'fresh': b[lay] if lay else np.zeros((0, n), np.int64),
+                'start': b[first] if len(b) else np.zeros(n, np.int64),
+            }
+            for i, (kind, row) in enumerate(keys):
+                if kind == 'lay':
+                    out[row] = b[i]
+            return out
         if not wet or any(per_hair):
             # laid again (each hair's colour kept in the stamp), or dry: no carry
             for (kind, row), stamp, keep in zip(keys, stamps, per_hair):
@@ -4864,6 +5214,7 @@ def _bristles_on_gpu(texture, stamps, view, box):
         model = BristleStroke(QRect(box.x(), box.y(), box.width(), box.height()), buffers=False)
         g = GpuBristleStroke(layer, model)
         try:
+            g.dry_from(texture, stamps, view)       # 🛢 Oil's Dry: broken on the canvas's tooth
             segs = _bristle_segments_again(model, texture, stamps, view)
             if segs is None:
                 g.add(texture, stamps, view)
