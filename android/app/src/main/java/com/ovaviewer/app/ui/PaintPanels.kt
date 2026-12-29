@@ -182,6 +182,16 @@ internal fun BrushPanel(vm: ViewerViewModel, onReset: () -> Unit) {
     Section("Stroke")
     SliderRow("Smoothing", "${(b.smoothing * 100).roundToInt()} %", b.smoothing, 0f..1f) { vm.brush = b.copy(smoothing = it) }
     SliderRow("Firmness (stylus pressure)", "${b.firmness}", b.firmness.toFloat(), -50f..50f) { vm.brush = b.copy(firmness = it.roundToInt()) }
+    // ✍ the pen's own top (the desktop's "full pressure at"): kept for every brush
+    SliderRow("Full pressure at (stylus)", "${(b.penTop * 100).roundToInt()} %", b.penTop, 0.3f..1f) { vm.setPenTop(it) }
+    val seen = com.ovaviewer.app.paint.PenSeen.hardPress()
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = { vm.setPenTop(com.ovaviewer.app.paint.PenSeen.fit()) }, enabled = seen > 0f) { Text("Fit to my hand") }
+        Text(
+            if (seen > 0f) "Your hardest presses so far: ${(seen * 100).roundToInt()} %" else "Draw a few strokes with the stylus first",
+            color = Color.Gray, style = MaterialTheme.typography.bodySmall,
+        )
+    }
     if (dabs) {
         SliderRow("Spacing", "${(b.spacing * 100).roundToInt()} %", b.spacing, 0.01f..2f) { vm.brush = b.copy(spacing = it) }
     }
@@ -364,13 +374,20 @@ internal fun TypeSettings(vm: ViewerViewModel) {
             SliderRow("Wet (picks up paint)", "${(b.flatWet * 100).roundToInt()} %", b.flatWet, 0f..1f) { vm.brush = b.copy(flatWet = it) }
         }
     }
-    if (b.mode == BrushMode.PAINT && vm.paintDoc?.activeLayer?.impasto == true &&
-        (b.tip.bristles || b.tip == BrushTip.ROUND || b.tip == BrushTip.TEXTURE)) {
-        // ⛰ on an impasto layer the brush pushes the paint it passes - by its own swatch
-        Section("Impasto")
-        SliderRow("Move (pushes the paint)", "${(b.move * 100).roundToInt()} %", b.move, 0f..1f) { vm.brush = b.copy(move = it) }
+    if ((b.mode == BrushMode.PAINT || b.mode == BrushMode.KNIFE) && vm.paintDoc?.activeLayer?.impasto == true) {
+        // ⛰ on an impasto layer the paint has thickness (the desktop's "Thick paint")
+        Section("Thick paint (impasto)")
+        SliderRow("Body (how thick it lays)", "${(b.body * 100).roundToInt()} %", b.body, 0f..3f) { vm.brush = b.copy(body = it) }
+        SliderRow("Heap (left where it lifts)", "${(b.heap * 100).roundToInt()} %", b.heap, 0f..3f) { vm.brush = b.copy(heap = it) }
+        if (b.mode == BrushMode.PAINT) {
+            SliderRow("Furrows (the hairs' grooves)", "${(b.comb * 100).roundToInt()} %", b.comb, 0f..1f) { vm.brush = b.copy(comb = it) }
+        }
+        if (b.mode == BrushMode.PAINT && (b.tip.bristles || b.tip == BrushTip.ROUND || b.tip == BrushTip.TEXTURE)) {
+            // ... and the brush pushes the paint it passes - by its own swatch
+            SliderRow("Move (pushes the paint)", "${(b.move * 100).roundToInt()} %", b.move, 0f..1f) { vm.brush = b.copy(move = it) }
+        }
         Text(
-            "The paint under the brush is pushed to its own front and sides - its hairs, its tip's shape - as you paint.",
+            "Paint builds up where the brush passes again in one stroke. Move pushes the paint under the brush to its own front and sides.",
             color = Color.Gray, style = MaterialTheme.typography.bodySmall,
         )
     }
@@ -585,7 +602,13 @@ internal fun LayersPanel(doc: PaintDoc, onBake: () -> Unit = {}, onEdges: () -> 
         TextButton(onClick = {
             doc.activeLayer?.let {
                 if (it.locked) return@let       // (🔒 locked: not cleared)
-                doc.snapshot(it); it.bitmap.eraseColor(0); doc.touched()
+                doc.snapshot(it); it.bitmap.eraseColor(0)
+                // ⛰ its thickness cleared with it (undo brings it back)
+                it.thick?.let { m ->
+                    it.thickUndo = m.cut(android.graphics.Rect(0, 0, m.w, m.h))
+                    m.v.fill(com.ovaviewer.app.paint.ThickMap.ONE.toByte()); m.changed(null)
+                }
+                doc.touched()
             }
         }) { Text("Clear layer") }
     }

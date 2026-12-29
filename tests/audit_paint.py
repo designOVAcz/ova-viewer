@@ -11,7 +11,7 @@ FAIL: the display left the graphics card, a step over its limit, or one of FORBI
 (the CPU putting layers together, lighting impasto, laying tooth, running effects over
 paint) ran at all. Run it after any change to painting; a FAIL is a defect to fix.
 21-30: the other brushes (knife, spray, a picture tip building up, hairs, bristles, rake,
-soft, pencil, ink); 31-37: the fill tools and a free line; 38-39: History. With it: check_wet_paint.py
+soft, pencil, ink); 31-37: the fill tools and a free line; 38-39: History. 40-43: a dirty brush; 44: the bristles' colour jitter every speck; 45: Blend at Spacing 1. With it: check_wet_paint.py
 (a wet canvas keeps every stroke once its paint has run or bled).
 
 A point's time includes what the CPU does for it; anything in WATCH taking 3 ms or more
@@ -33,7 +33,10 @@ LIMITS = {'down': 60.0, 'pt': 8.0, 'up': 60.0, 'undo': 40.0, 'redo': 40.0}     #
 # known and open - not an accepted state: reported under "open", outside "check", so that
 # a new failure is not lost among them. Take a line out when its work is done.
 OPEN = {'34 studio, fill: gradient': "the whole sheet's gradient (made on the card) is read back, drawn into the "
-                                     "layer's image and sent up again, ~70 ms: it needs layers kept on the card"}
+                                     "layer's image and sent up again, ~70 ms: it needs layers kept on the card",
+        '44 studio, oil, colour jitter every speck': "a pen event takes 5-10 ms here (limit 8), run to run: the hairs' "
+                                                     "fine streaks and a colour a hair in _bristle_instances (~70 ms "
+                                                     "a stroke) - so it was before the colours drifted along the stroke"}
 
 # CPU image work watched (reported with its ms)
 WATCH = ('_paint_layer_stack', '_paint_marks', '_canvas_lit', '_canvas_tooth', '_tooth_device', '_effect_chain',
@@ -198,6 +201,40 @@ def body(v, pump, r, home):
             after=lambda: (v.toggle_free_line_drawing(False), v.free_draw_tool_btn.setChecked(True)), tool='line')
     measure('38 plain, History (the picture painted back)', 'plain', prep=lambda: (v.set_brush_setting('mode', 'history'), setattr(v, 'line_thickness', 70)))
     measure('39 studio, picture half, History', 'picture', prep=lambda: (v.set_brush_setting('mode', 'history'), setattr(v, 'line_thickness', 70)))
+
+    def dirty(source, tex=None):
+        # a dirty brush: yellow still on it, all of it
+        def go():
+            if tex is not None:
+                v.set_brush_texture(tex)
+            v.set_brush_setting('dirty', 80)
+            v.set_brush_setting('dirty_from', source)
+            v._dirt = {'own': v.line_color.rgb() & 0xFFFFFF, 'rgb': 0xEBC828, 'left': 1.0,
+                       'trail': None, 'used': True}
+        return go
+
+    def clean():
+        v.set_brush_setting('dirty', 0)
+        v.set_brush_setting('dirty_from', 'colour')
+        v.wash_brush()
+
+    measure('40 studio, dirty brush (the oil brush, the colour before)', prep=dirty('colour'), after=clean)
+    measure('41 studio, dirty brush, round pen', prep=dirty('colour', ''), after=clean)
+    measure('42 studio, dirty brush from the canvas', prep=dirty('canvas'), after=clean)
+    measure('43 studio, dirty brush, bristles', prep=dirty('colour', brushes.BRISTLES), after=clean)
+    def specks():
+        for k_, v_ in (('jitter_on', True), ('hue_jitter', 6), ('sat_jitter', 20), ('val_jitter', 25),
+                       ('jitter_per_stamp', 'particles')):
+            v.set_brush_setting(k_, v_)
+
+    def no_specks():
+        for k_, v_ in (('hue_jitter', 0), ('sat_jitter', 0), ('val_jitter', 0), ('jitter_per_stamp', False)):
+            v.set_brush_setting(k_, v_)
+
+    measure('44 studio, oil, colour jitter every speck', prep=specks, after=no_specks)
+    measure('45 studio, Blend, the hair tip, Spacing 1', prep=lambda: (
+        v.set_brush_texture(brushes.HAIRS), v.set_brush_setting('mode', 'blend'), v.set_brush_setting('flat', False),
+        v.set_brush_setting('spacing', 1), v.set_brush_setting('mix', 8), setattr(v, 'line_thickness', 154)))
     r['check'] = 'FAIL: ' + '; '.join(failed) if failed else 'PASS'
 
 

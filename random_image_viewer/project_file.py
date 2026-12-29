@@ -138,6 +138,16 @@ def _raw_image(zf, name, image):
     image through an ordinary PNG loses the faint edges of soft strokes)."""
     import cv2
     import numpy as np
+    if image.format() == QImage.Format_RGBA64_Premultiplied:
+        # 16 bits a channel: its very words, as a 16-bit 4-channel PNG (R G B A as they lie)
+        w, h = image.width(), image.height()
+        arr = np.frombuffer(image.constBits(), np.uint16, count=image.bytesPerLine() * h // 2).reshape(
+            h, image.bytesPerLine() // 2)[:, :w * 4].reshape(h, w, 4)
+        ok, data = cv2.imencode('.png', np.ascontiguousarray(arr), [cv2.IMWRITE_PNG_COMPRESSION, 2])
+        if not ok:
+            raise ValueError("layer image not encoded")
+        zf.writestr(name, data.tobytes(), compress_type=zipfile.ZIP_STORED)
+        return {'entry': name, 'w': w, 'h': h, 'png': True, 'deep': True}
     image = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
     w, h = image.width(), image.height()
     arr = np.frombuffer(image.constBits(), np.uint8).reshape(h, image.bytesPerLine())[:, :w * 4]
@@ -186,6 +196,13 @@ def _read_raw_image(zf, info):
     import cv2
     import numpy as np
     data = zf.read(info['entry'])
+    if info.get('deep'):
+        arr = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+        if arr is None or arr.dtype != np.uint16 or arr.ndim != 3 or arr.shape[2] != 4:
+            raise ValueError("16-bit layer image unreadable")
+        arr = np.ascontiguousarray(arr)
+        h, w = arr.shape[:2]
+        return QImage(arr.data, w, h, w * 8, QImage.Format_RGBA64_Premultiplied).copy()
     if info.get('png'):
         arr = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
         arr = np.ascontiguousarray(arr)
@@ -246,6 +263,7 @@ class _Writer:
                     'body': float(getattr(o, 'body', 1.0) or 0.0),
                     'plough': self.enc(getattr(o, 'plough', None)),
                     'heap': float(getattr(o, 'heap', 1.0) or 0.0),
+                    'comb': float(getattr(o, 'comb', 0.0) or 0.0),
                     'clip': self.enc(getattr(o, 'clip', None)),
                     # 🌊 its paint as it flowed and dried (still flowing: saved as drawn)
                     'flow': (self.enc(o.flow) if (getattr(o, 'flow', None) or {}).get('image') is not None
@@ -334,6 +352,9 @@ class _Reader:
             if kind == 'image':
                 image = QImage()
                 image.loadFromData(self.zf.read(o['entry']), 'PNG')
+                if image.depth() == 64:
+                    # (16 bits a channel: a stroke kept as pixels with the layers that deep)
+                    return image.convertToFormat(QImage.Format_RGBA64_Premultiplied)
                 return image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
             if kind == 'ruler':
                 return RulerLine(o['v'], thickness=o.get('thickness'), color=self.dec(o.get('color')))
@@ -351,6 +372,7 @@ class _Reader:
                     plough['corners'] = [tuple(c) for c in plough['corners']]
                     stroke.plough = plough                  # ⛰ the paint it pushed
                 stroke.heap = float(o.get('heap', 1.0))
+                stroke.comb = float(o.get('comb', 0.0) or 0.0)      # (a stroke from before Furrows: none)
                 stroke.clip = self.dec(o.get('clip'))
                 flow = self.dec(o.get('flow'))
                 if isinstance(flow, dict) and flow.get('image') is not None and flow.get('corners'):
@@ -443,9 +465,10 @@ def snapshot(viewer, thumbnail=True, patches=True):
                  'guides_visible': bool(getattr(viewer, 'guides_visible', True)),
                  'guides_opacity': float(getattr(viewer, 'guides_opacity', 1.0))},
         # 🧴 the real paint canvas the painting was made on (older projects: none - the app's own stays)
-        'real_paint': {'weave': getattr(viewer, 'canvas_weave', '') or '',
+        'real_paint': {'weave': getattr(viewer, 'canvas_weave_set', '') or '',     # (in Look too)
                        'strength': int(getattr(viewer, 'canvas_weave_strength', 55)),
                        'scale': int(getattr(viewer, 'canvas_weave_scale', 100)),
+                       'rough': int(getattr(viewer, 'canvas_roughness', 50)),
                        'tooth': bool(getattr(viewer, 'canvas_tooth', True)),
                        'sheet_color': viewer.sheet_color().name() if hasattr(viewer, 'sheet_color') else None,
                        'wet_canvas': bool(getattr(viewer, 'wet_canvas', False)),

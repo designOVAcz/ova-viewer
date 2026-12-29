@@ -59,6 +59,62 @@ RELIEF_GAIN = 1.0                       # relief (0..1 off its middle) x strengt
 _maps = {}                              # kind -> (relief uint8, height uint8) at full size
 _tiles = OrderedDict()                  # (kind, size, strength) -> QImage
 _heights = OrderedDict()                # (kind, size) -> uint8
+_shaped = OrderedDict()                 # (kind, SURFACE) -> (relief, height) at full size
+
+# The surface, soft .. rough (0..100; 50: the canvas as it was scanned). One canvas kind is
+# one weave; how worn smooth or how harsh it is, is this. It shapes the two maps themselves,
+# once for a setting (kept) - so the view, the tooth, the bleed and thick paint all follow,
+# and nothing is worked out per frame or per stroke:
+#   soft  - the threads rounded off (blurred by up to half a thread), the gaps shallower:
+#           thin paint lies more evenly, the weave shows fainter;
+#   rough - the tops sharpened and made fewer, the gaps wider and deeper, more light and
+#           shade: a dry brush skips, a glaze breaks up, the canvas shows hard.
+SURFACE = 50
+
+
+def set_surface(value):
+    global SURFACE
+    SURFACE = max(0, min(100, int(value)))
+
+
+def cache_key(kind):
+    """*kind* as a key for what is made from its maps (they change with the surface)."""
+    return kind if SURFACE == 50 else f"{kind}~{SURFACE}"
+
+
+def _surfaced(kind):
+    """(relief, height) of *kind* at full size, shaped for SURFACE. Kept."""
+    kind = canon(kind)
+    relief, height = _load(kind)
+    if SURFACE == 50:
+        return relief, height
+    key = (kind, SURFACE)
+    got = _shaped.get(key)
+    if got is not None:
+        _shaped.move_to_end(key)
+        return got
+    t = (SURFACE - 50) / 50.0
+    n = height.shape[0]
+    thread = n / float(KINDS[kind][1] if kind in KINDS else 150)        # map px a thread
+    h = height.astype(np.float32) / 255.0
+    r = (relief.astype(np.float32) - 128.0) / 128.0
+    if t < 0:
+        s = -t
+        sigma = max(0.4, thread * 0.5 * s)
+        h, r = _blur_wrap(h, sigma), _blur_wrap(r, sigma)
+        h = 1.0 - (1.0 - h) * (1.0 - 0.6 * s)
+        r = r * (1.0 - 0.5 * s)
+    else:
+        sigma = max(1.0, thread * 0.5)
+        h = np.clip(h + 1.2 * t * (h - _blur_wrap(h, sigma)), 0.0, 1.0) ** (1.0 + 0.6 * t)
+        r = (r + 0.5 * t * (r - _blur_wrap(r, sigma))) * (1.0 + 0.15 * t)
+        r = r - (float(r.mean()) - float(relief.mean() - 128.0) / 128.0)       # (no darker, no lighter overall)
+    got = (np.clip(128.0 + r * 128.0, 0, 255).astype(np.uint8),
+           np.clip(h * 255.0 + 0.5, 0, 255).astype(np.uint8))
+    _shaped[key] = got
+    while len(_shaped) > 3:
+        _shaped.popitem(last=False)
+    return got
 
 
 def canon(kind):
@@ -163,9 +219,9 @@ def tile(kind, device_px, strength):
     size, see _level); *strength* 0..100. Kept."""
     import cv2
     kind = canon(kind)
-    relief = _load(kind)[0]
+    relief = _surfaced(kind)[0]
     size = _level(relief.shape[0], device_px)
-    key = (kind, size, int(strength))
+    key = (kind, size, int(strength), SURFACE)
     image = _tiles.get(key)
     if image is not None:
         _tiles.move_to_end(key)
@@ -221,9 +277,9 @@ def height_tile(kind, n):
     """(n, n) uint8: the canvas's height, 0..255, one texture tile. Kept."""
     import cv2
     kind = canon(kind)
-    full = _load(kind)[1]
+    full = _surfaced(kind)[1]
     n = max(MIN_TILE, min(full.shape[0], int(n)))
-    key = (kind, n)
+    key = (kind, n, SURFACE)
     got = _heights.get(key)
     if got is None:
         got = full if n == full.shape[0] else cv2.resize(full, (n, n), interpolation=cv2.INTER_AREA)
@@ -261,6 +317,20 @@ def heights_for(kind, tile_side, origin, to_device, box):
                     [back.m12(), back.m22(), back.dy()]])
     return cv2.warpAffine(tile_, M, (int(w), int(h)), flags=cv2.INTER_LINEAR,
                           borderMode=cv2.BORDER_WRAP)
+
+
+def apply_tooth_deep(px, h8, gain):
+    """apply_tooth for 16 bits a channel: *px* (h, w, 4) uint16, premultiplied
+    R G B A, changed in place - the same sum, unrounded until the end."""
+    f32 = np.float32
+    a = px[..., 3].astype(f32) * f32(1.0 / 65535.0)
+    h = h8.astype(f32) * f32(1.0 / 255.0)
+    a2 = np.clip((1.0 + gain) * a - gain * (1.0 - h), 0.0, 1.0)
+    ratio = np.where(a > 0, a2 / np.maximum(a, f32(1e-6)), 0.0)
+    top = a2 * f32(65535.0)
+    for c in range(3):
+        px[..., c] = np.minimum(px[..., c].astype(f32) * ratio, top) + 0.5      # (never past the alpha)
+    px[..., 3] = top + 0.5
 
 
 def apply_tooth(px, h8, gain):

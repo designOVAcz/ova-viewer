@@ -1849,6 +1849,10 @@ class ImageLabel(QLabel):
             # mouse events that follow carry no tilt, so it is kept here.
             self.parent_viewer._tablet_tilt = (event.xTilt(), event.yTilt())
             self.parent_viewer._tablet_tilt_time = time.monotonic()
+            if event.type() in (QTabletEvent.TabletPress, QTabletEvent.TabletMove):
+                # ✒ the pen's own events, counted (services/pen_meter)
+                at = event.position()
+                self.parent_viewer._pen().tablet(event.pressure(), at.x(), at.y(), self.parent_viewer._tablet_tilt)
             if event.pressure() > 0 and event.type() in (QTabletEvent.TabletPress,
                                                          QTabletEvent.TabletMove):
                 # The pen on the tablet (not hovering): a two-finger pan

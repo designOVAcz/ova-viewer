@@ -71,3 +71,8 @@ android/keystore.properties
 tests/iso_*/
 # local only (holds device details)
 android/GUIDE.md
+
+# what tests/run_all.py's checks printed, and a failed picture check's now / diff
+tests/last_run/
+tests/refs/*.now.png
+tests/refs/*.diff.png

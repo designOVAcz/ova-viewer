@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QGridLayout, Q
                                 QToolButton, QSizePolicy, QSizeGrip, QSpinBox)
 from PySide6.QtCore import QTimer, Qt, Signal
 from random_image_viewer.widgets.title_drag import on_title_row
+from random_image_viewer import look
 
 
 class _GroupSwatch(QToolButton):
@@ -250,7 +251,7 @@ class SnappedPaletteWindow(QWidget):
                 sw.setStyleSheet(
                     f"QToolButton {{ background-color: {hex_color};"
                     f" border: 1px solid #444; margin: 0px; border-radius: 3px; }}"
-                    f"QToolButton:hover {{ border: 1px solid #ffcc00; }}"
+                    f"QToolButton:hover {{ border: 1px solid {look.highlight()}; }}"
                 )
                 sw.clicked.connect(lambda checked=False, c=hex_color: self.swatch_clicked.emit(c))
                 sw.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -363,7 +364,7 @@ class SnappedPaletteWindow(QWidget):
             sw.setStyleSheet(
                 f"QToolButton {{ background-color: {hex_color}; color: {ink}; font-size: 7pt;"
                 f" border: 1px solid #444; margin: 0px; padding: 0px; border-radius: 3px; }}"
-                f"QToolButton:hover {{ border: 1px solid #ffcc00; }}")
+                f"QToolButton:hover {{ border: 1px solid {look.highlight()}; }}")
             sw.clicked.connect(lambda checked=False, c=hex_color: self.swatch_clicked.emit(c))
             self._values_layout.addWidget(sw, (i - 1) // self.PER_LINE, (i - 1) % self.PER_LINE)
         self._fit_squares()
@@ -412,7 +413,7 @@ class SnappedPaletteWindow(QWidget):
                     sw.setStyleSheet(
                         f"QToolButton {{ background-color: {hex_color}; color: {ink}; font-size: 7pt;"
                         f" border: 1px solid #444; margin: 0px; padding: 0px; border-radius: 3px; }}"
-                        f"QToolButton:hover {{ border: 1px solid #ffcc00; }}")
+                        f"QToolButton:hover {{ border: 1px solid {look.highlight()}; }}")
                     sw.clicked.connect(lambda checked=False, c=hex_color: self.swatch_clicked.emit(c))
                     lay.addWidget(sw, 0)
                 lay.addStretch(1)               # (left-aligned: columns stay put)

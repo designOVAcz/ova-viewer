@@ -92,13 +92,14 @@ internal class GlLight(private val width: Int, private val height: Int, private 
 
     /**
      * [layerTex] (premultiplied) lit into [litFbo] inside [region] (null: all of it), as [look].
-     * [toothTex] 0: no tooth; else the canvas's heights (512², one tile [toothSide] px), [toothGain].
+     * [toothTex] 0: no tooth; else the canvas's heights (1024², one tile [toothSide] px), [toothGain].
      * [reliefTex] 0: no Cover; else the weave laid over the painting ([reliefSize]², one tile
      * [reliefSide] px), shown at [reliefGain].
      */
     fun light(layerTex: Int, litFbo: Int, region: Rect?, look: ImpastoLook,
               toothTex: Int, toothGain: Float, toothSide: Float,
-              reliefTex: Int, reliefSize: Int, reliefSide: Float, reliefGain: Float) {
+              reliefTex: Int, reliefSize: Int, reliefSide: Float, reliefGain: Float,
+              thickTex: Int = 0, reliefLevel: Int = 0) {
         val whole = Rect(0, 0, width, height)
         val out = Rect(region ?: whole)
         if (!out.intersect(whole)) return
@@ -110,6 +111,9 @@ internal class GlLight(private val width: Int, private val height: Int, private 
         bind(1, if (toothTex != 0) toothTex else layerTex, prep, "heights")
         f1(prep, "tooth", if (toothTex != 0) toothGain else 0f)
         f1(prep, "toothSide", toothSide)
+        // ⛰ how thick the paint stands (ThickMap, a byte a pixel; none: as its coverage says)
+        bind(2, if (thickTex != 0) thickTex else layerTex, prep, "thickMap")
+        f1(prep, "thickOn", if (thickTex != 0) 1f else 0f)
         pass(prep, workFbo[0], read)
         // 2. blurred across, then down
         GLES20.glUseProgram(blur)
@@ -150,6 +154,7 @@ internal class GlLight(private val width: Int, private val height: Int, private 
         f1(lit, "reliefGain", reliefGain)
         f1(lit, "reliefSide", reliefSide)
         f1(lit, "reliefSize", reliefSize.toFloat())
+        f1(lit, "reliefLod", reliefLevel.toFloat())
         pass(lit, litFbo, out)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
     }
@@ -175,6 +180,8 @@ void main() { uv = pos; gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0); }
 precision highp float;
 uniform sampler2D src;
 uniform sampler2D heights;
+uniform sampler2D thickMap;
+uniform float thickOn;
 uniform float tooth;
 uniform float toothSide;
 uniform vec2 size;
@@ -184,11 +191,13 @@ out vec4 o;
 void main() {
     vec4 s = texture(src, uv);
     if (tooth > 0.0 && s.a > 0.0 && s.a < 1.0) {
-        float hh = texture(heights, ((uv * size - 0.5) / toothSide * 512.0 + 0.5) / 512.0).r;
+        float hh = texture(heights, ((uv * size - 0.5) / toothSide * 1024.0 + 0.5) / 1024.0).r;
         s *= clamp((1.0 + tooth) * s.a - tooth * (1.0 - hh), 0.0, 1.0) / s.a;
     }
-    // the coverage; the brightness of the paint as laid (premultiplied)
-    o = vec4(s.a, dot(s.rgb, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
+    // the coverage; the brightness of the paint as laid (premultiplied) and the paint's
+    // height - both times how thick it stands (128 of 255: as the coverage says)
+    float tk = thickOn > 0.0 ? floor(texture(thickMap, uv).r * 255.0 + 0.5) / 128.0 : 1.0;
+    o = vec4(s.a, dot(s.rgb, vec3(0.299, 0.587, 0.114)) * tk, s.a * tk, 1.0);
 }
 """
         // Triangles (a box run twice: weights h + 1 - |k|): first across from the coverage and
@@ -206,7 +215,7 @@ void main() {
     vec4 s = vec4(0.0);
     for (int k = -12; k <= 12; k++) {
         vec4 t = texture(src, uv + dir * float(k));
-        if (first == 1) t = vec4(t.r, t.r, t.g, t.g);
+        if (first == 1) t = vec4(t.b, t.b, t.g, t.g);
         float d = abs(float(k));
         if (d <= 6.0) s.r += (7.0 - d) * t.r;
         s.g += (13.0 - d) * t.g;
@@ -234,7 +243,7 @@ out vec4 o;
 float thick(float a) { return smoothstep(0.3, 0.85, a); }
 void main() {
     float fine = 0.0;
-    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) fine += texture(prep, uv + vec2(float(i), float(j)) * px).r;
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) fine += texture(prep, uv + vec2(float(i), float(j)) * px).b;
     fine /= 9.0;
     vec4 b = texture(blurred, uv);
     float body = b.g;
@@ -249,8 +258,8 @@ void main() {
     if (canvasK > 0.0) {
         // the canvas's threads under this pixel (as RealPaint.heightsInto: whole px, no filtering)
         vec2 p = floor(uv * size);
-        float f = 512.0 / toothSide;
-        ivec2 q = ivec2(mod(floor(p * f), 512.0));
+        float f = 1024.0 / toothSide;
+        ivec2 q = ivec2(mod(floor(p * f), 1024.0));
         r += canvasK * (texelFetch(heights, q, 0).r - 0.5) * (1.0 - thick(body));
     }
     o = vec4(r, mid, body, 1.0);
@@ -271,6 +280,7 @@ uniform float coverK;
 uniform float reliefGain;
 uniform float reliefSide;
 uniform float reliefSize;
+uniform float reliefLod;
 uniform vec2 size;
 uniform vec2 px;
 in vec2 uv;
@@ -328,11 +338,10 @@ void main() {
     vec3 c = min(s.rgb / s.a * shade + sp, 1.0) * a;
     if (coverK > 0.0) {
         // Cover: what the weave laid over the painting takes out, given back as far as the
-        // paint is thick (as RealPaint.reliefInto picks the weave: whole px, no filtering)
-        vec2 p = floor(uv * size);
-        float f = reliefSize / reliefSide;
-        ivec2 q = ivec2(mod(floor(p * f), reliefSize));
-        float sv = (floor(texelFetch(relief, q, 0).r * 255.0 + 0.5) - 128.0) / 128.0;
+        // paint is thick. Read as the screen lays the weave (RealPaint.drawCanvas, reliefInto):
+        // its halved copy reliefLod, between its px - whole px of the full one did not cancel it
+        vec2 p = floor(uv * size) + 0.5;
+        float sv = (textureLod(relief, p / reliefSide, reliefLod).r * 255.0 - 128.0) / 128.0;
         float wa = abs(sv) * reliefGain;
         float wc = sv > 0.0 ? wa : 0.0;
         float cov = coverK * thick(body);

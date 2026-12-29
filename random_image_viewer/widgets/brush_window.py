@@ -12,89 +12,33 @@ from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QToolB
                                QListWidget, QListWidgetItem, QComboBox, QCheckBox,
                                QAbstractItemView, QListView, QScrollArea, QFrame, QSizePolicy,
                                QApplication, QSlider, QPushButton)
-from PySide6.QtCore import Qt, Signal, QSize, QEvent, QTimer
+from PySide6.QtCore import Qt, Signal, QSize, QEvent, QTimer, QSettings
 from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor
 
 from random_image_viewer.widgets.clickable_slider import ClickableSlider
 from random_image_viewer.widgets.title_drag import on_title_row
+from random_image_viewer.widgets.fold_section import Section
 
 SWATCH = 40
 SHAPE_SWATCH = 64       # a brush's shape (the tip it is shaped by): big enough to read
 
 # The panel's folding sections: key, title, open at first. What is used all
 # the time (mode, size, opacity, the mode's own sliders) stays above them.
-SECTIONS = (('tip', "Tip", True), ('stamps', "Stamps", False), ('stroke', "Stroke", True),
-            ('jitter', "Colour jitter", False), ('marks', "Lines && shapes", False))
+SECTIONS = (('presets', "Presets", True), ('tip', "Tip", True), ('thick', "Thick paint (impasto)", False),
+            ('stamps', "Stamps", False), ('stroke', "Stroke", True),
+            ('jitter', "Colour jitter", False), ('dirty', "Dirty brush", False), ('marks', "Lines && shapes", False))
 # ... and where each slider row goes (the mode's own: above them, None)
 _SLIDER_SECTION = {'smoothing': 'stroke', 'pressure_curve': 'stroke',
                    'spacing': 'stamps', 'angle': 'stamps', 'angle_jitter': 'stamps',
                    'scatter': 'stamps', 'size_jitter': 'stamps',
+                   'body': 'thick', 'move': 'thick', 'heap': 'thick', 'comb': 'thick',
                    'hue_jitter': 'jitter', 'sat_jitter': 'jitter', 'val_jitter': 'jitter',
-                   'jitter_settle': 'jitter'}
+                   'jitter_settle': 'jitter', 'dirty': 'dirty', 'dirty_length': 'dirty'}
 _TIP_PREFIXES = ('water_', 'soft_', 'spray_', 'hair_', 'rake_', 'charcoal_', 'oil_', 'pencil_', 'ink_', 'flat_')
 _MODE_PREFIXES = ('smear_', 'push_', 'noise_', 'distort_', 'fan_', 'sharpen_')
 
 
-class _Section(QWidget):
-    """A folding part of the panel: a header line (▾ open / ▸ shut, with a
-    short note of what is set inside while shut) over its rows."""
-
-    toggled = Signal(str, bool)
-
-    def __init__(self, key, title, parent=None):
-        super().__init__(parent)
-        self.key, self.title, self._note = key, title, ""
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-        self.head = QPushButton()
-        self.head.setCheckable(True)
-        self.head.setChecked(True)
-        self.head.setFlat(True)
-        self.head.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.head.setFocusPolicy(Qt.NoFocus)
-        self.head.setCursor(Qt.PointingHandCursor)
-        self.head.setStyleSheet(
-            "QPushButton, QPushButton:checked, QPushButton:pressed { text-align: left;"
-            " background: transparent; border: none; border-top: 1px solid #3a3d40;"
-            " color: #8fb0d0; padding: 5px 0 3px 0; font-weight: 600; }"
-            "QPushButton:hover { color: #c4dcf2; }")
-        self.head.toggled.connect(self._on_head)
-        outer.addWidget(self.head)
-        self.body = QWidget()
-        self.rows = QVBoxLayout(self.body)
-        self.rows.setContentsMargins(0, 2, 0, 3)
-        self.rows.setSpacing(5)
-        outer.addWidget(self.body)
-        self._show_title()
-
-    def is_open(self):
-        return self.head.isChecked()
-
-    def set_open(self, on):
-        self.head.blockSignals(True)
-        self.head.setChecked(bool(on))
-        self.head.blockSignals(False)
-        self.body.setVisible(bool(on))
-        self._show_title()
-
-    def set_note(self, note):
-        if note != self._note:
-            self._note = note
-            self._show_title()
-
-    def _on_head(self, on):
-        self.body.setVisible(on)
-        self._show_title()
-        self.toggled.emit(self.key, on)
-
-    def _show_title(self):
-        open_ = self.head.isChecked()
-        text = f"{'▾' if open_ else '▸'}  {self.title}"
-        if self._note and not open_:
-            text += f"   · {self._note}"
-        self.head.setText(text)
-        self.head.setToolTip(("Click to fold " if open_ else "Click to open ") + self.title.replace("&&", "&"))
+_Section = Section      # (the folding part: shared with 📚 Layers)
 
 
 class BrushWindow(QWidget):
@@ -109,6 +53,11 @@ class BrushWindow(QWidget):
     closed = Signal()
     drag_finished = Signal()                # moved by hand (it leaves / rejoins the dock)
     gradient_colour_requested = Signal()    # 🌈 the swatch clicked: the app's colour picker for it
+    preset_chosen = Signal(object)          # a preset (drawing/brush_presets) clicked: that brush in hand
+    preset_save_requested = Signal()        # the brush in hand kept as a preset
+    preset_import_requested = Signal()      # .ovabrush files brought in
+    preset_export_requested = Signal(object)    # the chosen preset written out as a file to pass on
+    preset_delete_requested = Signal(object)
 
     WIDTH = 250
 
@@ -177,6 +126,10 @@ class BrushWindow(QWidget):
         ('water_paper', 'Paper', (0, 100), '%',
          "Watercolor: the paper's tooth, from fine (hot press) to coarse (rough). The "
          "paper is the same under every stroke, fixed to the picture"),
+        ('water_dry', 'Dry', (0, 100), '%',
+         "Watercolor: dry brush - little paint on the brush, so it skips the paper's "
+         "ridges and leaves white specks all through the mark, more where you press "
+         "lightly. Best on coarse Paper with Wet low. 0 %: a whole wash"),
         ('water_body', 'Body', (0, 100), '%',
          "Watercolor: how much the pigment covers as well as glazes - 0 % a pure "
          "transparent glaze (white and pale colours lay almost nothing, as in real "
@@ -221,6 +174,10 @@ class BrushWindow(QWidget):
          "\u26F0 Impasto: the paint heaped where the brush lifts off - what it still carried, "
          "left there (a palette knife: its lips where it set down and lifted). 0 %: none. "
          "Going back over a place without lifting builds the paint up as well"),
+        ('comb', 'Furrows', (0, 100), '%',
+         "\u26F0 Impasto: the grooves the hairs comb along the stroke into its paint - what makes "
+         "thick paint read as thick (more with Body up; the layer's Depth and Gloss light them). "
+         "0 %: a smooth coat. A palette knife leaves none"),
         ('oil_wet', 'Wet', (0, 100), '%',
          "Oil: how much the brush picks up the wet paint it crosses and carries it on - "
          "wet into wet, colours mixing on the canvas. 0: clean paint each stroke"),
@@ -309,6 +266,13 @@ class BrushWindow(QWidget):
          "first strokes of a colour, then less - down to about a third of it, never to none. "
          "A new colour or brush brings it back. Higher: it fades sooner. 0 % (as it comes): "
          "it never fades"),
+        ('dirty', 'Dirty', (0, 100), '%',
+         "Dirty brush: the brush is not washed between colours. A stroke starts with this much "
+         "of what was on the brush before mixed into your colour, and comes clean as it paints. "
+         "Not random like the jitter: the same colours give the same stroke. 0 %: a clean brush"),
+        ('dirty_length', 'Lasts', (1, 100), 'x',
+         "Dirty brush: how long the old paint lasts, in brush widths of painting - after this "
+         "many, about a third of it is left. What one stroke leaves, the next starts with"),
     )
 
     def __init__(self, parent=None):
@@ -346,7 +310,7 @@ class BrushWindow(QWidget):
         header.setContentsMargins(0, 0, 0, 0)
         title = self._title_label = QLabel("\U0001F58C Brush")
         title.setCursor(Qt.SizeAllCursor)
-        title.setToolTip("Drag here to move the panel")
+        title.setToolTip("Click to fold the panel to this row / open it again · drag to move it")
         header.addWidget(title, 1)
         reset_btn = QToolButton()
         reset_btn.setText("↺")
@@ -354,6 +318,13 @@ class BrushWindow(QWidget):
         reset_btn.setToolTip("Reset the brush settings to the defaults "
                              "(keeps the tip, mode, size and colour)")
         reset_btn.clicked.connect(self.reset_requested)
+        pin_btn = QToolButton()
+        pin_btn.setText("\U0001F4CC")
+        pin_btn.setFixedSize(20, 20)
+        pin_btn.setToolTip("Keep sliders at the top: the few you use stay in sight while their parts "
+                           "stay folded (also: right-click a slider's name)")
+        pin_btn.clicked.connect(lambda: self._pin_menu(pin_btn.mapToGlobal(pin_btn.rect().bottomLeft())))
+        header.addWidget(pin_btn)
         header.addWidget(reset_btn)
         close_btn = QToolButton()
         close_btn.setText("✕")
@@ -386,6 +357,56 @@ class BrushWindow(QWidget):
             section.toggled.connect(self._on_section)
             self._sections[key] = section
         self._row_shown = {}
+
+        # 📌 the sliders kept at the top (see _pin): a copy of each, moving its own in its part
+        self._pin_box = QWidget()
+        self._pin_rows = QVBoxLayout(self._pin_box)
+        self._pin_rows.setContentsMargins(0, 0, 0, 2)
+        self._pin_rows.setSpacing(5)
+        self._pin_box.hide()
+        self._pins = {}             # key -> (row widget, slider, value label)
+        top.addWidget(self._pin_box)
+        # 🖌 Presets, first: a brush by its name - what most painting starts with
+        top.addWidget(self._sections['presets'])
+        rows = self._sections['presets'].rows
+        self._presets = QListWidget()
+        self._presets.setViewMode(QListView.ListMode)
+        self._presets.setMovement(QListView.Static)
+        self._presets.setIconSize(QSize(20, 20))
+        self._presets.setUniformItemSizes(True)     # (one below the other: the names in full)
+        self._presets.setTextElideMode(Qt.ElideRight)
+        self._presets.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._presets.setSelectionMode(QAbstractItemView.SingleSelection)
+        self._presets.setStyleSheet("QListWidget { background: #1f2123; border: 1px solid #3a3d40; }")
+        self._presets.setFixedHeight(26 * 6 + 6)
+        self._presets.setToolTip("A brush with everything set: click one to paint with it")
+        self._presets.itemClicked.connect(self._on_preset)
+        rows.addWidget(self._presets)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self._tool_button("＋", "Keep the brush in hand - tip, mode, size, opacity and every "
+                                             "setting - as a preset of your own", self.preset_save_requested.emit))
+        row.addWidget(self._tool_button("⤓", "Bring in presets: .ovabrush files (someone else's, or your own "
+                                             "from another computer)", self.preset_import_requested.emit))
+        self._preset_export = self._tool_button(
+            "⤒", "Write the chosen preset out as a .ovabrush file to pass on - a picture tip goes inside it",
+            lambda: self._preset_do(self.preset_export_requested))
+        row.addWidget(self._preset_export)
+        self._preset_delete = self._tool_button("✕", "Remove the chosen preset (your own ones; the app's stay)",
+                                                lambda: self._preset_do(self.preset_delete_requested))
+        row.addWidget(self._preset_delete)
+        row.addStretch(1)
+        rows.addLayout(row)
+
+        # ⛰ Thick paint: what its four sliders are, in sight
+        about = QLabel("On a layer with Impasto on (Layers: Thick oil).\n"
+                       "Body: how thick the paint is laid.\n"
+                       "Move: how much paint the brush pushes along.\n"
+                       "Heap: the blob left where it lifts.\n"
+                       "Furrows: the grooves its hairs comb.")
+        about.setWordWrap(True)
+        about.setStyleSheet("color: #8a9096; font-size: 11px;")
+        self._sections['thick'].rows.addWidget(about)
 
         mode_row = QHBoxLayout()
         mode_row.setContentsMargins(0, 0, 0, 0)
@@ -661,6 +682,17 @@ class BrushWindow(QWidget):
                 self._sections[_SLIDER_SECTION.get(key, 'stamps')].rows.addLayout(row)
             self._sliders[key] = (slider, value, unit)
             self._slider_rows[key] = (name, slider, value)
+            name.setContextMenuPolicy(Qt.CustomContextMenu)
+            name.customContextMenuRequested.connect(
+                lambda at, k=key, lab=name: self._pin_one_menu(k, lab.mapToGlobal(at)))
+        self._slider_names = {key: label for key, label, _r, _u, _t in self._SLIDERS}
+        # a shut part is still set: a drag sideways along its header moves its main slider
+        for part, key, what in (('stamps', 'spacing', "the spacing"), ('stroke', 'smoothing', "the smoothing"),
+                                ('thick', 'body', "the paint's body")):
+            if key in self._sliders:
+                self._sections[part].set_scrub(self._sliders[key][0], what)
+        for key in self._pinned_keys():
+            self._pin(key, True, keep=False)
 
         # 💧 the wash's shape: round, or one of the tips
         self._water_shape = QComboBox()
@@ -719,6 +751,22 @@ class BrushWindow(QWidget):
         self._jitter_on.toggled.connect(lambda on: self._emit('jitter_on', on))
         inner.addWidget(self._jitter_on)
         inner.addWidget(self._jitter_mode)
+
+        self._dirty_from = QComboBox()
+        self._dirty_from.addItem("Dirty with: the colour before", 'colour')
+        self._dirty_from.addItem("Dirty with: the paint it touches", 'canvas')
+        self._dirty_from.setToolTip(
+            "Where the dirt comes from. The colour before: pick a new colour and the one you "
+            "painted with stays on the brush - blue after yellow starts green. The paint it "
+            "touches: every stroke starts with the colour that is on the canvas where the "
+            "brush comes down")
+        self._dirty_from.currentIndexChanged.connect(
+            lambda i: self._emit('dirty_from', self._dirty_from.itemData(i)))
+        self._dirty_wash = QPushButton("Wash the brush")
+        self._dirty_wash.setToolTip("Cleans the brush now: the next stroke is your colour alone")
+        self._dirty_wash.clicked.connect(lambda: self._emit('dirty_wash', True))
+        self._sections['dirty'].rows.addWidget(self._dirty_from)
+        self._sections['dirty'].rows.addWidget(self._dirty_wash)
 
         self._jitter_marks = QCheckBox("Jitter lines && shapes too")
         self._jitter_marks.setToolTip(
@@ -870,7 +918,8 @@ class BrushWindow(QWidget):
                                  self._size_pressure, self._opacity_pressure]
 
         for key, _title, _open in SECTIONS:
-            top.addWidget(self._sections[key])
+            if key != 'presets':            # (that one is at the very top)
+                top.addWidget(self._sections[key])
         top.addStretch(1)
         for slider in body.findChildren(QSlider):
             slider.installEventFilter(self)     # (the wheel scrolls the panel when it scrolls)
@@ -947,6 +996,32 @@ class BrushWindow(QWidget):
         self._quiet = False
         self._show_current(chosen)
 
+    def set_presets(self, presets, current=None):
+        """*presets*: [(preset dict, QImage of its tip or None)] - the app's first, then the
+        user's own; *current*: the name of the one in hand, if it is one."""
+        self._presets.clear()
+        for preset, thumb in presets:
+            icon = QIcon(QPixmap.fromImage(thumb)) if thumb is not None else self._round_icon()
+            item = QListWidgetItem(icon, preset['name'])
+            item.setData(Qt.UserRole, preset)
+            own = "" if preset.get('built_in') else "\n(your own)"
+            item.setToolTip(preset['name'] + ("\n" + preset['note'] if preset.get('note') else "") + own)
+            self._presets.addItem(item)
+            if current is not None and preset['name'] == current:
+                self._presets.setCurrentItem(item)
+
+    def _on_preset(self, item):
+        if item is not None and not self._quiet:
+            # (a moment later: taking it in hand fills this list again, and that
+            # must not happen inside the list's own click)
+            preset = item.data(Qt.UserRole)
+            QTimer.singleShot(0, lambda: self.preset_chosen.emit(preset))
+
+    def _preset_do(self, signal):
+        item = self._presets.currentItem()
+        if item is not None:
+            signal.emit(item.data(Qt.UserRole))
+
     def _on_mode(self, index):
         self._mode_value = self._mode.itemData(index)
         self._show_mix()
@@ -1010,6 +1085,7 @@ class BrushWindow(QWidget):
         self._angle_mode.setCurrentIndex(self._angle_mode.findData(settings['angle_mode']))
         self._jitter_mode.setCurrentIndex(self._jitter_mode.findData(settings['jitter_per_stamp']))
         self._jitter_marks.setChecked(bool(settings.get('jitter_marks', False)))
+        self._dirty_from.setCurrentIndex(max(0, self._dirty_from.findData(settings.get('dirty_from', 'colour'))))
         self._jitter_on.setChecked(bool(settings.get('jitter_on', True)))
         self._lines_paint.setChecked(bool(settings.get('lines_paint', True)))
         self._gradient_kind.setCurrentIndex(max(0, self._gradient_kind.findData(settings.get('gradient', 'linear'))))
@@ -1044,6 +1120,8 @@ class BrushWindow(QWidget):
         opened = settings.get('panel_open')
         if isinstance(opened, str):
             opened = set(filter(None, opened.split(',')))
+            if 'v2' not in opened:
+                opened.add('presets')       # (kept before there were presets: they start open)
             for key, section in self._sections.items():
                 section.set_open(key in opened)
         self._settings = dict(settings)
@@ -1122,11 +1200,128 @@ class BrushWindow(QWidget):
                 widget.setVisible(shown)
             self._fit_soon()
 
+    # ── 📌 the few sliders in use, kept at the top ───────────────────
+    #
+    # A pinned slider is a second one at the top of the panel that moves the real one in
+    # its part (and follows it), so the part can stay folded. Which ones: kept in the
+    # settings ("brush_pinned"), for every brush alike. One that the brush in hand does
+    # not have (a tip's own, another mode's) is not shown until it does.
+
+    @staticmethod
+    def _pinned_keys():
+        try:
+            kept = QSettings("OvaViewer", "RandomImageViewer").value("brush_pinned", "")
+        except Exception:
+            kept = ""
+        return [k for k in str(kept or "").split(',') if k]
+
+    def pinned(self):
+        return list(self._pins)
+
+    def _pin(self, key, on, keep=True):
+        if key not in self._sliders:
+            return
+        if on and key not in self._pins:
+            real, _value, unit = self._sliders[key]
+            row = QWidget()
+            lay = QHBoxLayout(row)
+            lay.setContentsMargins(0, 0, 0, 0)
+            name = QLabel(self._slider_names.get(key, key))
+            name.setFixedWidth(52)
+            name.setToolTip("Kept at the top. Right-click: take it off")
+            name.setContextMenuPolicy(Qt.CustomContextMenu)
+            name.customContextMenuRequested.connect(
+                lambda at, k=key, lab=name: self._pin_one_menu(k, lab.mapToGlobal(at)))
+            lay.addWidget(name)
+            slider = ClickableSlider(Qt.Horizontal)
+            slider.setRange(real.minimum(), real.maximum())
+            slider.setValue(real.value())
+            slider.setToolTip(real.toolTip())
+            slider.valueChanged.connect(real.setValue)      # -> _on_slider, as its own
+            lay.addWidget(slider, 1)
+            value = QLabel(f"{real.value()}{unit}")
+            value.setFixedWidth(36)
+            value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            lay.addWidget(value)
+            self._pin_rows.addWidget(row)
+            self._pins[key] = (row, slider, value)
+        elif not on and key in self._pins:
+            row, _slider, _value = self._pins.pop(key)
+            self._pin_rows.removeWidget(row)
+            row.deleteLater()
+        if keep:
+            try:
+                QSettings("OvaViewer", "RandomImageViewer").setValue("brush_pinned", ','.join(self._pins))
+            except Exception:
+                pass
+        self._sync_pins()
+        self._fit_soon()
+
+    def _sync_pins(self):
+        """Each pinned slider as its real one stands: value, whether it can be moved, and
+        in sight only while the brush in hand has it."""
+        any_shown = False
+        for key, (row, slider, value) in getattr(self, '_pins', {}).items():
+            real, _label, unit = self._sliders[key]
+            if slider.value() != real.value():
+                slider.blockSignals(True)
+                slider.setValue(real.value())
+                slider.blockSignals(False)
+            value.setText(f"{real.value()}{unit}")
+            slider.setEnabled(real.isEnabled())
+            shown = not real.isHidden()
+            if row.isHidden() == shown:
+                row.setVisible(shown)
+                self._fit_soon()
+            any_shown = any_shown or shown
+        box = getattr(self, '_pin_box', None)
+        if box is not None and box.isHidden() == any_shown:
+            box.setVisible(any_shown)
+            self._fit_soon()
+
+    def _pin_one_menu(self, key, at):
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        on = key in self._pins
+        menu.addAction("Take it off the top" if on else "\U0001F4CC Keep at the top of the panel",
+                       lambda: self._pin(key, not on))
+        menu.exec(at)
+
+    def _pin_menu(self, at):
+        """📌 in the title row: every slider the brush in hand has, part by part, to tick."""
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        head = menu.addAction("Keep at the top")
+        head.setEnabled(False)
+        titles = {k: t.replace('&&', '&') for k, t, _o in SECTIONS}
+        last = None
+        for key, label, _r, _u, _t in self._SLIDERS:
+            real = self._sliders.get(key, (None,))[0]
+            if real is None or (real.isHidden() and key not in self._pins):
+                continue            # (not this brush's)
+            if key.startswith(_MODE_PREFIXES):
+                part = "This mode"
+            elif key.startswith(_TIP_PREFIXES):
+                part = "This tip"
+            else:
+                part = titles.get(_SLIDER_SECTION.get(key, 'stamps'), "")
+            if part != last:
+                menu.addSeparator()
+                last = part
+            act = menu.addAction(f"{label}   ({part})")
+            act.setCheckable(True)
+            act.setChecked(key in self._pins)
+            act.toggled.connect(lambda on, k=key: self._pin(k, on))
+        if self._pins:
+            menu.addSeparator()
+            menu.addAction("Take all off", lambda: [self._pin(k, False) for k in list(self._pins)])
+        menu.exec(at)
+
     # ── folding sections, and the panel's height ─────────────────────
 
     def _on_section(self, _key, _on):
         self._fit_soon()
-        self._emit('panel_open', ','.join(k for k, sec in self._sections.items() if sec.is_open()))
+        self._emit('panel_open', ','.join(['v2'] + [k for k, sec in self._sections.items() if sec.is_open()]))
 
     def _show_notes(self):
         """What is set inside each section, on its header while it is folded."""
@@ -1140,28 +1335,64 @@ class BrushWindow(QWidget):
             stamps.append("jitter")
         self._sections['stamps'].set_note(" · ".join(stamps))
         self._sections['stroke'].set_note(f"smooth {int(s.get('smoothing', 25))}%")
+        self._sections['thick'].set_note(f"body {int(s.get('body', 100))}% · furrows {int(s.get('comb', 40))}%")
         hsv = [(n, int(s.get(k, 0))) for n, k in (('H', 'hue_jitter'), ('S', 'sat_jitter'),
                                                   ('V', 'val_jitter'))]
         amounts = " ".join(f"{n}{v}" for n, v in hsv if v)
         if amounts and not s.get('jitter_on', True):
             amounts = f"off ({amounts} kept)"
         self._sections['jitter'].set_note(amounts or "off")
+        dirty = int(s.get('dirty', 0) or 0)
+        self._sections['dirty'].set_note(
+            f"{dirty}% · {'canvas' if s.get('dirty_from') == 'canvas' else 'colour before'}" if dirty else "off")
         marks = [name for name, key in (("gradient", 'shape_gradient'), ("texture", 'shape_texture'),
                                         ("line gradient", 'line_gradient'), ("stars", 'shape_stars'),
                                         ("line stars", 'line_stars')) if s.get(key)]
         if not s.get('lines_paint', True):
             marks.insert(0, "guides")
         self._sections['marks'].set_note(", ".join(marks) or "plain")
+        self._sync_pins()
 
     def _fit_soon(self):
         if not getattr(self, '_fit_pending', False):
             self._fit_pending = True
             QTimer.singleShot(0, self._fit)
 
+    # ── folded to its title row (a click on it, as the tool panels fold) ──
+
+    def folded(self):
+        return bool(getattr(self, '_folded', False))
+
+    def set_folded(self, on, keep=True):
+        on = bool(on)
+        self._folded = on
+        self._scroll.setVisible(not on)
+        if keep:
+            try:
+                QSettings("OvaViewer", "RandomImageViewer").setValue("brush_window_folded", on)
+            except Exception:
+                pass
+        # (once the layouts have taken the change in: straight away the window
+        # still asked for the height it had)
+        QTimer.singleShot(0, self._refold)
+
+    def _refold(self):
+        for holder in (self._scroll.parentWidget(), self):
+            layout = holder.layout() if holder is not None else None
+            if layout is not None:
+                layout.invalidate()
+                layout.activate()
+        if self.folded():
+            self.resize(self.width(), self.sizeHint().height())
+        else:
+            self._fit()
+
     def _fit(self):
         """As tall as what is in it - but never past the screen: then the
         part under the header scrolls."""
         self._fit_pending = False
+        if self.folded():
+            return
         self._body.adjustSize()
         want = self._body.sizeHint().height()
         screen = self.screen() or QApplication.primaryScreen()
@@ -1219,6 +1450,8 @@ class BrushWindow(QWidget):
         label.setText(f"{value}{unit}")
         if getattr(self, '_settings', None) is not None:
             self._settings[key] = value
+            if not self._quiet:
+                self._show_notes()      # (its part's header says the value: read while it is scrubbed)
         self._emit(key, value)
 
     def _shape_rebuild(self):
@@ -1307,6 +1540,13 @@ class BrushWindow(QWidget):
     def showEvent(self, event):
         self._no_key_toggles()
         super().showEvent(event)
+        if not hasattr(self, '_folded'):
+            try:
+                was = QSettings("OvaViewer", "RandomImageViewer").value("brush_window_folded", False)
+            except Exception:
+                was = False
+            if str(was).lower() in ('true', '1'):
+                self.set_folded(True, keep=False)
         self._fit_soon()
 
     # ── drag by the header ────────────────────────────────────────
@@ -1317,16 +1557,23 @@ class BrushWindow(QWidget):
             self._drag_offset = (event.globalPosition().toPoint() - self.frameGeometry().topLeft()
                                  if on_title_row(self, self._title_label, event) else None)
             self._dragged = False
+            self._press_at = event.globalPosition().toPoint()
             event.accept()
 
     def mouseMoveEvent(self, event):
         if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
+            # (a few px of a shaky click is still a click: it folds the panel)
+            if not self._dragged and (event.globalPosition().toPoint() - self._press_at).manhattanLength() < 5:
+                return
             self.move(event.globalPosition().toPoint() - self._drag_offset)
             self._dragged = True
             event.accept()
 
     def mouseReleaseEvent(self, event):
+        on_title = self._drag_offset is not None
         self._drag_offset = None
         if getattr(self, '_dragged', False):
             self._dragged = False
             self.drag_finished.emit()
+        elif on_title and event.button() == Qt.LeftButton:
+            self.set_folded(not self.folded())

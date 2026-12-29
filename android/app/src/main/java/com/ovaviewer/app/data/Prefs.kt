@@ -68,6 +68,11 @@ class Prefs(context: Context) {
         get() = p.getFloat("guideWidth", 1f)
         set(v) = p.edit().putFloat("guideWidth", v).apply()
 
+    /** ✍ The stylus pressure that counts as a full press (1: the pen's whole range). */
+    var penTop: Float
+        get() = p.getFloat("penTop", 1f)
+        set(v) = p.edit().putFloat("penTop", v).apply()
+
     /** ▦ One colour for all the guide lines (ARGB), 0: each grid its own. */
     var guideColour: Int
         get() = p.getInt("guideColour", 0)

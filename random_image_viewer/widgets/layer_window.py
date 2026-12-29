@@ -12,12 +12,13 @@ widget through ``set_layers`` and listens to its signals.
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QToolButton,
                                QListWidget, QListWidgetItem, QComboBox, QAbstractItemView,
                                QCheckBox, QStyledItemDelegate, QStyle)
-from PySide6.QtCore import Qt, Signal, QEvent, QRectF, QPointF, QSize
+from PySide6.QtCore import Qt, Signal, QEvent, QRectF, QPointF, QSize, QSettings
 from PySide6.QtGui import QPainter, QColor, QPen, QPainterPath
 
 from random_image_viewer.drawing.layers import BLEND_MODES
 from random_image_viewer.widgets.clickable_slider import ClickableSlider
 from random_image_viewer.widgets.title_drag import on_title_row
+from random_image_viewer.widgets.fold_section import Section
 
 # 👁 Visibility as an eye (as in Photoshop, Krita ...), not a tick box.
 EYE_ON = QColor(214, 219, 224)
@@ -218,6 +219,7 @@ class LayerWindow(QWidget):
     canvas_requested = Signal()
     import_requested = Signal()             # 📥 a PNG / picture onto this layer
     edges_requested = Signal()              # ⌇ the picture's edges, on transparency, onto a new layer
+    pass_requested = Signal(str)            # ◫ a pass of the picture (passes.PASSES) onto a new layer
     remove_requested = Signal()
     merge_requested = Signal()              # ⤓ the selected layer merged into the one below
     all_visible_requested = Signal()        # 👁 all layers hidden / the same ones shown again
@@ -232,8 +234,11 @@ class LayerWindow(QWidget):
     drag_finished = Signal()                # moved by hand (it leaves / rejoins the dock)
 
     WIDTH = 220
-    ROW_H = 30
+    ROW_H = 28
     MAX_ROWS = 8
+    MIN_ROWS = 2
+    # the parts that fold: key, title - shut until opened (kept in "layer_panel_open")
+    SECTIONS = (('picture', "Picture && background"), ('impasto', "Impasto"))
 
     def __init__(self, parent=None):
         super().__init__(
@@ -267,6 +272,7 @@ class LayerWindow(QWidget):
             "}"
             "QLabel { color: #b7bcc1; }"
         )
+        bg.setFixedWidth(self.WIDTH)    # (the layout sizes the window: hold the width here)
         outer.addWidget(bg)
 
         inner = QVBoxLayout(bg)
@@ -275,9 +281,9 @@ class LayerWindow(QWidget):
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        self._header = QLabel("\U0001F4DA Layers")
-        self._header.setCursor(Qt.SizeAllCursor)
-        self._header.setToolTip("Drag here to move the panel")
+        self._header = QLabel("\U0001F4DA  Layers")
+        self._header.setStyleSheet("font-size: 14px; font-weight: 600; color: #e8ebee;")
+        self._header.setToolTip("Click: fold the panel to this row, and open it again. Drag: move it")
         header.addWidget(self._header, 1)
         close_btn = QToolButton()
         close_btn.setText("✕")
@@ -286,12 +292,28 @@ class LayerWindow(QWidget):
         close_btn.clicked.connect(self.closed)
         header.addWidget(close_btn)
         inner.addLayout(header)
+        # everything under the title: put away when the panel is folded to its title row
+        self._body = QWidget()
+        body = QVBoxLayout(self._body)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(6)
+        inner.addWidget(self._body)
+        self._sections = {}
+        opened = self._opened_sections()
+        for key, title in self.SECTIONS:
+            section = self._sections[key] = Section(key, title)
+            section.set_open(key in opened)
+            section.toggled.connect(self._on_section)
+        picture_part, impasto_part = self._sections['picture'].rows, self._sections['impasto'].rows
 
         self._blend = QComboBox()
         self._blend.addItems(list(BLEND_MODES))
         self._blend.setToolTip("Blend mode: how this layer mixes with what is under it")
         self._blend.currentTextChanged.connect(self._on_blend)
-        inner.addWidget(self._blend)
+        blend_row = QHBoxLayout()
+        blend_row.setContentsMargins(0, 0, 0, 0)
+        blend_row.addWidget(self._blend, 1)
+        body.addLayout(blend_row)
 
         opacity_row = QHBoxLayout()
         opacity_row.setContentsMargins(0, 0, 0, 0)
@@ -305,15 +327,15 @@ class LayerWindow(QWidget):
         self._opacity_label.setFixedWidth(36)
         self._opacity_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         opacity_row.addWidget(self._opacity_label)
-        inner.addLayout(opacity_row)
+        body.addLayout(opacity_row)
 
-        self._effects = QCheckBox("✨ Effects apply to this layer")
+        self._effects = QCheckBox("✨")
         self._effects.setToolTip(
-            "Run the view's effects (LUT, contrast, curves, value / colour groups, edges ...) "
+            "✨ Effects apply to this layer. Run the view's effects (LUT, contrast, curves, value / colour groups, edges ...) "
             "over this layer's paint too, as if it were part of the picture. Off: the paint "
             "sits on top, untouched. On for new layers")
         self._effects.toggled.connect(self._on_effects)
-        inner.addWidget(self._effects)
+        blend_row.addWidget(self._effects)
 
         # ⛰ Impasto: the layer's paint lit as relief, its sliders under it
         # while it is on.
@@ -376,7 +398,7 @@ class LayerWindow(QWidget):
             " padding: 2px; outline: 0; }")
         self._list.currentRowChanged.connect(self._on_row)
         self._list.itemChanged.connect(self._on_item)
-        inner.addWidget(self._list)
+        body.addWidget(self._list)
 
         # Under the layers, fixed: the picture, the canvas under it, and the
         # background at the very bottom - the stack reads top to bottom.
@@ -395,7 +417,7 @@ class LayerWindow(QWidget):
             "The picture's blend mode: how it mixes with the canvas under it (or the background)")
         self._picture_blend.currentTextChanged.connect(self._on_picture_blend)
         picture_row.addWidget(self._picture_blend)
-        inner.addLayout(picture_row)
+        picture_part.addLayout(picture_row)
         picture_opacity_row = QHBoxLayout()
         picture_opacity_row.setContentsMargins(0, 0, 0, 0)
         picture_opacity_row.addWidget(QLabel("   Opacity"))
@@ -409,7 +431,7 @@ class LayerWindow(QWidget):
         self._picture_opacity_label.setFixedWidth(36)
         self._picture_opacity_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         picture_opacity_row.addWidget(self._picture_opacity_label)
-        inner.addLayout(picture_opacity_row)
+        picture_part.addLayout(picture_opacity_row)
         self._under = EyeCheck("📄 Canvas")
         self._under.setToolTip(
             "The sketch's middle grey sheet under the picture, the size of it (made by "
@@ -417,7 +439,7 @@ class LayerWindow(QWidget):
             "tick 🖼 Picture to see the picture under your paint again")
         self._under.hide()      # no row until a new sketch makes the canvas
         self._under.toggled.connect(self._on_under)
-        inner.addWidget(self._under)
+        picture_part.addWidget(self._under)
 
         # Layer 0: always at the bottom, so it is a fixed row and not in the list
         background_row = QHBoxLayout()
@@ -440,9 +462,11 @@ class LayerWindow(QWidget):
             "colour on the swatch turns it back to that colour")
         self._background_clear.toggled.connect(self.background_clear_toggled)
         background_row.addWidget(self._background_clear)
-        inner.addLayout(background_row)
+        picture_part.addLayout(background_row)
 
-        buttons = QHBoxLayout()
+        # two short rows, not one long one: nine buttons side by side were
+        # wider than the panel and pushed it out past its width
+        buttons = QVBoxLayout()
         buttons.setContentsMargins(0, 0, 0, 0)
         buttons.setSpacing(4)
         self._add_btn = self._tool_button("+", "New layer above this one", self.add_requested.emit)
@@ -457,14 +481,15 @@ class LayerWindow(QWidget):
                   "Enter applies. Ctrl+Z takes it away",
             self.import_requested.emit)
         self._edges_btn = self._tool_button(
-            "⌇", "Edges of the picture onto a new layer - just the lines, on transparency. In ◧ "
-                 "Studio it lies over the canvas on the left, matched to the picture: set its "
-                 "blend (Screen, Difference ...) and opacity to check your painting against the "
-                 "reference - the picture on the right stays as it is. Sensitivity and colour "
-                 "as the ✨ Edges effect's",
-            self.edges_requested.emit)
+            "⌇", "A pass of the picture onto a new layer: its edges (just the lines, on "
+                 "transparency), its values, its colour blocks, warm and cool, its depth ... "
+                 "Pick one from the list. In ◧ Studio it lies over the canvas on the left, "
+                 "matched to the picture: set its blend and opacity to check your painting "
+                 "against the reference - the picture on the right stays as it is. Edges take "
+                 "the sensitivity and colour of the ✨ Edges effect",
+            self._pass_menu)
         self._remove_btn = self._tool_button(
-            "−", "Delete this layer and its marks (no undo)", self.remove_requested.emit)
+            "🗑", "Delete this layer and its marks (no undo)", self.remove_requested.emit)
         self._merge_btn = self._tool_button(
             "⤓", "Merge down (Ctrl+E): this layer into the one below, as you see them - its "
                  "blend mode (Overlay, Multiply ...) and opacity baked into the paint. The "
@@ -476,21 +501,46 @@ class LayerWindow(QWidget):
                   "(those hidden before stay hidden)", self.all_visible_requested.emit)
         self._up_btn = self._tool_button("▲", "Move up", lambda: self.move_requested.emit(1))
         self._down_btn = self._tool_button("▼", "Move down", lambda: self.move_requested.emit(-1))
-        for btn in (self._add_btn, self._canvas_btn, self._import_btn, self._edges_btn,
-                    self._merge_btn, self._remove_btn, self._all_eye_btn, self._up_btn,
-                    self._down_btn):
-            buttons.addWidget(btn)
-        buttons.addStretch(1)
-        inner.addLayout(buttons)
-
+        # Grouped by what belongs together, a thin line between the groups:
+        # new layers | what is brought in  -  then, for the layer chosen:
+        # its place | merge | all eyes ... and the bin alone at the far end,
+        # away from the rest so it is not hit by mistake.
+        def divider():
+            line = QWidget()
+            line.setFixedSize(1, 16)
+            line.setStyleSheet("background-color: #4a4d50;")
+            return line
+        for groups, last in (
+                (((self._add_btn, self._canvas_btn), (self._import_btn, self._edges_btn)), None),
+                (((self._up_btn, self._down_btn), (self._merge_btn,), (self._all_eye_btn,)),
+                 self._remove_btn)):
+            line = QHBoxLayout()
+            line.setContentsMargins(0, 0, 0, 0)
+            line.setSpacing(4)
+            for n, group in enumerate(groups):
+                if n:
+                    line.addWidget(divider())
+                for btn in group:
+                    line.addWidget(btn)
+            line.addStretch(1)
+            if last is not None:
+                line.addWidget(last)
+            buttons.addLayout(line)
+        # (the buttons right under the list they act on; the parts that fold below them)
+        body.insertLayout(body.indexOf(self._list) + 1, buttons)
+        body.addWidget(self._sections['picture'])
         # ⛰ Impasto at the very bottom: its sliders come and go with the
         # layer chosen, and above the list they made the list jump each time.
-        rule = QWidget()
-        rule.setFixedHeight(1)
-        rule.setStyleSheet("background: #4a4d50;")
-        inner.addWidget(rule)
-        inner.addWidget(self._impasto)
-        inner.addWidget(self._impasto_box)
+        self._impasto.setText("⛰ On for this layer")
+        impasto_part.addWidget(self._impasto)
+        impasto_part.addWidget(self._impasto_box)
+        body.addWidget(self._sections['impasto'])
+        # shut, a part is still set: a drag sideways along its header
+        self._sections['picture'].set_scrub(self._picture_opacity, "the picture's opacity",
+                                            when=self._picture.isChecked)
+        self._sections['impasto'].set_scrub(self._impasto_sliders['depth'][0], "the relief's depth",
+                                            when=self._impasto.isChecked)
+        self._show_notes()
 
     @staticmethod
     def _dot(colour):
@@ -504,6 +554,19 @@ class LayerWindow(QWidget):
         p.drawEllipse(1, 1, 10, 10)
         p.end()
         return QIcon(pix)
+
+    def _pass_menu(self):
+        from PySide6.QtWidgets import QMenu
+        from random_image_viewer import passes
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        for entry in passes.PASSES:
+            if entry is None:
+                menu.addSeparator()
+                continue
+            key, name, tip = entry
+            menu.addAction(name, lambda k=key: self.pass_requested.emit(k)).setToolTip(tip)
+        menu.exec(self._edges_btn.mapToGlobal(self._edges_btn.rect().bottomLeft()))
 
     @staticmethod
     def _tool_button(text, tip, slot):
@@ -529,9 +592,10 @@ class LayerWindow(QWidget):
             item.setData(LOCK_ROLE, bool(getattr(layer, 'locked', False)))
             self._list.addItem(item)
         position = self._layers.index(active)
+        self._header.setText("\U0001F4DA  " + active.name)       # (read while folded too)
         self._list.setCurrentRow(len(self._layers) - 1 - position)
         self._list.setFixedHeight(
-            self.ROW_H * min(self.MAX_ROWS, max(3, len(self._layers))) + 8)
+            self.ROW_H * min(self.MAX_ROWS, max(self.MIN_ROWS, len(self._layers))) + 8)
         self._blend.setCurrentText(active.blend)
         self._opacity.setValue(active.opacity)
         self._opacity_label.setText(f"{active.opacity}%")
@@ -584,18 +648,22 @@ class LayerWindow(QWidget):
         self._under.setVisible(under_canvas is not None)
         self._under.setChecked(bool(under_canvas))
         self._quiet = False
+        self._show_notes()
         self.adjustSize()
 
     def _on_picture(self, on):
+        self._show_notes()
         if not self._quiet:
             self.picture_toggled.emit(on)
 
     def _on_picture_opacity(self, value):
         self._picture_opacity_label.setText(f"{value}%")
+        self._show_notes()
         if not self._quiet:
             self.picture_opacity_changed.emit(value)
 
     def _on_picture_blend(self, mode):
+        self._show_notes()
         if not self._quiet:
             self.picture_blend_changed.emit(mode)
 
@@ -673,8 +741,8 @@ class LayerWindow(QWidget):
         for key, (slider, value, unit) in self._impasto_sliders.items():
             slider.setValue(int(values[key]))
             value.setText(f"{int(values[key])}{unit}")
-        if self._impasto_box.isVisibleTo(self) != bool(settings):
-            self._impasto_box.setVisible(bool(settings))
+        self._impasto_box.setVisible(bool(settings))
+        self._show_notes()
 
     def _impasto_look(self, which):
         """The sliders set to one of impasto.py's looks, told once."""
@@ -688,14 +756,16 @@ class LayerWindow(QWidget):
             self.impasto_changed.emit(self._impasto_values())
 
     def _on_impasto_toggled(self, on):
-        if self._impasto_box.isVisibleTo(self) != on:
-            self._impasto_box.setVisible(on)
-            self.adjustSize()
+        self._impasto_box.setVisible(on)
+        self._show_notes()
+        self.adjustSize()
         if not self._quiet:
             self.impasto_changed.emit(self._impasto_values() if on else None)
 
     def _on_impasto_slider(self, key, value, unit, label):
         label.setText(f"{value}{unit}")
+        if key == 'depth':
+            self._show_notes()
         if not self._quiet and self._impasto.isChecked():
             self.impasto_changed.emit(self._impasto_values())
 
@@ -707,16 +777,82 @@ class LayerWindow(QWidget):
             self._drag_offset = (event.globalPosition().toPoint() - self.frameGeometry().topLeft()
                                  if on_title_row(self, self._header, event) else None)
             self._dragged = False
+            self._press_at = event.globalPosition().toPoint()
             event.accept()
 
     def mouseMoveEvent(self, event):
         if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
+            # (a few px of a shaky click is still a click: it folds the panel)
+            if not self._dragged and (event.globalPosition().toPoint() - self._press_at).manhattanLength() < 5:
+                return
             self.move(event.globalPosition().toPoint() - self._drag_offset)
             self._dragged = True
             event.accept()
 
     def mouseReleaseEvent(self, event):
+        on_title = self._drag_offset is not None
         self._drag_offset = None
         if getattr(self, '_dragged', False):
             self._dragged = False
             self.drag_finished.emit()
+        elif on_title and event.button() == Qt.LeftButton:
+            self.set_folded(not self.folded())
+
+    # ── folded to its title row (a click on it, as 🖌 Brush and the tool panels fold) ──
+
+    def folded(self):
+        return bool(getattr(self, '_folded', False))
+
+    def set_folded(self, on, keep=True):
+        on = bool(on)
+        self._folded = on
+        self._body.setVisible(not on)
+        if keep:
+            try:
+                QSettings("OvaViewer", "RandomImageViewer").setValue("layer_window_folded", on)
+            except Exception:
+                pass
+        self.adjustSize()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not hasattr(self, '_folded'):
+            try:
+                was = QSettings("OvaViewer", "RandomImageViewer").value("layer_window_folded", False)
+            except Exception:
+                was = False
+            self.set_folded(str(was).lower() in ('true', '1'), keep=False)
+
+    # ── the parts that fold ──
+
+    @staticmethod
+    def _opened_sections():
+        try:
+            kept = QSettings("OvaViewer", "RandomImageViewer").value("layer_panel_open", "")
+        except Exception:
+            kept = ""
+        return {k for k in str(kept or "").split(',') if k}
+
+    def _on_section(self, _key, _open):
+        try:
+            QSettings("OvaViewer", "RandomImageViewer").setValue(
+                "layer_panel_open", ','.join(k for k, sec in self._sections.items() if sec.is_open()))
+        except Exception:
+            pass
+        self.adjustSize()
+
+    def _show_notes(self):
+        """What is set inside each part, on its header while it is shut."""
+        sections = getattr(self, '_sections', None)
+        if not sections or not hasattr(self, '_background_clear'):
+            return                  # (still being built)
+        if not self._picture.isChecked():
+            note = "hidden"
+        else:
+            note = f"{self._picture_opacity.value()}%"
+            if self._picture_blend.currentText() != 'Normal':
+                note = self._picture_blend.currentText() + " " + note
+        sections['picture'].set_note(note)
+        depth = self._impasto_sliders.get('depth')
+        sections['impasto'].set_note(
+            f"depth {depth[0].value()}%" if self._impasto.isChecked() and depth else "off")

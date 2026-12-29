@@ -27,6 +27,7 @@ from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QImage, QImageReader, QImageIOHandler
 
 from random_image_viewer.services.thumbnails import _decode_with_pillow
+from random_image_viewer.colour_profile import to_srgb
 
 AHEAD_SECONDS = 2.0                     # how far ahead of the play head to decode
 FRAME_BUDGET_BYTES = 768 * 1024 ** 2    # all decoded frames together
@@ -48,7 +49,7 @@ def decode_frame(path, box):
             fit_box = box.transposed()
         if size.width() > fit_box.width() or size.height() > fit_box.height():
             reader.setScaledSize(size.scaled(fit_box, Qt.KeepAspectRatio))
-    image = reader.read()
+    image = to_srgb(reader.read())
     if image.isNull():
         image = _decode_with_pillow(path, max(box.width(), box.height()))
     if image.isNull():

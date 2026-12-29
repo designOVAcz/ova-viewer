@@ -18,6 +18,7 @@ from PySide6.QtCore import Qt, Signal, QSize
 from PySide6.QtGui import QPixmap, QPainter, QColor, QIcon
 
 from random_image_viewer.widgets.title_drag import on_title_row
+from random_image_viewer import look
 
 
 class PaletteGallery(QWidget):
@@ -132,7 +133,7 @@ class PaletteGallery(QWidget):
             b.setChecked(i == current)
             b.setStyleSheet("QToolButton { background: #222; border: 2px solid #34363a; border-radius: 4px;"
                             " padding: 1px; }"
-                            "QToolButton:hover { border: 2px solid #ffcc00; }"
+                            "QToolButton:hover { border: 2px solid " + look.highlight() + "; }"
                             "QToolButton:checked { border: 2px solid #7aa2ff; }")
             b.clicked.connect(lambda _c=False, k=i: self._pick(k))
             self._grid.addWidget(b, i // columns, i % columns)

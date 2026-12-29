@@ -251,6 +251,7 @@ uniform float reachBack;
 uniform float travel;
 uniform int half_;
 uniform int n;
+uniform int deep;           // 1: 16 bits a channel - the pixels left unrounded
 void main() {
     ivec2 p = here();
     vec4 old = meta == 1 ? texelFetch(metaTex, p, 0) : texelFetch(pix, p, 0);
@@ -268,7 +269,7 @@ void main() {
         vec4 here_ = old * 255.0;
         vec4 lay = texelFetch(info, ivec2(hair, 4), 0);
         vec4 colour = here_ + (lay - here_) * mc.r;
-        frag = clamp(floor(colour + 0.5), 0.0, 255.0) / 255.0;
+        frag = (deep == 1 ? clamp(colour, 0.0, 255.0) : clamp(floor(colour + 0.5), 0.0, 255.0)) / 255.0;
     }
 }
 """
@@ -279,6 +280,7 @@ uniform sampler2D pix;
 uniform sampler2D metaTex;
 uniform float travel;
 uniform float fadeLen;
+uniform int deep;           // 1: 16 bits a channel - shown unrounded
 void main() {
     ivec2 p = here();
     vec4 m = texelFetch(metaTex, p, 0);
@@ -288,7 +290,7 @@ void main() {
         float e = clamp((travel - m.g) / fadeLen, 0.0, 1.0);
         a *= s * s * (3.0 - 2.0 * s) * e * e * (3.0 - 2.0 * e);
     }
-    frag = floor(texelFetch(pix, p, 0) * 255.0 * a + 0.5) / 255.0;
+    frag = deep == 1 ? texelFetch(pix, p, 0) * a : floor(texelFetch(pix, p, 0) * 255.0 * a + 0.5) / 255.0;
 }
 """
 
@@ -426,13 +428,16 @@ def _pooled(name, w, h, fmt=GL_RGBA32F, layer=False):
     """A buffer kept from stroke to stroke (made, and freed, with the GPU
     brush's context current - not at every pen-down). *layer*: a GpuLayer
     (it uploads a QImage), else an FBO."""
-    key = (name, w, h, fmt, layer)
+    # (16 bits a channel, gpu_paint.DEEP: the pixels a stroke works on kept in half floats -
+    # a Blend's smear is a run of fine steps, and 8 bits rounded each one as it was laid)
+    deep = bool(layer and gp.DEEP)
+    key = (name, w, h, fmt, layer, deep)
     got = _pool.get(key)
     if got is None:
         for k in [k for k in _pool if k[0] == name]:
             del _pool[k]            # (another size: freed, the context is current)
         if layer:
-            got = gp.GpuLayer(w, h, precision='byte', painter=gp.shared())
+            got = gp.GpuLayer(w, h, precision='half' if deep else 'byte', painter=gp.shared())
         else:
             got = _fbo(w, h, fmt)
         _pool[key] = got
@@ -458,7 +463,7 @@ class _Base:
         else:
             w, h = owner.rect.width(), owner.rect.height()      # (Blend / Smudge: no arrays)
         self.w, self.h = w, h
-        self.preview_fbo = _pooled('preview', w, h, gp.GL_RGBA8)
+        self.preview_fbo = _pooled('preview', w, h, gp.overlay_format())     # (16 bits a channel with the layers)
         self._clear(self.preview_fbo)
         self._scratch = {}
 
@@ -520,19 +525,9 @@ class _Base:
         return tex.textureId(), float(level), (t.m11(), t.m21(), t.dx()), (t.m12(), t.m22(), t.dy())
 
     def read(self, fbo, rect):
-        """*rect* (local px) of *fbo* (RGBA8) as a premultiplied ARGB32 QImage."""
-        f = self.g.f
-        out = QImage(max(1, rect.width()), max(1, rect.height()), QImage.Format_ARGB32_Premultiplied)
-        if rect.isEmpty():
-            out.fill(0)
-            return out
-        fbo.bind()
-        f.glPixelStorei(gp.GL_PACK_ALIGNMENT, 4)
-        f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, out.bytesPerLine() // 4)
-        f.glReadPixels(rect.x(), rect.y(), rect.width(), rect.height(), gp.GL_BGRA, gp.GL_UNSIGNED_BYTE,
-                       out.bits())
-        f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, 0)
-        return out
+        """*rect* (local px) of *fbo* as a premultiplied QImage: ARGB32, or
+        RGBA64 from a 16-bit buffer."""
+        return gp.read_pixels(self.g.f, fbo, rect)
 
     def _local(self, rect):
         return rect.translated(-self.owner.rect.x(), -self.owner.rect.y()).intersected(
@@ -667,10 +662,11 @@ class SmearGL(_Base):
                 continue
             bw, bh = bx1 - bx0, by1 - by0
             lay_u = dict(common_u, origin=(bx0, by0), f=(fx_c, fy_c), u=(ux, uy), v=(vx, vy),
-                         travelled=travelled, reachBack=reach_back, travel=o.travel, half_=half, n=n)
+                         travelled=travelled, reachBack=reach_back, travel=o.travel, half_=half, n=n,
+                         deep=int(bool(gp.DEEP)))
             lay_t = dict(common_t, pix=self.pix.fbo.texture(), info=info.texture(),
                          metaTex=self.meta.texture())
-            s8 = self.scratch('pix', bw, bh, gp.GL_RGBA8)
+            s8 = self.scratch('pix', bw, bh, gp.GL_RGBA16F if gp.DEEP else gp.GL_RGBA8)     # (as deep as the pixels it works on)
             _pass(g, _prog(g, 'lay', _LAY), s8, (0, 0, bw, bh), lay_t, dict(lay_u, meta=0))
             s32 = self.scratch('meta', bw, bh, GL_RGBA32F)
             _pass(g, _prog(g, 'lay', _LAY), s32, (0, 0, bw, bh), lay_t, dict(lay_u, meta=1))
@@ -696,7 +692,8 @@ class SmearGL(_Base):
         _pass(g, _prog(g, 'smear_show', _SMEAR_SHOW), self.preview_fbo,
               (local.x(), local.y(), local.width(), local.height()),
               {'pix': self.pix.fbo.texture(), 'metaTex': self.meta.texture()},
-              {'origin': (0, 0), 'travel': self.owner.travel, 'fadeLen': self.owner.fade})
+              {'origin': (0, 0), 'travel': self.owner.travel, 'fadeLen': self.owner.fade,
+               'deep': int(bool(gp.DEEP))})
         g.f.glFlush()
 
     def compose(self, rect):
@@ -821,7 +818,7 @@ class PushGL(_Base):
         return self.read(self.preview_fbo, local)
 
     def _read_mode(self, rect, mode):
-        out = self.scratch('read', self.w, self.h, gp.GL_RGBA8)
+        out = self.scratch('read', self.w, self.h, gp.overlay_format())
         local = self._show(rect, mode, out)
         return self.read(out, local)
 
@@ -1221,7 +1218,7 @@ class BlendGL(_Base):
                          'maskTex': self.mask.texture()}
                 lay_u = dict(common_u, origin=(bx, by), op=min(1.0, max(0.0, stamp[4])),
                              stepK=step / brushes.OPACITY_STEPS, replaces=int(bool(o.REPLACES)))
-                s8 = self.scratch('bpix', bw, bh, gp.GL_RGBA8)
+                s8 = self.scratch('bpix', bw, bh, gp.GL_RGBA16F if gp.DEEP else gp.GL_RGBA8)
                 _pass(g, _prog(g, 'b_lay', _B_LAY), s8, (0, 0, bw, bh), lay_t, dict(lay_u, pass_=0))
                 _copy_in(self.pix.fbo, (bx, by, bw, bh), s8)
                 sm = self.scratch('bmask', bw, bh, gp.GL_RGBA8)
@@ -1276,7 +1273,7 @@ class BlendGL(_Base):
         return self.read(self.preview_fbo, local)
 
     def _read_mode(self, rect, mode):
-        out = self.scratch('bread', self.w, self.h, gp.GL_RGBA8)
+        out = self.scratch('bread', self.w, self.h, gp.overlay_format())
         local = self._show(rect, mode, out)
         return self.read(out, local)
 

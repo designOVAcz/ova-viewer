@@ -1,10 +1,17 @@
 # Ova Viewer
 
+**Study from your pictures: view, time, paint.**
+
 A fast media viewer and painting companion for Windows, built with PySide6. Images, PDFs, EPUBs, comics, GIFs, videos and music in one window, with layered painting tools and a non-destructive effects stack.
 
 ---
 
 ## Features
+
+**Studying**
+- ◧⏱ **Study session**: pick a folder, a time for a picture and how many. Each picture comes up with a blank canvas beside it; when its time is up the study is kept (the picture and your painting side by side) and the next one comes. At the end, all of them on one sheet. From the welcome card (Study) or the status bar's right-click menu; the sessions are kept in `Pictures\Ova Viewer studies`
+- **Look | Paint** at the right of the status bar: Look puts the paint tools away, Paint puts the folder and slideshow tools away. Click the lit one again and every tool shows, as before
+- 👋 A welcome card at the first start: Look, Practice, Paint, Study
 
 **Viewing**
 - 🖼 Images (JPEG incl. .jfif / .jpe / .pjpeg, PNG / APNG, WebP, AVIF, JPEG XL, TIFF, BMP, JPEG 2000), 📄 PDF (book spreads), 📚 EPUB, 🗜 CBR/CBZ, 🎞 GIF/WebP animations, 🎬 video
@@ -25,7 +32,11 @@ A fast media viewer and painting companion for Windows, built with PySide6. Imag
 - Lines, polylines, lasso / polygon / shape fills, ⬚ select and transform, ✂ crop
 - Lines are paint (brushes smudge and blend them) or guides drawn over it. In a brush mode other than Paint, the line tools run the brush along the line, and the shape tools run it over the whole shape, kept inside it (a lasso in Blend softens just that area; in Erase it cuts it out)
 - 🌈 **Gradient**: linear or radial, the pen colour fading out or into a second colour, mixed in OKLab and dithered (no banding). A guide line shows where it runs while you drag (**Shift**: 15° steps). Shapes can fill with it too. On a Multiply / Overlay layer it shades or lights the painting
-- 📝 New sketch and ◧ **Studio**: a grey canvas beside the picture for copying from reference
+- 📝 New sketch and ◧ **Studio**: a grey canvas beside the picture for copying from reference. **Right-click 📝** for a sketch of a chosen size (Full HD, 4K, A4 / A3 at 300 dpi, 8K, or your own): up to 6144 px it is painted pixel for pixel, and 💾 saves it at exactly its size
+
+**Other programs**
+- 🗂 **PSD with layers** (💾 menu): one file Photoshop, Krita, Clip Studio, Affinity and others open with the layers apart, each with its name, opacity, blend mode and whether it shows; the picture is the bottom layer
+- **Colour profiles**: a picture in Adobe RGB, Display P3 or any other profile is shown as it is meant (converted to sRGB when opened), and saved PNGs and PSDs say they are sRGB
 
 **Layers**
 - 📚 Layers (**L**) with opacity, blend modes, visibility and import of PNGs

@@ -15,7 +15,12 @@ IMAGE_EXTENSIONS = JPEG_EXTENSIONS | {
 # Image formats that can hold an animation; Qt's QMovie plays both of these.
 # (Note .webp is a picture, .webm a video - they are different files.)
 ANIMATED_EXTENSIONS = {'.gif', '.webp'}
-VIDEO_EXTENSIONS = {'.mp4', '.avi', '.mkv', '.mov', '.webm', '.flv', '.wmv'}
+VIDEO_EXTENSIONS = {'.mp4', '.avi', '.mkv', '.mov', '.webm', '.flv', '.wmv',
+                    '.m4v', '.mpg', '.mpeg',
+                    '.ts', '.m2ts', '.mts'}     # MPEG transport stream (TV recordings, camcorders)
+# The names a transport stream shares with TypeScript source: in a folder
+# these are listed only when their bytes are a stream (image_utils.listed).
+SNIFFED_EXTENSIONS = {'.ts', '.mts'}
 # Music: played by the same media player as videos (timeline, volume, loop,
 # autoplay next), shown as a "now playing" card, listed by title in the grid.
 AUDIO_EXTENSIONS = {'.mp3', '.wav', '.flac', '.m4a', '.m4b', '.aac', '.ogg', '.opus', '.wma'}

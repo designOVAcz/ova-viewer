@@ -223,5 +223,5 @@ Flip vertical has no working shortcut: the context menu lists `Ctrl+V`, but
 
 - **Images:** `.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.jp2`, `.j2k`, `.jpf`, `.jpx`
   (animated `.gif` and `.webp` play like a video, with the same controls)
-- **Videos:** `.mp4`, `.avi`, `.mkv`, `.mov`, `.webm`, `.flv`, `.wmv`
+- **Videos:** `.mp4`, `.m4v`, `.avi`, `.mkv`, `.mov`, `.webm`, `.flv`, `.wmv`, `.mpg`, `.mpeg`, `.ts`, `.m2ts`, `.mts`
 - **Documents:** `.pdf`, `.epub`

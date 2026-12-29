@@ -17,8 +17,12 @@ classic top toolbars:
 
 import html
 
-from PySide6.QtWidgets import QLayout, QWidget, QSizePolicy, QLabel, QVBoxLayout
-from PySide6.QtCore import Qt, QRect, QSize, QPoint, Signal
+from PySide6.QtWidgets import (QLayout, QWidget, QSizePolicy, QLabel, QVBoxLayout, QHBoxLayout,
+                               QToolButton)
+from PySide6.QtCore import Qt, QRect, QSize, QPoint, Signal, QEvent, QTimer
+from PySide6.QtGui import QRegion
+
+from random_image_viewer import look
 
 
 class FlowLayout(QLayout):
@@ -156,7 +160,7 @@ class PanelDivider(QWidget):
         super().__init__(parent)
         self.setFixedHeight(1)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.setStyleSheet("background: #5c6066;")
+        self.setStyleSheet("background: #34373D;" if look.is_graphite() else "background: #5c6066;")
 
 
 class FloatingPanel(QWidget):
@@ -166,6 +170,7 @@ class FloatingPanel(QWidget):
     changed = Signal()
 
     RESIZE_MARGIN = 7
+    RADIUS = 16         # (new look) corners: a narrow panel reads as a pill
     MIN_WIDTH = 46
     MAX_WIDTH = 4000
 
@@ -198,16 +203,29 @@ class FloatingPanel(QWidget):
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setMouseTracking(True)
-        self.setStyleSheet(
-            "#FloatingPanel {"
-            "  background-color: rgba(30, 32, 35, 210);"
-            "  border: 1px solid rgba(90, 95, 100, 190);"
-            "  border-radius: 7px;"
-            "}"
-        )
+        graphite = look.is_graphite()
+        if graphite:
+            self.setStyleSheet(
+                "#FloatingPanel {"
+                "  background-color: #1B1C21;"
+                "  border: 1px solid #3A3D45;"
+                f"  border-radius: {self.RADIUS}px;"
+                "}"
+            )
+        else:
+            self.setStyleSheet(
+                "#FloatingPanel {"
+                "  background-color: rgba(30, 32, 35, 210);"
+                "  border: 1px solid rgba(90, 95, 100, 190);"
+                "  border-radius: 7px;"
+                "}"
+            )
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(5, 3, 5, 5)
+        if graphite:
+            outer.setContentsMargins(8, 4, 8, 8)
+        else:
+            outer.setContentsMargins(5, 3, 5, 5)
         outer.setSpacing(2)
 
         # Thin drag handle / title bar. Double-click collapses/expands.
@@ -216,7 +234,7 @@ class FloatingPanel(QWidget):
         self._handle.setAlignment(Qt.AlignCenter)
         self._handle.setStyleSheet(
             "QLabel {"
-            "  color: #b8bcc0;"
+            + ("  color: #A4A9B2;" if graphite else "  color: #b8bcc0;") +
             "  font-size: 8px;"
             "  font-weight: bold;"
             "  letter-spacing: 1px;"
@@ -234,14 +252,26 @@ class FloatingPanel(QWidget):
         # used to wipe out the app's :checked / :hover backgrounds, so an
         # active tool (thin glyphs like the line tools especially) looked off.
         # Say it with selectors, and give active tools a clear highlight.
-        self._content.setStyleSheet(
-            "QWidget { background: transparent; }"
-            "QToolButton:hover, QPushButton:hover { background: rgba(255, 255, 255, 28); }"
-            "QToolButton:checked, QPushButton:checked {"
-            "  background: rgba(255, 255, 255, 102);"        # 40 % white
-            "  border: 1px solid rgba(255, 255, 255, 140); color: #fff; }"
-            "QToolButton:checked:hover, QPushButton:checked:hover {"
-            "  background: rgba(255, 255, 255, 125); }")
+        if graphite:
+            # a quiet light grey: an active tool reads at a glance without shining
+            self._content.setStyleSheet(
+                "QWidget { background: transparent; }"
+                "QToolButton:hover, QPushButton:hover { background: rgba(255, 255, 255, 22); }"
+                "QToolButton { border-radius: 12px; }"
+                "QToolButton:checked, QPushButton:checked {"
+                f"  background: rgba({look.active_rgb()}, 70);"
+                f"  border: 1px solid rgba({look.active_rgb()}, 170); color: #fff; }}"
+                "QToolButton:checked:hover, QPushButton:checked:hover {"
+                f"  background: rgba({look.active_rgb()}, 100); }}")
+        else:
+            self._content.setStyleSheet(
+                "QWidget { background: transparent; }"
+                "QToolButton:hover, QPushButton:hover { background: rgba(255, 255, 255, 28); }"
+                "QToolButton:checked, QPushButton:checked {"
+                "  background: rgba(255, 255, 255, 102);"        # 40 % white
+                "  border: 1px solid rgba(255, 255, 255, 140); color: #fff; }"
+                "QToolButton:checked:hover, QPushButton:checked:hover {"
+                "  background: rgba(255, 255, 255, 125); }")
         self._content.setMouseTracking(True)
         self._flow = FlowLayout(self._content, margin=0, hspacing=4, vspacing=4)
         outer.addWidget(self._content)
@@ -492,6 +522,24 @@ class FloatingPanel(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._move_followers()          # (folded / unfolded: the one under it moves up / down)
+        self._round_off()
+
+    def _round_off(self):
+        """(new look) Over the GPU canvas a panel is a native window - a
+        rectangle, whose corners would show as dark squares outside the
+        rounded border: cut the window itself to the rounded shape."""
+        if not look.is_graphite():
+            return
+        w, h = self.width(), self.height()
+        r = min(self.RADIUS, w // 2, h // 2)
+        if r < 2:
+            self.clearMask()
+            return
+        d = 2 * r
+        shape = QRegion(r, 0, w - d, h) + QRegion(0, r, w, h - d)
+        for x, y in ((0, 0), (w - d, 0), (0, h - d), (w - d, h - d)):
+            shape += QRegion(x, y, d, d, QRegion.Ellipse)
+        self.setMask(shape)
 
     def _snapped(self, pos):
         """*pos* pulled onto a nearby panel's edge: (pos, (panel, side, d) or None)."""
@@ -752,3 +800,115 @@ class FloatingPanel(QWidget):
         self.move(int(x), int(y))
         self.clamp_into_parent()
 
+
+
+class ModePill(QWidget):
+    """The pill at the top middle of the canvas (the new look): one segment
+    per tool panel - File, Paint, Draw, Effects, View. A segment is lit while
+    its panel is open; a click opens the panel (unfolded) or puts it away.
+    The panels themselves are the same ones as ever, wherever they were left.
+    """
+
+    mode_toggled = Signal(str, bool)
+
+    HEIGHT = 34
+    TOP = 8             # px from the canvas's top edge
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("ModePill")
+        self.setCursor(Qt.ArrowCursor)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setFixedHeight(self.HEIGHT)
+        self.setStyleSheet(
+            "#ModePill {"
+            "  background-color: #1F2125;"
+            "  border: 1px solid #3A3D44;"
+            f"  border-radius: {self.HEIGHT // 2}px;"
+            "}"
+            "#ModePill QToolButton {"
+            "  background: transparent; border: none; color: #A4A9B2;"
+            "  font-size: 12px; font-weight: 600; padding: 0 13px;"
+            "  min-height: 26px; max-height: 26px; border-radius: 13px;"
+            "}"
+            "#ModePill QToolButton:hover { background: #2A2D32; color: #E6E7EA; }"
+            "#ModePill QToolButton:checked { background: #3A3D44; border: none; color: #ffffff; }"
+            "#ModePill QToolButton:checked:hover { background: #454952; }"
+        )
+        self._row = QHBoxLayout(self)
+        self._row.setContentsMargins(4, 4, 4, 4)
+        self._row.setSpacing(2)
+        self._buttons = {}      # key -> button
+        self._panels = {}       # key -> the panel it stands for
+        self._sync_soon = QTimer(self)
+        self._sync_soon.setSingleShot(True)
+        self._sync_soon.setInterval(0)
+        self._sync_soon.timeout.connect(self.sync)
+
+    def add_mode(self, key, label, panel, tip=""):
+        btn = QToolButton(self)
+        btn.setText(label)
+        btn.setCheckable(True)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFocusPolicy(Qt.NoFocus)
+        btn.setToolTip(tip)
+        btn.toggled.connect(lambda on, k=key: self.mode_toggled.emit(k, on))
+        self._row.addWidget(btn)
+        self._buttons[key] = btn
+        self._panels[key] = panel
+        panel.installEventFilter(self)
+        panel.changed.connect(self._sync_soon.start)        # (folded / unfolded)
+        self.adjustSize()
+
+    def button(self, key):
+        return self._buttons.get(key)
+
+    @staticmethod
+    def panel_open(panel):
+        return (not panel.isHidden()) and not panel.collapsed
+
+    def sync(self):
+        """Each segment lit as its panel is: open and unfolded."""
+        for key, btn in self._buttons.items():
+            on = self.panel_open(self._panels[key])
+            if btn.isChecked() != on:
+                btn.blockSignals(True)
+                btn.setChecked(on)
+                btn.blockSignals(False)
+
+    def eventFilter(self, obj, event):
+        # (Resize: folded or unfolded, however that came about)
+        if event.type() in (QEvent.Show, QEvent.Hide, QEvent.Resize):
+            self._sync_soon.start()
+        return False
+
+    def place(self):
+        """At the top middle of the canvas."""
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        self.adjustSize()
+        self.move(max(0, (parent.width() - self.width()) // 2), self.TOP)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Over the GPU canvas the pill is a native window, a rectangle: cut
+        # to its rounded shape, or its corners show as dark squares.
+        w, h = self.width(), self.height()
+        if w <= h:
+            self.clearMask()
+            return
+        shape = QRegion(0, 0, h, h, QRegion.Ellipse)
+        shape += QRegion(h // 2, 0, w - h, h)
+        shape += QRegion(w - h, 0, h, h, QRegion.Ellipse)
+        self.setMask(shape)
+
+    # Clicks on the pill never fall through to the canvas behind it.
+    def mousePressEvent(self, event):
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        event.accept()

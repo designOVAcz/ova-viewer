@@ -37,6 +37,7 @@ from .drag_gl import _fbo, _linear, _nearest, _pooled, _prog, _pass, brush_matri
 GL_R16F = 0x822D
 GL_RGBA16F = 0x881A
 GL_MAX = 0x8008
+RUN_OUT = 30.0      # Dry: brush widths of travel until the brush has no paint left
 GL_FUNC_ADD = 0x8006
 
 _failed = False
@@ -67,7 +68,16 @@ uniform sampler2D tip;
 uniform float tipLod;
 uniform vec3 qx;            // layer px -> the tip's uv
 uniform vec3 qy;
+uniform vec2 across;        // unit, crosswise to the stroke here ((0, 0): not known yet)
+uniform float hairSeed;
+uniform float fresh;        // 1 the brush just loaded .. 0 run out (along the stroke)
 out vec4 frag;
+float hash1(float n) { return fract(sin(n * 127.1 + hairSeed) * 43758.5453); }
+float noise1(float x) {
+    float i = floor(x), t = fract(x);
+    t = t * t * (3.0 - 2.0 * t);
+    return mix(hash1(i), hash1(i + 1.0), t);
+}
 void main() {
     // (gl_FragCoord: layer px already - the passes draw into the layer-sized buffers
     // with the viewport placed at the box; the pixel centre is x + 0.5)
@@ -81,7 +91,17 @@ void main() {
         vec2 uv = vec2(dot(qx, q), dot(qy, q));
         disc = (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) ? 0.0 : textureLod(tip, uv, tipLod).a;
     }
-    frag = vec4(disc, min(1.0, opacity) * min(1.0, disc * 3.0), 0.0, 0.0);
+    // dry brush (WaterStroke's Dry): which hairs carry paint - the same hair at the same
+    // place across the tip from dab to dab, so under GL_MAX they draw streaks along the
+    // stroke; 0.5 while the stroke has no direction yet (a dot: no streaks)
+    float ink = 0.5;
+    if (dot(across, across) > 0.5) {
+        float u = dot(p - centre, across) / max(R, 1.0);
+        ink = 0.6 * noise1(u * 7.0) + 0.4 * noise1(u * 19.0 + 11.0);
+        ink = clamp((ink - 0.3) / 0.4, 0.0, 1.0);      // (hairs with paint, hairs without)
+    }
+    float on = disc > 0.0 ? 1.0 : 0.0;
+    frag = vec4(disc, min(1.0, opacity) * min(1.0, disc * 3.0), ink * on, fresh * on);
 }
 """
 
@@ -97,6 +117,7 @@ uniform float cloud;        // ... a bleed tile px
 uniform vec2 seed;          // the bleed's place on its tile
 uniform float wetness;
 uniform float bleed;
+uniform float dryness;      // Dry: the paint skips the paper's ridges all through the mark
 const float TILE = 256.0;
 vec2 pic(vec2 p) { vec3 q = vec3(p, 1.0); return vec2(dot(ix, q), dot(iy, q)); }
 float field(sampler2D t, vec2 p, float px, vec2 shift) {
@@ -113,12 +134,32 @@ float wetArea(ivec2 px, float S) {
     float B = field(bleedTile, p, cloud, seed);
     float t = 0.5 + 0.36 * bleed * B;
     float soft = 0.04 + 0.24 * wetness;
+    vec4 w4 = texelFetch(wet, px, 0);
+    float K = w4.b;
+    // Dry: the hairs without paint reach less far - the mark's ends and sides split into hairs
+    S -= dryness * 0.42 * (1.0 - K);
     float Wa = smooth_(t - soft, t + soft, S);
     float dry = 1.0 - wetness;
     if (dry > 0.05) {
         float G = field(grainTile, p, tooth, vec2(0.0));
         float hole = dry * 0.9 * pow(clamp(1.0 - S, 0.0, 1.0), 1.5) - 0.08;
         Wa *= smooth_(hole - 0.06, hole + 0.06, 1.0 - G);
+    }
+    if (dryness > 0.01) {
+        // little paint on the brush: it stays out of the paper's ridges - in patches
+        // (the dry moments), more at a light touch and where the mark thins out
+        // the paper: its tooth and the coarser lumps of a rough sheet under it (clumps of
+        // specks, not an even stipple)
+        float G = 0.55 * field(grainTile, p, tooth, vec2(0.0))
+                + 0.45 * field(grainTile, p, tooth * 2.9, vec2(37.0, 91.0));
+        G = clamp((G - 0.5) * 1.3 + 0.5, 0.0, 1.0);
+        float C = field(bleedTile, p, cloud * 0.5, seed + vec2(31.0, 73.0));
+        float P = w4.g, F = w4.a;
+        // firm and freshly loaded: nearly whole; a light touch, a dry hair, a dry patch,
+        // the brush run out: only the paper's valleys take paint, then none
+        float thr = dryness * (0.40 - 0.34 * P + 0.34 * C + 0.80 * (0.5 - K) + 0.62 * (1.0 - F)
+                               + 0.25 * pow(clamp(1.0 - S, 0.0, 1.0), 1.5));
+        Wa *= smooth_(thr - 0.035, thr + 0.035, 1.0 - G);
     }
     return Wa;
 }
@@ -178,6 +219,7 @@ void main() {
     float d = P * ((1.0 - 0.38 * edge) + 2.4 * edge * rim);
     d *= 1.0 + grain * 1.5 * (0.5 - G);         // granulation: more in the tooth's valleys
     d *= 1.0 + 0.22 * wetness * B;              // a wet wash dries blotchy
+    d *= mix(1.0, 0.55 + 0.75 * texelFetch(wet, px, 0).b, dryness);    // Dry: thin where a hair had little
     float dd = d * Wa;
     if (heightOnly == 1) { float a = clamp(dd, 0.0, 1.0); frag = vec4(a); return; }
     float idx = floor(clamp(dd * (float(STEPS) / D_MAX), 0.0, float(STEPS) - 1.0));
@@ -257,7 +299,7 @@ class GpuWaterStroke:
         self.wa = _pooled(name + '-wa', w, h, GL_R16F)
         self.b1 = _pooled(name + '-b1', w, h, GL_R16F)
         self.b2 = _pooled(name + '-b2', w, h, GL_R16F)
-        self.out = _pooled(name + '-out', w, h, gp.GL_RGBA8)
+        self.out = _pooled(name + '-out', w, h, gp.overlay_format())
         for fbo in (self.wet, self.wa, self.b1, self.b2, self.out):
             _nearest(g, fbo.texture())
             self._clear(fbo)
@@ -333,12 +375,38 @@ class GpuWaterStroke:
                 if self.rgb is None:
                     self.rgb = _water_rgb(rgb)
                     self.radius = R
+                    self._last = None       # the dab before (layer px): the stroke's direction
+                    self._across = (0.0, 0.0)
+                    self._travel = 0.0      # how far the brush has gone, in its own widths
                     h = (int(x * 73856093) ^ int(y * 19349663)) & 0xFFFF
                     self.seed = (h % 251 * 1.7, (h // 251) % 251 * 2.3)
                 cx = view.m11() * x + view.m21() * y + view.dx()
                 cy = view.m12() * x + view.m22() * y + view.dy()
+                last = getattr(self, '_last', None)
+                if last is not None:
+                    dx, dy = cx - last[0], cy - last[1]
+                    step = math.hypot(dx, dy)
+                    if step > 0.5:
+                        # (turned slowly: a jittery pen does not shake the hairs about)
+                        ax, ay = self._across
+                        nx, ny = -dy / step, dx / step
+                        if ax or ay:
+                            if ax * nx + ay * ny < 0:
+                                nx, ny = -nx, -ny
+                            nx, ny = ax + 0.35 * (nx - ax), ay + 0.35 * (ny - ay)
+                            n = math.hypot(nx, ny) or 1.0
+                            nx, ny = nx / n, ny / n
+                        self._across = (nx, ny)
+                        self._travel = getattr(self, '_travel', 0.0) + step / max(2.0 * R, 1.0)
+                        self._last = (cx, cy)
+                else:
+                    self._last = (cx, cy)
+                # (the brush is dry after about RUN_OUT of its widths)
+                fresh = max(0.0, 1.0 - getattr(self, '_travel', 0.0) / RUN_OUT)
                 uniforms = {'mode': 0, 'centre': (cx, cy), 'R': R, 'opacity': float(opacity), 'tipLod': 0.0,
-                            'qx': (0.0, 0.0, 0.0), 'qy': (0.0, 0.0, 0.0)}
+                            'qx': (0.0, 0.0, 0.0), 'qy': (0.0, 0.0, 0.0),
+                            'across': getattr(self, '_across', (0.0, 0.0)),
+                            'hairSeed': float(self.seed[0]), 'fresh': fresh}
                 textures = {}
                 if self.shaped and tex is not None:
                     level = texture.level(size * scale)
@@ -383,7 +451,8 @@ class GpuWaterStroke:
         cloud = max(0.25, (self.radius or 8.0) / scale * 0.8 / 64.0)
         return {'ix': (inv.m11(), inv.m21(), inv.dx()), 'iy': (inv.m12(), inv.m22(), inv.dy()),
                 'tooth': tooth, 'cloud': cloud, 'seed': self.seed,
-                'wetness': p.get('wet', .55), 'bleed': p.get('bleed', .4)}
+                'wetness': p.get('wet', .55), 'bleed': p.get('bleed', .4),
+                'dryness': p.get('dry', 0.0)}
 
     def preview(self):
         """The wash laid again where the dabs since the last preview reached
@@ -449,14 +518,7 @@ class GpuWaterStroke:
             return out
         g = self.gpu
         g.current()
-        self.out.bind()
-        f = g.f
-        f.glPixelStorei(gp.GL_PACK_ALIGNMENT, 4)
-        f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, out.bytesPerLine() // 4)
-        f.glReadPixels(rect.x(), rect.y(), rect.width(), rect.height(), gp.GL_BGRA, gp.GL_UNSIGNED_BYTE,
-                       out.bits())
-        f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, 0)
-        return out
+        return gp.read_pixels(g.f, self.out, rect)      # (16 bits a channel when the overlay is)
 
     def cancel(self):
         self.gpu.current()
@@ -532,7 +594,7 @@ def render(texture, stamps, view, size, height=False):
         image = stroke.read_overlay(box)
         stroke.cancel()
         if box.topLeft() != QRect(0, 0, w, h).topLeft() or box.size() != QRect(0, 0, w, h).size():
-            full = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+            full = QImage(w, h, image.format())
             full.fill(0)
             from PySide6.QtGui import QPainter
             p = QPainter(full)

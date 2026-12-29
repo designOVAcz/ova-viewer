@@ -55,6 +55,50 @@ GL_UNSIGNED_BYTE = 0x1401
 GL_BGRA = 0x80E1
 GL_RGBA8 = 0x8058
 GL_RGBA16F = 0x881A
+GL_RGBA16 = 0x805B
+GL_RGBA = 0x1908
+GL_UNSIGNED_SHORT = 0x1403
+
+# 16 bits a channel (the app's "deep_layers"): a stroke's overlay - what the
+# brushes compose their stroke into, what is laid into the layer's texture and
+# read back for memory - holds 65536 levels, as the layer does. Off: 8 bits.
+DEEP = False
+
+
+def set_deep(on):
+    global DEEP
+    DEEP = bool(on)
+
+
+def overlay_format():
+    """The internal format of a stroke's overlay framebuffer."""
+    return GL_RGBA16 if DEEP else GL_RGBA8
+
+
+def is_deep(fbo):
+    return fbo.format().internalTextureFormat() == GL_RGBA16
+
+
+def read_pixels(f, fbo, rect):
+    """*rect* of *fbo* as a premultiplied QImage: RGBA64 from a 16-bit
+    framebuffer, ARGB32 from an 8-bit one (row 0 the framebuffer's row 0).
+    The context current."""
+    deep = is_deep(fbo)
+    out = QImage(max(1, rect.width()), max(1, rect.height()),
+                 QImage.Format_RGBA64_Premultiplied if deep else QImage.Format_ARGB32_Premultiplied)
+    if rect.isEmpty():
+        out.fill(0)
+        return out
+    fbo.bind()
+    f.glPixelStorei(GL_PACK_ALIGNMENT, 4)
+    f.glPixelStorei(GL_PACK_ROW_LENGTH, out.bytesPerLine() // (8 if deep else 4))
+    if deep:
+        # (QImage's RGBA64: R G B A, a 16-bit word each)
+        f.glReadPixels(rect.x(), rect.y(), rect.width(), rect.height(), GL_RGBA, GL_UNSIGNED_SHORT, out.bits())
+    else:
+        f.glReadPixels(rect.x(), rect.y(), rect.width(), rect.height(), GL_BGRA, GL_UNSIGNED_BYTE, out.bits())
+    f.glPixelStorei(GL_PACK_ROW_LENGTH, 0)
+    return out
 GL_R16F = 0x822D
 GL_BLEND = 0x0BE2
 GL_SCISSOR_TEST = 0x0C11

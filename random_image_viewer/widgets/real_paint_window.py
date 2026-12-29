@@ -276,6 +276,12 @@ class RealPaintWindow(QWidget):
         self._scale, self._scale_value = self._slider(inner, "Scale", 25, 400, 'scale',
                                                       "How big the canvas's threads are (100 %: as the "
                                                       "canvas kind is woven)")
+        # Surface: the same weave worn soft or left rough (weave.SURFACE)
+        self._rough, self._rough_value = self._slider(
+            inner, "Surface", 0, 100, 'rough',
+            "Soft to rough. 50 %: the canvas as it is. Lower: the threads rounded off - thin paint "
+            "lies evenly, the weave shows fainter. Higher: sharper tops and deeper gaps - a dry "
+            "brush skips, a glaze breaks up")
         self._tooth = self._chip("🧵 Thin paint catches on threads",
                                  "Tooth: thin paint - a glaze, a soft edge, a brush running dry - "
                                  "lies only on the raised threads, as on a real canvas")
@@ -426,6 +432,8 @@ class RealPaintWindow(QWidget):
             self._tooth.setEnabled(weave)
             self._set_slider(self._scale, self._scale_value, state.get('scale'))
             self._scale.setEnabled(weave)
+            self._set_slider(self._rough, self._rough_value, state.get('rough'))
+            self._rough.setEnabled(weave)
             self._wet_canvas.setChecked(bool(state.get('wet_canvas')))
             self._water.setEnabled(bool(state.get('wet_canvas')))
             self._set_slider(self._water, self._water_value, state.get('water'))

@@ -246,7 +246,7 @@ class GpuCharcoalStroke:
         self.params = dict(getattr(texture, 'charcoal', None) or {})
         self.height = height
         self.cov = _pooled(name + '-cov', self.w, self.h, GL_RGBA16F)
-        self.out = _pooled(name + '-out', self.w, self.h, gp.GL_RGBA8)
+        self.out = _pooled(name + '-out', self.w, self.h, gp.overlay_format())
         for fbo in (self.cov, self.out):
             _nearest(g, fbo.texture())
             self._clear(fbo)
@@ -400,14 +400,7 @@ class GpuCharcoalStroke:
             return out
         g = self.gpu
         g.current()
-        self.out.bind()
-        f = g.f
-        f.glPixelStorei(gp.GL_PACK_ALIGNMENT, 4)
-        f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, out.bytesPerLine() // 4)
-        f.glReadPixels(rect.x(), rect.y(), rect.width(), rect.height(), gp.GL_BGRA, gp.GL_UNSIGNED_BYTE,
-                       out.bits())
-        f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, 0)
-        return out
+        return gp.read_pixels(g.f, self.out, rect)      # (16 bits a channel when the overlay is)
 
     def cancel(self):
         self.gpu.current()
@@ -437,7 +430,7 @@ def render(texture, stamps, view, size, height=False):
         image = stroke.read_overlay(box)
         stroke.cancel()
         if box != QRect(0, 0, w, h):
-            full = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+            full = QImage(w, h, image.format())
             full.fill(0)
             from PySide6.QtGui import QPainter
             p = QPainter(full)

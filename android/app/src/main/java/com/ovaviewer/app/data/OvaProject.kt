@@ -55,7 +55,9 @@ object OvaProject {
                 val blend: com.ovaviewer.app.paint.PaintBlend = com.ovaviewer.app.paint.PaintBlend.NORMAL,
                 val locked: Boolean = false,
                 /** ⛰ impasto on, as this - or null (flat paint) */
-                val impasto: com.ovaviewer.app.paint.ImpastoLook? = null)
+                val impasto: com.ovaviewer.app.paint.ImpastoLook? = null,
+                /** ⛰ how thick its paint stands (ThickMap's bytes, the bitmap's size) - or null */
+                val thick: ByteArray? = null)
 
     /** ⛰ A layer's impasto as the desktop keeps it (drawing/impasto.py DEFAULTS, in %): it opens there lit too. */
     private fun impastoJson(l: com.ovaviewer.app.paint.PaintLayer): Any {
@@ -163,7 +165,12 @@ object OvaProject {
                         .put(JSONArray().put(ow.toDouble()).put(0.0))
                         .put(JSONArray().put(0.0).put(oh.toDouble()))))))
                 marks.put("_undo_stack", JSONArray().put("image"))
+                // ⛰ the paint's thickness (the phone's own: the desktop works its out from marks)
+                val thick = l.thick?.takeIf { l.impasto }
+                val thickEntry = "android/thick_%05d.bin".format(n + 1)
+                if (thick != null) put(thickEntry, thick.v)
                 layers.put(JSONObject()
+                    .put("android_thick", if (thick != null) JSONObject().put("entry", thickEntry).put("w", thick.w).put("h", thick.h) else JSONObject.NULL)
                     .put("name", l.name).put("visible", l.visible).put("locked", l.locked).put("opacity", (l.opacity * 100).roundToInt())
                     .put("blend", l.blend.desktop).put("effects", true).put("impasto", impastoJson(l))
                     .put("palette", JSONArray()).put("tag", JSONObject.NULL).put("fill", JSONObject.NULL)
@@ -295,6 +302,11 @@ object OvaProject {
                 com.ovaviewer.app.paint.PaintBlend.ofDesktop(e.optString("blend", "Normal")),
                 e.optBoolean("locked", false),
                 impastoOf(e.optJSONObject("impasto")),
+                e.optJSONObject("android_thick")?.let { t ->
+                    all[t.optString("entry")]?.takeIf {
+                        t.optInt("w") == picture.width && t.optInt("h") == picture.height && it.size == picture.width * picture.height
+                    }
+                },
             ))
         }
         val own = manifest.optJSONObject("android")

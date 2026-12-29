@@ -35,6 +35,9 @@ class GlCompositor(val width: Int, val height: Int) {
         var litKey = -1L
         var litAll = true
         var litBox: Rect? = null
+        // ⛰ how thick the paint stands (the layer's ThickMap as a texture of one byte a pixel)
+        var thick = 0
+        var thickOf: com.ovaviewer.app.paint.ThickMap? = null
         fun touched(box: Rect?) {
             if (box == null) { litAll = true; return }
             val b = litBox
@@ -191,21 +194,52 @@ class GlCompositor(val width: Int, val height: Int) {
         val reliefPx = if (look.cover > 0f && gain > 0f) rp.reliefPx() else null
         val reliefTex = if (reliefPx != null) reliefTexture(reliefPx) else 0
         val key = look.key().toLong() + (rp.canvasGen.toLong() shl 32) + (if (toothTex != 0) 1L shl 60 else 0L) +
-            ((if (reliefTex != 0) (gain * 100).toLong() + 1 else 0L) shl 40)
+            ((if (reliefTex != 0) (gain * 100).toLong() + 1 else 0L) shl 40) +
+            ((if (reliefTex != 0) rp.shownLevel.toLong() else 0L) shl 56)
         if (t.lit == 0) {
             t.lit = GlEnv.texture(width, height)
             t.litFbo = GlEnv.framebuffer(t.lit)
             t.litAll = true
         }
         if (key != t.litKey) { t.litAll = true; t.litKey = key }
+        val thickTex = thickTexture(l, t)
         val box = t.litBox
         if (!t.litAll && box == null) return t.lit
         val region = if (t.litAll) null else Rect(box!!.left - GlLight.REACH, box.top - GlLight.REACH,
                                                    box.right + GlLight.REACH, box.bottom + GlLight.REACH)
         g.light(own, t.litFbo, region, look, toothTex, rp.toothGain, rp.toothSide(width, height),
-                reliefTex, rp.RELIEF_SIZE, rp.tilePx(rp.weave, maxOf(width, height)), gain)
+                reliefTex, rp.RELIEF_SIZE, rp.tilePx(rp.weave, maxOf(width, height)), gain, thickTex, rp.shownLevel)
         t.litAll = false; t.litBox = null
         return t.lit
+    }
+
+    /** ⛰ [l]'s thickness map on the card, brought up to date where strokes wrote it (0: it has none). */
+    private fun thickTexture(l: PaintLayer, t: Tex): Int {
+        val map = l.thick?.takeIf { it.w == width && it.h == height } ?: return 0
+        val fresh = t.thick == 0 || t.thickOf !== map
+        if (t.thick == 0) {
+            val ids = IntArray(1)
+            GLES20.glGenTextures(1, ids, 0)
+            t.thick = ids[0]
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t.thick)
+            GLES30.glTexStorage2D(GLES20.GL_TEXTURE_2D, 1, GLES30.GL_R8, width, height)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        }
+        t.thickOf = map
+        val box = map.takeChanged(fresh) ?: return t.thick
+        val bw = box.width(); val bh = box.height()
+        val bytes = ByteBuffer.allocateDirect(bw * bh)
+        for (j in 0 until bh) bytes.put(map.v, (box.top + j) * width + box.left, bw)
+        bytes.flip()
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t.thick)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, box.left, box.top, bw, bh, GLES30.GL_RED, GLES20.GL_UNSIGNED_BYTE, bytes)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
+        if (fresh) t.litAll = true else t.touched(box)
+        return t.thick
     }
 
     /** ... and what shows for it: its lit paint when impasto is on and up to date. */
@@ -220,6 +254,7 @@ class GlCompositor(val width: Int, val height: Int) {
             if (it.fbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(it.fbo), 0)
             if (it.litFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(it.litFbo), 0)
             if (it.lit != 0) GLES20.glDeleteTextures(1, intArrayOf(it.lit), 0)
+            if (it.thick != 0) GLES20.glDeleteTextures(1, intArrayOf(it.thick), 0)
             GLES20.glDeleteTextures(1, intArrayOf(it.id), 0)
         }
     }
@@ -307,7 +342,7 @@ class GlCompositor(val width: Int, val height: Int) {
     private fun toothTexture(heights: IntArray): Int {
         if (toothId != 0 && toothOf === heights) return toothId
         if (toothId == 0) { val ids = IntArray(1); GLES20.glGenTextures(1, ids, 0); toothId = ids[0] }
-        val n = 512
+        val n = com.ovaviewer.app.paint.RealPaint.HEIGHT_SIZE
         val b = Bitmap.createBitmap(IntArray(n * n) { val v = heights[it] and 255; (0xFF shl 24) or (v shl 16) or (v shl 8) or v },
             n, n, Bitmap.Config.ARGB_8888)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, toothId)
@@ -323,7 +358,7 @@ class GlCompositor(val width: Int, val height: Int) {
 
     private var reliefId = 0
     private var reliefOf: IntArray? = null
-    /** 🧵 The weave's relief (RealPaint.reliefPx) as a texture, read whole px by whole px (GlLight's Cover). */
+    /** 🧵 The weave's relief (RealPaint.reliefPx) as a texture with its halved copies, read between its px (GlLight's Cover). */
     private fun reliefTexture(relief: IntArray): Int {
         if (reliefId != 0 && reliefOf === relief) return reliefId
         if (reliefId == 0) { val ids = IntArray(1); GLES20.glGenTextures(1, ids, 0); reliefId = ids[0] }
@@ -333,8 +368,11 @@ class GlCompositor(val width: Int, val height: Int) {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, reliefId)
         GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, b, 0)
         b.recycle()
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR_MIPMAP_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_REPEAT)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_REPEAT)
         reliefOf = relief
         return reliefId
     }
@@ -417,7 +455,7 @@ void main() {
     vec4 s = texture(src, uv);
     if (tooth > 0.0 && s.a > 0.0 && s.a < 1.0) {
         // alpha' = clip((1 + g) alpha - g (1 - h)), h the canvas's height at this pixel
-        float hh = texture(heights, ((uv * size - 0.5) / toothSide * 512.0 + 0.5) / 512.0).r;
+        float hh = texture(heights, ((uv * size - 0.5) / toothSide * 1024.0 + 0.5) / 1024.0).r;
         s *= clamp((1.0 + tooth) * s.a - tooth * (1.0 - hh), 0.0, 1.0) / s.a;
     }
     s *= opacity;

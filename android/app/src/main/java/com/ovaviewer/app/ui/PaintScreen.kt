@@ -249,7 +249,9 @@ private class PaintView {
 private enum class PaintPanel { BRUSH, LAYERS, GUIDES, EFFECTS, REAL, MIX }
 
 private fun pressureOf(c: PointerInputChange): Float =
-    if (c.type == PointerType.Stylus || c.type == PointerType.Eraser) c.pressure.coerceIn(0.05f, 1f) else 0.9f
+    if (c.type == PointerType.Stylus || c.type == PointerType.Eraser)
+        c.pressure.coerceIn(0.05f, 1f).also { com.ovaviewer.app.paint.PenSeen.note(it) }
+    else 0.9f
 
 private const val HOLD_TO_PICK_MS = 450L
 
@@ -419,6 +421,7 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
                 }
                 if (bx1 < bx0 || by1 < by0) { if (l.impastoKey() == key) l.litKey = key; continue }
                 val bw = bx1 - bx0 + 1; val bh = by1 - by0 + 1
+                val thick = l.thick?.v?.takeIf { it.size == w * h }     // ⛰ how thick the paint stands
                 val lit = ImpastoWork.mutex.withLock {
                     withContext(Dispatchers.Default) {
                         var prev = l.litSrc; var out = l.litPx
@@ -426,12 +429,12 @@ fun PaintScreen(vm: ViewerViewModel, onBack: () -> Unit) {
                             prev = IntArray(w * h).also { l.bitmap.getPixels(it, 0, w, 0, 0, w, h) }
                             RealPaint.applyTooth(prev, w, h, 0, 0, w, h)       // 🧵 thin paint off the gaps
                             out = IntArray(w * h)
-                            Impasto.light(prev, w, h, look, out, amount = amount)
+                            Impasto.light(prev, w, h, look, out, amount = amount, thick = thick)
                         } else {
                             val piece = IntArray(bw * bh).also { l.bitmap.getPixels(it, 0, bw, bx0, by0, bw, bh) }
                             RealPaint.applyTooth(piece, bw, bh, bx0, by0, w, h)
                             for (j in 0 until bh) System.arraycopy(piece, j * bw, prev!!, (by0 + j) * w + bx0, bw)
-                            Impasto.light(prev!!, w, h, look, out!!, intArrayOf(bx0, by0, bx1, by1), amount)
+                            Impasto.light(prev!!, w, h, look, out!!, intArrayOf(bx0, by0, bx1, by1), amount, thick)
                         }
                         l.litSrc = prev; l.litPx = out; l.litSettings = settings
                         out!!

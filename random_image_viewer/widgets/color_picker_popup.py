@@ -21,6 +21,7 @@ from PySide6.QtGui import QColor, QPainter, QImage, QPen, QLinearGradient, QPain
 from PySide6.QtCore import Qt, Signal, QRect, QRectF, QPoint, QPointF, QEvent, QSettings
 
 from random_image_viewer.drawing import okhsl
+from random_image_viewer import look
 
 
 _HUE0 = 0.6        # the hue (OKLab, 0..1) at the field's left edge: cyan-blue,
@@ -250,7 +251,7 @@ class _StepGrid(QWidget):
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(0, 0, 0, 200), 2.5))
             p.drawRect(box)
-            p.setPen(QPen(QColor(240, 240, 240) if i == 0 else QColor(255, 204, 0), 1))
+            p.setPen(QPen(QColor(240, 240, 240) if i == 0 else QColor(look.highlight()), 1))
             p.drawRect(box)
         # the hue strip, the hue marked
         strip = QRectF(self.STRIP_X, 0, self.STRIP_W, side)
@@ -736,7 +737,7 @@ class ColorPickerPopup(QWidget):
         c = QColor(color)
         self._second_btn.setStyleSheet(
             f"QToolButton {{ background: {c.name()}; border: 1px solid #6a6d70; border-radius: 3px; }}"
-            "QToolButton:hover { border: 1px solid #ffcc00; }")
+            "QToolButton:hover { border: 1px solid " + look.highlight() + "; }")
 
     def set_title(self, text):
         self._title.setText(f"\U0001f3a8 {text}")

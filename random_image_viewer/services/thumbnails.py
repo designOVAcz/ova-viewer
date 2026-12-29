@@ -34,6 +34,7 @@ from collections import OrderedDict
 from PySide6.QtCore import QObject, Signal, QSize, QBuffer, QByteArray, QIODevice
 from PySide6.QtGui import QImage, QImageReader, QImageIOHandler
 
+from random_image_viewer.colour_profile import to_srgb, pil_to_srgb
 from random_image_viewer.constants import (
     IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, DOCUMENT_EXTENSIONS, AUDIO_EXTENSIONS,
     PROJECT_EXTENSIONS,
@@ -192,7 +193,7 @@ def _read_scaled(reader, edge):
     if size.isValid():
         w, h = _fit(size.width(), size.height(), edge)
         reader.setScaledSize(QSize(w, h))
-    return reader.read()
+    return to_srgb(reader.read())
 
 
 def _decode_with_pillow(source, edge):
@@ -202,7 +203,7 @@ def _decode_with_pillow(source, edge):
         with Image.open(source) as im:
             im.draft('RGB', (edge, edge))   # cheap JPEG downscale
             im.thumbnail((edge, edge))
-            im = im.convert('RGBA')
+            im = pil_to_srgb(im).convert('RGBA')
             data = im.tobytes('raw', 'RGBA')
             return QImage(data, im.width, im.height, QImage.Format_RGBA8888).copy()
     except Exception:
@@ -228,7 +229,10 @@ def _decode_video(path, edge):
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(frames * 0.1))
         ok, frame = cap.read()
         if not ok or frame is None:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            # The jump failed. A transport stream (.ts) that cannot be
+            # sought stays broken after it, so read the start afresh.
+            cap.release()
+            cap = cv2.VideoCapture(path)
             ok, frame = cap.read()
         if not ok or frame is None:
             return QImage()

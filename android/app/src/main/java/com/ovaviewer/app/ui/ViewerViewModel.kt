@@ -216,7 +216,13 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     var paintLoading by mutableStateOf(false)
         private set
     // the defaults the desktop has (assets/brushes.json, see BrushDefs); the phone's own where it draws differently
-    var brush by mutableStateOf(com.ovaviewer.app.paint.BrushDefs.defaultBrush(getApplication()))
+    var brush by mutableStateOf(com.ovaviewer.app.paint.BrushDefs.defaultBrush(getApplication()).copy(penTop = prefs.penTop.coerceIn(0.3f, 1f)))
+    /** ✍ The pen's "full pressure at": the brush in hand takes it, and it is kept for the next start. */
+    fun setPenTop(top: Float) {
+        val t = top.coerceIn(0.3f, 1f)
+        prefs.penTop = t
+        brush = brush.copy(penTop = t)
+    }
     var brushColour by mutableIntStateOf(0xFF2E2A27.toInt())
         private set
     // each kind of brush (mode and tip) keeps its own size, opacity and strength (as the desktop's tips)
@@ -617,6 +623,10 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
                     layer.blend = l.blend
                     layer.locked = l.locked
                     l.impasto?.let { layer.setLook(it); layer.impasto = true }      // ⛰
+                    l.thick?.takeIf { it.size == layer.bitmap.width * layer.bitmap.height }?.let { bytes ->
+                        layer.thick = com.ovaviewer.app.paint.ThickMap(layer.bitmap.width, layer.bitmap.height)
+                            .also { System.arraycopy(bytes, 0, it.v, 0, bytes.size) }
+                    }
                 }
                 // its guide lines, and the composition grids as they were when it was saved
                 target.guideMarks.addAll(opened.guides)

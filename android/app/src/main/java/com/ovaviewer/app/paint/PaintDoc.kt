@@ -49,6 +49,14 @@ class PaintLayer(name: String, val bitmap: Bitmap) {
         impastoDepth = l.depth; impastoGrooves = l.grooves; impastoGloss = l.gloss; impastoCanvas = l.canvas
         impastoCover = l.cover; impastoShadow = l.shadow; impastoWet = l.wet
     }
+    /** ⛰ How thick the paint stands (see ThickMap) - null: as its coverage alone says. */
+    @Volatile var thick: ThickMap? = null
+    /** ... the piece of it the stroke just laid changed, as it was (the open undo step takes it). */
+    internal var thickUndo: ThickPatch? = null
+    /** The paint's thickness changed inside this box (its pixels did not): lit again there. */
+    internal fun relit(x0: Int, y0: Int, x1: Int, y1: Int) {
+        if (x0 < lx0) lx0 = x0; if (y0 < ly0) ly0 = y0; if (x1 > lx1) lx1 = x1; if (y1 > ly1) ly1 = y1
+    }
     /** Bumped when this layer's pixels change (the lit image is then out of date). */
     var rev = 0
     /** The lit image, and the revision / settings it was made for. */
@@ -271,12 +279,18 @@ class PaintDoc(
         open = null
         val sh = l.shadow?.takeIf { !it.isRecycled } ?: return
         val r = changedRect(l)
-        if (r == null) { canUndo = undoStack.isNotEmpty(); return }      // (nothing was changed: no step)
+        val thick = l.thickUndo
+        l.thickUndo = null
+        if (r == null) {
+            // (nothing was changed: no step - and no thickness without paint)
+            if (thick != null) l.thick?.put(thick)
+            canUndo = undoStack.isNotEmpty(); return
+        }
         val saved = Bitmap.createBitmap(sh, r.left, r.top, r.width(), r.height())
             .let { if (it === sh) sh.copy(Bitmap.Config.ARGB_8888, false) else it }
         Canvas(sh).apply { clipRect(r); drawBitmap(l.bitmap, 0f, 0f, SRC) }
         l.shadowGen = l.bitmap.generationId
-        push(UndoStep.Pixels(l, saved, r.left, r.top))
+        push(UndoStep.Pixels(l, saved, r.left, r.top, thick))
     }
 
     /** [patch] put back at ([x], [y]) of [l] - and of its shadow, which is the layer again then. */
@@ -339,18 +353,62 @@ class PaintDoc(
             alpha = (upper.opacity.coerceIn(0f, 1f) * 255).toInt()
             blendMode = upper.blend.platform
         }
+        // ⛰ the thickness goes down with the paint: the upper layer's where its paint covers
+        val thickWas = lower.thick?.v?.copyOf()
+        mergeThick(lower, upper)
         Canvas(lower.bitmap).drawBitmap(upper.bitmap, 0f, 0f, paint)
         lower.rev++
         layers.removeAt(index)
-        push(UndoStep.Merge(lower, saved, upper, index))
+        push(UndoStep.Merge(lower, saved, upper, index, thickWas))
         active = index - 1
         version++
+    }
+
+    /** ⛰ [upper]'s thickness into [lower]'s, as far as [upper]'s paint covers (before its pixels are merged). */
+    private fun mergeThick(lower: PaintLayer, upper: PaintLayer) {
+        val up = upper.thick
+        val low = lower.thick
+        if (up == null && low == null) return
+        val w = width; val h = height
+        val map = low ?: ThickMap(w, h).also { lower.thick = it }
+        if (map.w != w || map.h != h || (up != null && (up.w != w || up.h != h))) return
+        val k = upper.opacity.coerceIn(0f, 1f) / 255f
+        val row = IntArray(w)
+        for (y in 0 until h) {
+            upper.bitmap.getPixels(row, 0, w, 0, y, w, 1)
+            val at = y * w
+            for (x in 0 until w) {
+                val a = (row[x] ushr 24) * k
+                if (a <= 0f) continue
+                val was = map.v[at + x].toInt() and 255
+                val now = if (up != null) up.v[at + x].toInt() and 255 else ThickMap.ONE
+                map.v[at + x] = (was + (now - was) * a + 0.5f).toInt().toByte()
+            }
+        }
+        map.changed(null)
+    }
+
+    /** ⛰ [layer]'s thickness moved with its paint ([m]: from [was], the map before the transform). */
+    private fun transformThick(layer: PaintLayer, was: ByteArray, m: android.graphics.Matrix) {
+        val map = layer.thick ?: return
+        if (was.size != map.v.size) return
+        val inv = android.graphics.Matrix()
+        if (!m.invert(inv)) return
+        val w = map.w; val h = map.h
+        val f = FloatArray(9).also { inv.getValues(it) }
+        for (y in 0 until h) for (x in 0 until w) {
+            // (the nearest pixel of the map as it was: thickness has no fine detail to lose)
+            val sx = (f[0] * (x + 0.5f) + f[1] * (y + 0.5f) + f[2]).toInt()
+            val sy = (f[3] * (x + 0.5f) + f[4] * (y + 0.5f) + f[5]).toInt()
+            map.v[y * w + x] = if (sx in 0 until w && sy in 0 until h) was[sy * w + sx] else ThickMap.ONE.toByte()
+        }
+        map.changed(null)
     }
 
     // -- ⬚ Transform: the active layer moved, scaled, turned --------------------------------
 
     /** The layer being transformed: its pixels as they were, and where they are put now. */
-    private class Xf(val layer: PaintLayer, val src: Bitmap, val m: android.graphics.Matrix)
+    private class Xf(val layer: PaintLayer, val src: Bitmap, val m: android.graphics.Matrix, val thick: ByteArray?)
     private var xf: Xf? = null
     var transforming by mutableStateOf(false)
         private set
@@ -359,7 +417,10 @@ class PaintDoc(
         xf?.takeIf { it.layer === layer }?.let { return it }
         applyTransform()
         snapshot(layer)             // (undo: the layer as it was before the transform)
-        return Xf(layer, layer.bitmap.copy(Bitmap.Config.ARGB_8888, false), android.graphics.Matrix()).also {
+        val thick = layer.thick?.v?.copyOf()
+        // (undo: the whole map as it was, with the step the transform opened)
+        layer.thick?.let { layer.thickUndo = it.cut(android.graphics.Rect(0, 0, it.w, it.h)) }
+        return Xf(layer, layer.bitmap.copy(Bitmap.Config.ARGB_8888, false), android.graphics.Matrix(), thick).also {
             xf = it; transforming = true
         }
     }
@@ -383,6 +444,8 @@ class PaintDoc(
 
     /** The transform kept as it is (the next stroke paints on the moved layer). */
     fun applyTransform() {
+        // ⛰ the thickness follows the paint, once, where it came to rest
+        xf?.let { t -> t.thick?.let { transformThick(t.layer, it, t.m); t.layer.rev++; version++ } }
         xf?.src?.recycle()
         xf = null
         transforming = false
@@ -425,6 +488,8 @@ class PaintDoc(
             val sh = l.shadow?.takeIf { !it.isRecycled }
             val r = if (sh != null) changedRect(l) else null
             if (sh != null && r != null) putBack(l, sh, r.left, r.top, r)
+            l.thickUndo?.let { l.thick?.put(it); l.rev++ }       // ⛰ (its thickness as it was, too)
+            l.thickUndo = null
             canUndo = undoStack.isNotEmpty()
             version++
             return
@@ -433,6 +498,7 @@ class PaintDoc(
             is UndoStep.Pixels -> {
                 putBack(step.layer, step.saved, step.x, step.y)
                 step.saved.recycle()
+                step.thick?.let { step.layer.thick?.put(it) }    // ⛰
             }
             UndoStep.Guide -> guideMarks.removeLastOrNull()
             is UndoStep.Merge -> {
@@ -441,6 +507,13 @@ class PaintDoc(
                 step.lower.bitmap.eraseColor(0)
                 Canvas(step.lower.bitmap).drawBitmap(step.saved, 0f, 0f, null)
                 step.saved.recycle()
+                // ⛰ the lower layer's thickness as it was (none before: back to plain)
+                step.lower.thick?.let { m ->
+                    val was = step.thick
+                    if (was != null && was.size == m.v.size) System.arraycopy(was, 0, m.v, 0, was.size)
+                    else m.v.fill(ThickMap.ONE.toByte())
+                    m.changed(null)
+                }
                 val at = step.index.coerceIn(0, layers.size)
                 layers.add(at, step.upper)
                 active = at
@@ -631,10 +704,11 @@ private const val UNDO_BYTES = 96L * 1024 * 1024
 /** One step back: a layer's pixels as they were, or the last guide line. */
 private sealed interface UndoStep {
     /** [saved]: the layer's pixels as they were, of the piece at ([x], [y]) the step changed. */
-    class Pixels(val layer: PaintLayer, val saved: Bitmap, val x: Int = 0, val y: Int = 0) : UndoStep
+    /** ([thick]: ⛰ the piece of the layer's thickness the step changed, as it was) */
+    class Pixels(val layer: PaintLayer, val saved: Bitmap, val x: Int = 0, val y: Int = 0, val thick: ThickPatch? = null) : UndoStep
     data object Guide : UndoStep
     /** ⤓ A merge down: the lower layer's pixels before it, and the upper layer taken in (at [index]). */
-    class Merge(val lower: PaintLayer, val saved: Bitmap, val upper: PaintLayer, val index: Int) : UndoStep
+    class Merge(val lower: PaintLayer, val saved: Bitmap, val upper: PaintLayer, val index: Int, val thick: ByteArray? = null) : UndoStep
 }
 
 /** A guide line or shape (picture px), in its colour; see PaintDoc.guideMarks. */

@@ -132,6 +132,13 @@ data class BrushSettings(
     // ⛰ Move: on an impasto layer how much of the paint it passes a Paint stroke pushes along
     // (the desktop's 'move', its default) - shaped by the brush's own swatch (see Plougher)
     val move: Float = 0.5f,
+    // ⛰ Thick paint (the desktop's 'body', 'heap', 'comb' - its defaults; see ThickStroke):
+    val body: Float = 1f,         // how thick the brush lays its paint, 0..3
+    val heap: Float = 1f,         // the paint heaped where it lifts off, 0..3
+    val comb: Float = 0.4f,       // Furrows: the grooves its hairs comb along the stroke, 0..1
+    // ✍ the pen's "full pressure at" (the desktop's pen_pressure_top): the pressure that counts
+    // as a full press - a hand that never presses past 0.6 gets the brush's whole size at 0.6
+    val penTop: Float = 1f,
     val strength: Float = 0.7f,   // smudge / blend: how strongly it moves or mixes the paint
     val blend: PaintBlend = PaintBlend.NORMAL,
     val texture: String? = null,  // texture tip: the PNG in the library (TipLibrary)
@@ -305,8 +312,10 @@ fun startStroke(
         else -> paintOn(layer)
     }
     // 💧 where paint goes down is wet from now (drying on): painting brushes and the knife
+    // ⛰ ... and on an impasto layer it has thickness: Body, the build-up, Furrows, Heap
+    val thick: Stroke = if (ThickStroke.wanted(layer, s)) ThickStroke(made, doc, layer, s, s.mode == BrushMode.KNIFE) else made
     val stroke: Stroke = if (s.mode == BrushMode.PAINT || s.mode == BrushMode.KNIFE || s.mode == BrushMode.FAN)
-        WetRecord(made, doc, s) else made
+        WetRecord(thick, doc, s) else thick
     // Smoothing and Firmness, as the desktop's: the points and the pressure on their way in
     // (always: the curve through the touch points is laid even with Smoothing 0)
     if (unit == null) { stroke.moveTo(x, y, pressure); stroke.flush(); return stroke }
@@ -341,7 +350,8 @@ private class Steadied(private val inner: Stroke, private val s: BrushSettings) 
     override fun flush() = inner.flush()
 
     private fun curve(p: Float): Float {
-        val c = p.coerceIn(0f, 1f)
+        // (✍ the pen's own top first: what the hand's hardest press is counts as 1)
+        val c = (p / s.penTop.coerceIn(0.2f, 1f)).coerceIn(0f, 1f)
         return if (s.firmness == 0) c else c.toDouble().pow(2.0.pow(s.firmness / 50.0)).toFloat()
     }
 
@@ -936,7 +946,7 @@ private class BristleStroke(
     private val card: CardSink? = null,
 ) : Stroke {
     override fun flush() { card?.flush() }
-    override fun end() { card?.end() }
+    override fun end() { release(); card?.end() }
     // 🛢 Oil: the hair brush with oil's hairs (brushes._oil_tip: 120, soft, 40 ‰, uneven by Streaks, Flat)
     private val oil = s.tip == BrushTip.OIL && !blender
     // 🟧 Flat brush (brushes._flat_tip): 160 fat hairs side by side in a rectangle, hardly ragged, hard-edged
@@ -1067,9 +1077,42 @@ private class BristleStroke(
         return t * t * (3f - 2f * t)
     }
 
+    // The stroke's ends (the desktop's StampTrail._turn_to / _held and the bundle's splay):
+    // the first stamp is held until the pen has really gone somewhere, so the hairs are set
+    // down facing the way the stroke goes (they were set down facing right, then swung);
+    // the way it goes is the sum of the steps gone lately, so a pen settling or lifting - a
+    // px or two this way and that - does not spin the brush; and the bundle opens and closes
+    // along the way gone, not on the spot (pressure changing while the pen hardly moves ran
+    // every hair sideways: a lattice at both ends).
+    private var held: FloatArray? = null
+    private var accX = 0f; private var accY = 0f
+    private var spreadNow = -1f
+    private val turnLen = max(s.size / 12f, 3f)
+
     override fun moveTo(x: Float, y: Float, pressure: Float) {
-        spacer.walk(x, y) { sx, sy -> stamp(sx, sy, pressure) }
+        spacer.walk(x, y) { sx, sy -> feed(sx, sy, pressure) }
         doc.touched()
+    }
+
+    private fun feed(x: Float, y: Float, pressure: Float) {
+        if (!placed) {
+            val h = held
+            if (h == null) { held = floatArrayOf(x, y, pressure); return }
+            val dx = x - h[0]; val dy = y - h[1]
+            val d = hypot(dx, dy)
+            if (d < turnLen) return             // (not gone anywhere yet: still held)
+            dirX = dx / d; dirY = dy / d
+            held = null
+            stamp(h[0], h[1], h[2])
+        }
+        stamp(x, y, pressure)
+    }
+
+    /** The first stamp still held (a tap, a stroke of a px or two): laid as far as it got. */
+    private fun release() {
+        val h = held ?: return
+        held = null
+        stamp(h[0], h[1], h[2])
     }
 
     private fun stamp(x: Float, y: Float, pressure: Float) {
@@ -1081,20 +1124,32 @@ private class BristleStroke(
             // way, it does not turn round. (It started facing right, so a stroke from right to
             // left - and every reversal - swung all the hairs through half a turn: a round
             // loop of paint where the stroke began.)
-            val k = 0.25f
-            var mx = (x - atX) / step; var my = (y - atY) / step
-            if (mx * dirX + my * dirY < 0f) { mx = -mx; my = -my }
-            dirX += (mx - dirX) * k
-            dirY += (my - dirY) * k
-            val l = hypot(dirX, dirY).coerceAtLeast(1e-4f)
-            dirX /= l; dirY /= l
+            val fade = kotlin.math.exp(-step / turnLen)
+            accX = accX * fade + (x - atX); accY = accY * fade + (y - atY)
+            val al = hypot(accX, accY)
+            if (al > 0.6f * turnLen) {
+                val k = 0.25f
+                var mx = accX / al; var my = accY / al
+                if (mx * dirX + my * dirY < 0f) { mx = -mx; my = -my }
+                dirX += (mx - dirX) * k
+                dirY += (my - dirY) * k
+                val l = hypot(dirX, dirY).coerceAtLeast(1e-4f)
+                dirX /= l; dirY /= l
+            }
         }
         travel += step
         atX = x; atY = y
         val ang = atan2(dirY, dirX)
         val ax = -sin(ang); val ay = cos(ang)      // across the brush
         val fx = ay; val fy = -ax                  // along it
-        val spread = size * (0.42f + 0.58f * pressure.coerceIn(0f, 1f))
+        val spreadTo = size * (0.42f + 0.58f * pressure.coerceIn(0f, 1f))
+        // (opens 3 px a px gone, closes 0.6 - as the desktop's)
+        spreadNow = when {
+            spreadNow < 0f -> spreadTo
+            spreadTo > spreadNow -> min(spreadTo, spreadNow + 3f * step)
+            else -> max(spreadTo, spreadNow - 0.6f * step)
+        }
+        val spread = spreadNow
         val loaded = if (blender) 1f else res?.factor(x, y, size, s.opacity) ?: 1f      // 🎨 paint load
         plougher?.let { pl ->
             // ⛰ the paint under it pushed by its hairs that touch now (their swatch, see Plougher)

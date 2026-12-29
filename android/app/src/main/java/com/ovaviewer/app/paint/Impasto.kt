@@ -109,7 +109,8 @@ object Impasto {
      * when the threads get finer than ~1.2 screen px - RealPaint.drawCanvas): what Cover gives back.
      */
     fun light(px: IntArray, w: Int, h: Int, look: ImpastoLook, out: IntArray, region: IntArray? = null,
-              amount: Float = RealPaint.shownAmount) {
+              amount: Float = RealPaint.shownAmount, thick: ByteArray? = null,
+              level: Int = RealPaint.shownLevel) {
         val rx0 = region?.get(0) ?: 0; val ry0 = region?.get(1) ?: 0
         val rx1 = region?.get(2) ?: (w - 1); val ry1 = region?.get(3) ?: (h - 1)
         for (y in ry0..ry1) System.arraycopy(px, y * w + rx0, out, y * w + rx0, rx1 - rx0 + 1)
@@ -132,7 +133,9 @@ object Impasto {
         val a = Scratch.f(0, n); val lp = Scratch.f(1, n)
         for (y in 0 until ch) for (x in 0 until cw) {
             val c = px[(y0 + y) * w + x0 + x]
-            val al = (c ushr 24) / 255f
+            // ⛰ the paint's height: its coverage times how thick it stands there (ThickMap; none: as the coverage says)
+            val tk = if (thick != null) (thick[(y0 + y) * w + x0 + x].toInt() and 255) / 128f else 1f
+            val al = (c ushr 24) / 255f * tk
             a[y * cw + x] = al
             // the paint's brightness as laid (premultiplied)
             lp[y * cw + x] = (0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255)) / 255f * al
@@ -144,7 +147,7 @@ object Impasto {
         val threads: IntArray? = if (look.canvas > 0f && RealPaint.toothOn)
             IntArray(n).also { RealPaint.heightsInto(it, cw, ch, x0, y0, w, h) } else null
         val gain = coverGain(amount)
-        val weave: IntArray? = if (look.cover > 0f && gain > 0f) IntArray(n).also { RealPaint.reliefInto(it, cw, ch, x0, y0, w, h) } else null
+        val weave: IntArray? = if (look.cover > 0f && gain > 0f) IntArray(n).also { RealPaint.reliefInto(it, cw, ch, x0, y0, w, h, level) } else null
 
         // the relief, and the paint's own forms (the middle blur) and body - as GlLight's HEIGHT
         val rel = Scratch.f(6, n)
@@ -230,7 +233,7 @@ object Impasto {
                 if (weave != null) {
                     // 🧵 Cover: what the weave laid over the painting takes out, given back
                     // as far as the paint is thick
-                    val s = ((weave[i] and 255) - 128) / 128f
+                    val s = (weave[i] / 16f - 128f) / 128f       // (in 1/16 of a grey level: reliefInto)
                     val wa = abs(s) * gain
                     val wc = if (s > 0f) wa else 0f
                     val cov = look.cover * thick(body)
@@ -258,7 +261,9 @@ object Impasto {
         val px = IntArray(w * h).also { b.getPixels(it, 0, w, 0, 0, w, h) }
         RealPaint.applyTooth(px, w, h, 0, 0, w, h)        // 🧵 (as on screen)
         val out = IntArray(w * h)
-        light(px, w, h, layer.look(), out, amount = RealPaint.amountAt(w, h, 1f))
+        light(px, w, h, layer.look(), out, amount = RealPaint.amountAt(w, h, 1f),
+              thick = layer.thick?.v?.takeIf { it.size == w * h },
+              level = RealPaint.reliefLevel(RealPaint.tilePx(RealPaint.weave, maxOf(w, h))))
         return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
     }
 

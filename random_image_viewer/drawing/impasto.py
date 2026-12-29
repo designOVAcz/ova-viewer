@@ -141,6 +141,14 @@ def _array(image, write=False):
     return data[:, :w * 4].reshape(h, w, 4)
 
 
+def _words(image, write=False):
+    """A 16-bit-a-channel QImage's pixels as (h, w, 4) uint16: R G B A."""
+    w, h, line = image.width(), image.height(), image.bytesPerLine()
+    bits = image.bits() if write else image.constBits()
+    data = np.frombuffer(bits, np.uint16, count=line * h // 2).reshape(h, line // 2)
+    return data[:, :w * 4].reshape(h, w, 4)
+
+
 def _params(s, scale):
     depth = s['depth'] / 100.0
     kg = 2.2 * s['grooves'] / 100.0
@@ -236,12 +244,17 @@ def light_height(image, height, settings=None, scale=1.0, boxes=None, into=None,
     if cv2 is None or image.isNull() or height is None or height.isNull():
         return light(image, settings, scale)
     s = dict(DEFAULTS, **(settings or {}))
-    src = image if image.format() == QImage.Format_ARGB32_Premultiplied else \
+    # 16 bits a channel (a layer's image with "deep_layers" on): lit as deep. The
+    # light itself is worked out in float; only what goes in and comes out differs -
+    # its words (R G B A, 0..65535) as B G R A in the 8-bit scale, unrounded.
+    deep = image.format() == QImage.Format_RGBA64_Premultiplied
+    src = image if (deep or image.format() == QImage.Format_ARGB32_Premultiplied) else \
         image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
-    out = into.copy() if (into is not None and boxes is not None and into.size() == src.size()) else src.copy()
-    if into is None or boxes is None or into.size() != src.size():
+    same = into is not None and boxes is not None and into.size() == src.size() and into.format() == src.format()
+    out = into.copy() if same else src.copy()
+    if not same:
         boxes = None
-    pixels = _array(src)
+    pixels = _words(src) if deep else _array(src)
     if threads is not None and threads.shape != pixels.shape[:2]:
         threads = None
     over_px = None
@@ -259,27 +272,35 @@ def light_height(image, height, settings=None, scale=1.0, boxes=None, into=None,
     ao_sigma = max(1.5, 7.0 * scale)
     pad = int(math.ceil(max(edge_sigma, ao_sigma, fine) * 3)) + 3
     if boxes is None:
-        a8 = np.ascontiguousarray(pixels[:, :, 3])
+        a8 = ((pixels[:, :, 3] > 0).astype(np.uint8) * 255 if deep
+              else np.ascontiguousarray(pixels[:, :, 3]))
         x, y, w, h = cv2.boundingRect(np.maximum(a8, (H_all > 0.002).astype(np.uint8) * 255))
         if w == 0 or h == 0:
             return out
         regions = [(x, y, w, h)]
     else:
         regions = [(b.x(), b.y(), b.width(), b.height()) for b in boxes if not b.isEmpty()]
-    dst = _array(out, write=True)
+    dst = _words(out, write=True) if deep else _array(out, write=True)
     for (x, y, w, h) in regions:
         x0, y0 = max(0, x - pad), max(0, y - pad)
         x1, y1 = min(Ww, x + w + pad), min(Hh, y + h + pad)
         if x1 <= x0 or y1 <= y0:
             continue
-        part = np.ascontiguousarray(pixels[y0:y1, x0:x1])
+        if deep:
+            part = pixels[y0:y1, x0:x1][..., [2, 1, 0, 3]].astype(np.float32) * np.float32(1.0 / 257.0)
+        else:
+            part = np.ascontiguousarray(pixels[y0:y1, x0:x1])
         lit = _light_height_part(part, H_all[y0:y1, x0:x1], s, scale, fine, edge_sigma, ao_sigma,
                                  None if threads is None else threads[y0:y1, x0:x1],
                                  None if over_px is None else over_px[y0:y1, x0:x1])
         # only the box itself goes back (the margin was context for the blurs)
         bx0, by0 = max(0, x) - x0, max(0, y) - y0
         bx1, by1 = min(Ww, x + w) - x0, min(Hh, y + h) - y0
-        dst[y0 + by0:y0 + by1, x0 + bx0:x0 + bx1] = lit[by0:by1, bx0:bx1]
+        if deep:
+            back = np.clip(lit[by0:by1, bx0:bx1][..., [2, 1, 0, 3]] * np.float32(257.0) + 0.5, 0, 65535)
+            dst[y0 + by0:y0 + by1, x0 + bx0:x0 + bx1] = back.astype(np.uint16)
+        else:
+            dst[y0 + by0:y0 + by1, x0 + bx0:x0 + bx1] = lit[by0:by1, bx0:bx1]
     return out
 
 
@@ -419,9 +440,11 @@ def _light_height_part(part, H, s, scale, fine, edge_sigma, ao_sigma, threads=No
             v = np.minimum(np.maximum(v * cover[0] - over[:, :, c].astype(f32) * cover[1], 0.0), alpha)
         if keep is not None:
             v = v * keep
-        out[:, :, c] = (np.clip(v, 0, 255) + 0.5).astype(np.uint8)
+        # (*part* in float - a 16-bit image's, see light_height: left unrounded)
+        out[:, :, c] = np.clip(v, 0, 255) if part.dtype != np.uint8 else (np.clip(v, 0, 255) + 0.5).astype(np.uint8)
     if keep is not None:
-        out[:, :, 3] = (np.clip(alpha * keep, 0, 255) + 0.5).astype(np.uint8)
+        out[:, :, 3] = (np.clip(alpha * keep, 0, 255) if part.dtype != np.uint8
+                        else (np.clip(alpha * keep, 0, 255) + 0.5).astype(np.uint8))
     return out
 
 

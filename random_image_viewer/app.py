@@ -104,6 +104,8 @@ def main():
     status("Configuring image memory limits and applying stylesheet\u2026")
     setup_image_allocation_limit()
     app.setStyleSheet(get_adaptive_stylesheet())
+    from random_image_viewer import look
+    look.install(app)
 
     status("Building main window: toolbar, sliders, image canvas\u2026")
     # Emoji/symbol buttons would otherwise make Qt scan every installed font

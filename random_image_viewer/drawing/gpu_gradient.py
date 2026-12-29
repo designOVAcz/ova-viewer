@@ -37,6 +37,7 @@ uniform vec4 ma;                // radial: m11, m21, ox ; mb: m12, m22, oy ; k i
 uniform vec4 mb;
 uniform int steps;
 uniform int side;
+uniform int deep;               // 1: 16 bits a channel - between the table's steps, no dither, unrounded
 out vec4 frag;
 void main() {
     vec2 P = gl_FragCoord.xy + origin;          // (pixel + 0.5), device
@@ -47,6 +48,17 @@ void main() {
         t = length(vec2(px, py)) * ma.w;
     } else {
         t = (lin.x * P.x + lin.z) + lin.y * P.y;
+    }
+    if (deep == 1) {
+        float u = clamp(t, 0.0, float(steps - 1));
+        int i0 = int(floor(u));
+        int i1 = min(i0 + 1, steps - 1);
+        vec4 w = mix(texelFetch(table, ivec2(i0, 0), 0), texelFetch(table, ivec2(i1, 0), 0), u - float(i0))
+                 * (65535.0 / 65280.0);         // (the table's 255 x 256 is full)
+        w = clamp(w, 0.0, 1.0);
+        w.xyz = min(w.xyz, vec3(w.w));
+        frag = vec4(w.z, w.y, w.x, w.w);
+        return;
     }
     int i = int(clamp(t + 0.5, 0.0, float(steps - 1)));
     ivec4 v = ivec4(texelFetch(table, ivec2(i, 0), 0) * 65535.0 + 0.5);
@@ -99,7 +111,7 @@ def _texture(name, key, data):
     return tex
 
 
-def fill(w, h, origin, table, tile, linear=None, radial=None):
+def fill(w, h, origin, table, tile, linear=None, radial=None, deep=False):
     """The gradient over a *w* x *h* area whose top-left is device px *origin*:
     a premultiplied ARGB32 QImage. *table*: (n, 4) uint16; *tile*: (T, T, 4)
     uint16. *linear*: (cx, cy, c0) - the step is cx X + c0 + cy Y; *radial*:
@@ -116,7 +128,8 @@ def fill(w, h, origin, table, tile, linear=None, radial=None):
     ttex = _texture('table', table.tobytes(), table.reshape(1, n, 4))
     dtex = _texture('tile', id(tile), tile)
     fmt = QOpenGLFramebufferObjectFormat()
-    fmt.setInternalTextureFormat(gp.GL_RGBA8)
+    # (*deep*: for a layer 16 bits a channel - RGBA64 comes back)
+    fmt.setInternalTextureFormat(gp.GL_RGBA16 if deep else gp.GL_RGBA8)
     out = QOpenGLFramebufferObject(w, h, fmt)
     if not out.isValid():
         raise RuntimeError(f"no {w}x{h} framebuffer")
@@ -143,6 +156,7 @@ def fill(w, h, origin, table, tile, linear=None, radial=None):
         p.setUniformValue(p.uniformLocation('origin'), float(origin[0]), float(origin[1]))
         p.setUniformValue1i(p.uniformLocation('steps'), n)
         p.setUniformValue1i(p.uniformLocation('side'), int(tile.shape[0]))
+        p.setUniformValue1i(p.uniformLocation('deep'), int(bool(deep)))
         if radial is not None:
             m11, m21, ox, m12, m22, oy, k = (float(v) for v in radial)
             p.setUniformValue1i(p.uniformLocation('radial'), 1)
@@ -153,12 +167,8 @@ def fill(w, h, origin, table, tile, linear=None, radial=None):
             p.setUniformValue1i(p.uniformLocation('radial'), 0)
             p.setUniformValue(p.uniformLocation('lin'), cx, cy, c0, 0.0)
         f.glDrawArrays(gp.GL_TRIANGLE_STRIP, 0, 4)
-        image = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
-        f.glPixelStorei(gp.GL_PACK_ALIGNMENT, 4)
-        f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, image.bytesPerLine() // 4)
-        f.glReadPixels(0, 0, w, h, gp.GL_BGRA, gp.GL_UNSIGNED_BYTE, image.bits())
-        f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, 0)
-        return image
+        from PySide6.QtCore import QRect
+        return gp.read_pixels(f, out, QRect(0, 0, w, h))
     finally:
         out.release()
         del out

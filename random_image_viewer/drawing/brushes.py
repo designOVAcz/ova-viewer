@@ -54,6 +54,11 @@ DEFAULT_SETTINGS = {
     'jitter_settle': 0,         # %: the jitter fades as the brush paints (its colours mix on
                                 # the hairs) - never below SETTLE_FLOOR of it - and is back with
                                 # a new colour or brush; 0 (as it comes): it never fades
+    'dirty': 0,                 # %: a dirty brush - what was on it before (see 'dirty_from') is still
+                                # in the paint as a stroke starts, and wears off as it paints
+    'dirty_from': 'colour',     # ... 'colour': the colour painted with before this one;
+                                #   'canvas': the paint it touches down on
+    'dirty_length': 15,         # ... brush widths of painting that leave 1/e of it
     'jitter_marks': False,      # lines and shapes get a jittered colour too (one each)
     'lines_paint': True,        # new straight lines / polylines are paint (brushes smudge,
                                 #   blend and cover them); off: guides drawn over the paint
@@ -104,6 +109,8 @@ DEFAULT_SETTINGS = {
     'water_grain': 45,          # 💧 ... % pigment settled into the paper's tooth (granulation)
     'water_bleed': 40,          # 💧 ... % the edge wanders - an organic, bleeding outline
     'water_paper': 40,          # 💧 ... the paper's tooth: % from fine (hot press) to coarse (rough)
+    'water_dry': 0,             # 💧 ... % dry brush: the paint skips the paper's ridges, more so where the
+                                #   touch is light - white specks of paper all through the mark (0: a whole wash)
     'water_body': 35,           # 💧 ... body: % the pigment also covers (gouache); 0 a pure glaze - white lays nothing
     'charcoal_grain': 60,       # ✏ Charcoal: % how much of the paper's grain shows through
     'charcoal_stick': 30,       # ✏ ... 0 the point of the stick, 100 its side dragged flat (a wide bar)
@@ -121,6 +128,7 @@ DEFAULT_SETTINGS = {
     'oil_load': 100,            # 🛢 ... % paint on the brush: under 100 the hairs run out along the stroke
     'body': 100,                # ⛰ % how thick the brush lays its paint on an impasto layer (its relief)
     'heap': 100,                # ⛰ % the paint heaped where the brush lifts off (0: none)
+    'comb': 40,                 # ⛰ % furrows the hairs comb along the stroke into its thickness (0: a smooth coat)
     'move': 50,                 # ⛰ % how much of the paint it passes the brush pushes along (impasto layers)
     'oil_flat': 70,             # 🛢 ... 0 a round brush, 100 a flat one (a thin line edgeways)
     'oil_tip': '',              # 🛢 ... its shape: '' the bundle, else a tip's path - the hairs stand where that tip is
@@ -212,6 +220,7 @@ SPECKLED = 1000         # a particles tuple numbered from here: a flat stroke sp
                         # all along (see FlatStroke._specks). Lower: painted before
                         # that, the body in the colours' average - they keep their look
 SPECK_TILE = 512        # cells a side of that speckle, repeated
+BRISTLE_SPACING = 3     # % of the size: the most a bristle brush's stamps are apart (see StampTrail)
 STREAKS = 32            # colour bands across the tip, with 'streaks' jitter
 STREAK_CACHE_BYTES = 48 << 20
 
@@ -330,6 +339,7 @@ def _speck_tile(rgb):
 SETTLE_STEPS = 24       # steps a settling jitter fades in (see StampTrail._settle_level)
 SETTLE_FLOOR = 0.35     # what Settle always leaves of the jitter: it faded to the plain colour,
                         # a brush with jitter on soon painted no variation at all (the user)
+DIRT_STEPS = 24         # steps a dirty brush comes clean in (see StampTrail._dirt_step)
 PARTICLE_STEP = 32      # a particles tuple's number: its set + PARTICLE_STEP x its settle step
 
 
@@ -1470,7 +1480,7 @@ def _soft_tip(path):
 
 
 _WATER_KEYS = (('w', 'water_wet'), ('e', 'water_edge'), ('g', 'water_grain'),
-               ('b', 'water_bleed'), ('p', 'water_paper'), ('o', 'water_body'))
+               ('b', 'water_bleed'), ('p', 'water_paper'), ('o', 'water_body'), ('d', 'water_dry'))
 
 
 def water_path(settings):
@@ -1898,6 +1908,10 @@ class StampTrail:
             self.settings['flat'] = False
         if getattr(texture, 'bristle_engine', False):
             self.settings['flat'] = True    # 🖌 bristles are laid as one stroke (BristleStroke)
+            # ... its stamps close together: each is a step of every hair, and 20 %
+            # apart the steps showed - a stroke's sides and thin ends went in
+            # stairs, one per stamp, a pattern repeating all along (3 %: none)
+            self.settings['spacing'] = min(self.settings['spacing'], BRISTLE_SPACING)
             b = int((getattr(texture, 'hair_params', None) or {}).get('b', 0) or 0)
             if b > HAIR_SIZE_CAP:
                 # a big brush: stamps as far apart in px as a HAIR_SIZE_CAP px
@@ -1955,7 +1969,35 @@ class StampTrail:
         self._worn = 0.0        # brush widths painted this stroke
         self._settle_at = None  # where the last stamp was laid
         self._settled_sets = {}
-        self._stroke_rgb = self._settled(self._rng.choice(self._palette), self._settle_level())
+        self._level0 = self._settle_level()
+        self._stroke_rgb = self._settled(self._rng.choice(self._palette), self._level0)
+        # A dirty brush: 'dirty_rgb' (what is on it from before) is in the paint
+        # by 'dirty' % x 'dirty_left' (what the strokes before left of it) as the
+        # stroke starts, and wears off as it paints - 1/e of it left after
+        # 'dirty_length' brush widths. Not random: the same colours and the same
+        # way painted give the same stroke. dirt_left() is what the next gets.
+        self._dirt_rgb = None
+        self._dirt_amount = 0.0
+        self._dirt_left0 = 0.0
+        self._dirt_sizes = 15.0
+        self._dirt_worn = 0.0
+        self._dirt_at = None
+        self._dirt_hold = None      # (a wash: one colour a stroke - as dirty all along as it began)
+        self._dirt_weights = None   # (streaks: how much of it each band across the tip carries)
+        self._dstep = 0
+        try:
+            dirt, left = self.settings.get('dirty_rgb'), float(self.settings.get('dirty_left', 0) or 0)
+            amount = float(self.settings.get('dirty', 0) or 0) / 100.0
+            lasts = float(self.settings.get('dirty_length', 15) or 15)
+        except (TypeError, ValueError):
+            dirt, left, amount, lasts = None, 0.0, 0.0, 15.0
+        if dirt is not None and left > 0.0 and self.settings['mode'] == 'paint':
+            self._dirt_rgb = int(dirt) & 0xFFFFFF
+            self._dirt_left0 = min(1.0, left)
+            self._dirt_amount = max(0.0, min(1.0, amount))
+            self._dirt_sizes = max(0.5, lasts)
+            if getattr(texture, 'watercolor', None):
+                self._dirt_hold = int(round(DIRT_STEPS * self._dirt_left0))
         # 'streaks': colour varies across the tip and runs on along the stroke,
         # like loaded bristles - bands of a few streaks each, picked once.
         self._streaks = None
@@ -1998,6 +2040,20 @@ class StampTrail:
             self._particles = [(-1 - number - i,) + tuple(self._rng.choice(self._palette)
                                                           for _ in range(PARTICLE_COLOURS))
                                for i in range(PARTICLE_SETS)]
+        if self._dirt_amount > 0.0:
+            if (self._streaks is None and self._particles is None
+                    and getattr(texture, 'bristle_engine', False)
+                    and self.settings['jitter_per_stamp'] is not True):
+                # bristles: the dirt sits on some hairs more than on others
+                # (bands across the tip, each its own share: two-tone streaks)
+                self._streak_axis, self._streak_share = 0, 1.0
+                self._streaks = [self._stroke_rgb] * STREAKS
+                self._carried_streaks = [None] * STREAKS
+            if self._streaks is not None:
+                weights = []
+                while len(weights) < STREAKS:
+                    weights += [self._rng.uniform(0.1, 1.9)] * self._rng.randint(1, 4)
+                self._dirt_weights = weights[:STREAKS]
         self._last = None       # (x, y, pressure) of the previous point
         self._pending = None    # first point, waiting for a real pressure
         self._filter = None     # Smoothing's 1€ filter state (see _smoothed)
@@ -2006,6 +2062,10 @@ class StampTrail:
         self._raw_last = None   # the pen's own last point
         self._travel = 0.0      # distance walked since the last stamp
         self._direction = None  # smoothed unit vector in picture space
+        self._way = (0.0, 0.0)  # ... the steps it is the sum of (see _turn_to)
+        self._sure = False      # ... and whether they have added up to a direction yet
+        self._held = []         # the stroke's first points, waiting for that (see _walk)
+        self._held_way = 0.0
         self._tilt = None       # smoothed lean, picture space
         self.angle = None       # the last stamp's turn, picture space
         # 🎨 Paint load: a brush dipped once per stroke runs out of paint as
@@ -2018,6 +2078,8 @@ class StampTrail:
             except (TypeError, ValueError):
                 self._paint_load = 0.0
         self._reservoir = 1.0   # the paint left on the brush, 1 full .. 0 spent
+        self._press_sum = 0.0   # the pen's pressure over the stamps laid (see pressed)
+        self._press_n = 0
         self._spent_at = None   # where the last stamp took paint off it
 
     def _jitter_palette(self, color):
@@ -2051,6 +2113,55 @@ class StampTrail:
     def _settled(self, rgb, level):
         """Colour *rgb* at settle step *level*: that far back to the brush's own."""
         return _mix(rgb, self._base_rgb, level / SETTLE_STEPS) if level else rgb
+
+    def _dirt_share(self):
+        """A dirty brush: how much of the dirt is still on it, 1 all .. 0 none."""
+        return self._dirt_left0 * math.exp(-self._dirt_worn / self._dirt_sizes)
+
+    def dirt_left(self):
+        """... as the next stroke takes it over (0: a clean brush)."""
+        return self._dirt_share() if self._dirt_rgb is not None else 0.0
+
+    def _dirt_step(self, x, y):
+        """The dirt at a stamp laid at (x, y), as a step: DIRT_STEPS (all of
+        it) .. 0 (clean) - in steps, like the jitter's settling, so a stroke's
+        colours come from a few sets."""
+        if self._dirt_at is not None:
+            self._dirt_worn += (math.hypot(x - self._dirt_at[0], y - self._dirt_at[1])
+                                / max(self._size, 1e-6))
+        self._dirt_at = (x, y)
+        if self._dirt_amount <= 0.0:
+            return 0
+        if self._dirt_hold is not None:
+            return self._dirt_hold
+        return int(round(DIRT_STEPS * self._dirt_share()))
+
+    def _dirtied(self, rgb, step, weight=1.0):
+        """Colour *rgb* with the dirt of step *step* in it (mixed as the
+        brush mixes: like paint, or like light)."""
+        if not step:
+            return rgb
+        key = ('dirt', rgb, step, weight)
+        out = self._settled_sets.get(key)
+        if out is None:
+            share = self._dirt_amount * min(1.0, step / float(DIRT_STEPS) * weight)
+            out = self._settled_sets[key] = self._mix(rgb, self._dirt_rgb, share)
+        return out
+
+    def _dirtied_particles(self, rgb, step):
+        """Particles tuple *rgb* with the dirt of step *step* in it. Its
+        number says which step (where the jitter's settle step goes: the
+        jitter stays as settled as the stroke began, while the brush is dirty)."""
+        if getattr(self.texture, 'bristle_engine', False):
+            rgb = self._particles[0]
+        key = ('dirtp', rgb[0], step)
+        out = self._settled_sets.get(key)
+        if out is None:
+            level = self._level0
+            out = self._settled_sets[key] = (
+                (rgb[0] - PARTICLE_STEP * step,)
+                + tuple(self._dirtied(self._settled(c, level), step) for c in rgb[1:]))
+        return out
 
     def _settled_particles(self, rgb, level):
         """Particles tuple *rgb* at settle step *level* (its number says so)."""
@@ -2197,8 +2308,64 @@ class StampTrail:
         out.append(c)
         return out
 
+    def _turn_to(self, dx, dy, dist):
+        """The stroke's direction after *dist* picture px gone the way (dx, dy).
+
+        It is the way the pen has gone lately - its steps summed, the older
+        ones fading out over a 12th of the brush (2 screen px at least) - and
+        only once that sum is long enough to say. Turned 35 % towards every
+        step however short, as it was, a pen settling on the paper or lifting
+        off it (a px or two of jitter, any direction) spun the brush round,
+        and a big hair brush threw its hairs out sideways at both ends of a
+        stroke. Summed, jitter cancels itself; going back over its stroke the
+        brush keeps its direction until the pen has really gone back, then
+        turns at once (eased, it went edge-on through the turn)."""
+        reach = max(2.0 * self._unit, self._size / 12.0)
+        fade = math.exp(-dist / reach)
+        vx, vy = self._way[0] * fade + dx * dist, self._way[1] * fade + dy * dist
+        self._way = (vx, vy)
+        if self._direction is None:
+            self._direction = (dx, dy)
+            return
+        n = math.hypot(vx, vy)
+        if n >= 0.4 * reach:
+            self._direction = (vx / n, vy / n)
+            self._sure = True
+
     def _walk(self, x, y, pressure):
-        """Lay stamps along the straight way from the last point to (x, y)."""
+        """Lay stamps along the straight way from the last point to (x, y).
+
+        The stroke's first points wait until the pen has gone far enough to
+        say which way (_turn_to; a 30th of the brush or so): laid at once,
+        the first stamps were turned by the pen's first jitter - any way at
+        all - and the brush swung round to the stroke's way over the next
+        few: a hook of hairs where every stroke began."""
+        if self._sure:
+            return self._walk_now(x, y, pressure)
+        if self._held:
+            at = self._held[-1]
+        else:
+            at = self._pending or self._last
+        if at is not None:
+            dist = math.hypot(x - at[0], y - at[1])
+            if dist > 0:
+                self._turn_to((x - at[0]) / dist, (y - at[1]) / dist, dist)
+                self._held_way += dist
+        self._held.append((x, y, pressure))
+        if self._sure or self._held_way > 3.0 * max(2.0 * self._unit, self._size / 12.0):
+            return self._release()      # (... or it goes round in circles: as it is, then)
+        return []
+
+    def _release(self):
+        """The points _walk held, laid by the direction found."""
+        held, self._held = self._held, []
+        self._sure = True
+        new = []
+        for x, y, pressure in held:
+            new += self._walk_now(x, y, pressure, turn=False)
+        return new
+
+    def _walk_now(self, x, y, pressure, turn=True):
         new = []
         first = False
         if self._pending is not None:
@@ -2214,8 +2381,8 @@ class StampTrail:
             return new
         x0, y0, p0 = self._last
         dist = math.hypot(x - x0, y - y0)
-        if dist > 0:
-            self._direction = self._blend(self._direction, ((x - x0) / dist, (y - y0) / dist), 0.35)
+        if dist > 0 and turn:
+            self._turn_to((x - x0) / dist, (y - y0) / dist, dist)
         if first:
             new.append(self._stamp(x0, y0, p0))
         if dist > 0:
@@ -2225,9 +2392,13 @@ class StampTrail:
                 p = p0 + (pressure - p0) * t
                 step = self._stamp_size(p) * self.settings['spacing'] / 100.0
                 if self.settings['mode'] in BLENDING:
-                    # Each Blend stamp moves pixels about: a few % of the tip
-                    # apart is as smooth, and keeps it quick.
-                    step = max(step, self._stamp_size(p) * 0.03)
+                    # Each Blend stamp moves pixels about: close together is
+                    # smooth, not closer than it need be keeps it quick. (1 % of
+                    # the tip: at 3 %, as it was, a tip of fine hairs - a pixel
+                    # wide, the stamps 4-5 px apart - laid every stamp's hairs
+                    # apart from the last one's: a comb along the stroke's edge
+                    # in an impasto layer's relief, lit as rows of ticks.)
+                    step = max(step, self._stamp_size(p) * 0.01)
                 elif self.settings['mode'] in ('smear', 'push'):
                     # A smear moves the pixels a step at a time: further
                     # apart, every speck is laid again in a dotted row
@@ -2241,9 +2412,15 @@ class StampTrail:
                     # 👆 the pixel smudge (SmudgeStroke): a patch laid every few %
                     step = self._stamp_size(p) * smudge_spacing(self.settings) / 100.0
                 step = max(self._unit * 0.5, step)
-                if walked + (step - self._travel) > dist:
+                # (never back: the pen pressing less - lifting - makes the step
+                # shorter than the way already gone since the last stamp, and
+                # the stamp was laid BEFORE this piece's start, its pressure read
+                # off the same line past its end: up to twice the full pressure,
+                # a stamp twice the brush's size where the pen lifted)
+                ahead = max(0.0, step - self._travel)
+                if walked + ahead > dist:
                     break
-                walked += step - self._travel
+                walked += ahead
                 self._travel = 0.0
                 t = walked / dist
                 new.append(self._stamp(x0 + (x - x0) * t, y0 + (y - y0) * t,
@@ -2265,6 +2442,8 @@ class StampTrail:
             raw = self._raw_last
             if raw is not None and math.hypot(raw[0] - pts[-1][0], raw[1] - pts[-1][1]) > 0.5 * self._unit:
                 self._walk(*raw)        # smoothing lagged: on to the pen's own last place
+        if self._held:
+            self._release()             # (a tap, a stroke of a px or two: as far as it got)
         self._curve_n = 0
         return self.stamps
 
@@ -2277,8 +2456,15 @@ class StampTrail:
             return self._size * pressure_size(pressure)
         return self._size
 
+    def pressed(self):
+        """The pen's pressure averaged over the stamps laid so far, 0..1
+        (1: none laid, or no pressure read)."""
+        return self._press_sum / self._press_n if self._press_n else 1.0
+
     def _stamp(self, x, y, pressure):
         s = self.settings
+        self._press_sum += max(0.0, min(1.0, float(pressure)))
+        self._press_n += 1
         if s['angle_mode'] == 'auto' and (self._tilt or self._direction):
             dx, dy = self._tilt or self._direction
             angle = math.atan2(dy, dx)
@@ -2308,10 +2494,17 @@ class StampTrail:
             level = self._level = self._settle_level()
         rgb = (self._settled(self._rng.choice(self._palette), level) if s['jitter_per_stamp'] is True
                else self._stroke_rgb)
+        step = 0
+        if self._dirt_rgb is not None:
+            step = self._dstep = self._dirt_step(x, y)
         if self._particles is not None:
             rgb = self._rng.choice(self._particles)
-            if self._settle_sizes > 0.0:
+            if self._dirt_amount > 0.0:
+                rgb = self._dirtied_particles(rgb, step)
+            elif self._settle_sizes > 0.0:
                 rgb = self._settled_particles(rgb, level)
+        elif step:
+            rgb = self._dirtied(rgb, step)
         size = self._stamp_size(pressure)
         if s.get('size_jitter'):
             size *= 1.0 - self._rng.random() * s['size_jitter'] / 100.0
@@ -2437,6 +2630,15 @@ class StampTrail:
             if settled is None:
                 settled = self._settled_sets[key] = [self._settled(c, level) for c in colours]
             colours = settled
+        step = self._dstep
+        if step and self._dirt_weights is not None:
+            # (a dirty brush: every band with its own share of the dirt)
+            key = ('dirt streaks', level, step)
+            dirtied = self._settled_sets.get(key)
+            if dirtied is None:
+                dirtied = self._settled_sets[key] = [self._dirtied(c, step, round(w, 3))
+                                                     for c, w in zip(colours, self._dirt_weights)]
+            colours = dirtied
         s = self.settings
         if self._sampler is not None:
             if self._streak_axis == 0:
@@ -4578,6 +4780,8 @@ class BristleStroke(FlatStroke):
         self._pos = None            # (n, 2) where each hair is
         self._travel = 0.0
         self._at = None             # the last stamp's place
+        self._splay = None          # how wide the bundle is spread now, and where it was then (segments)
+        self._splay_at = None
         self._under = None          # Wet: what is under the stroke (device px, BGRA), see sample_from
         self._carry = None          # Wet: (n, 3) the colour each hair carries now
         self.recorded = []          # Wet: per stamp, each hair's colour - kept in the stroke
@@ -4751,7 +4955,7 @@ class BristleStroke(FlatStroke):
             return [mean] * len(u)
         return [bands[min(len(bands) - 1, int((v + 0.5) * len(bands)))] for v in u]
 
-    def _hair_colours(self, rgb, u, pos, step, size, view):
+    def _hair_colours(self, rgb, u, pos, step, size, view, at=None):
         """Each hair's colour for this stamp. Laid again: as the stamp keeps
         it. Wet, live: the colour each hair carries - it takes up the paint
         under it as it moves (by its wetness and how far it went), and is
@@ -4759,7 +4963,7 @@ class BristleStroke(FlatStroke):
         n = len(u)
         if isinstance(rgb, tuple) and rgb and rgb[0] == self.PER_HAIR and len(rgb) == n + 1:
             return list(rgb[1:])
-        base = self._base_colours(rgb, u)
+        base = self._base_colours(rgb, u, at)
         if self._under is None:
             return base
         hairs = self._hairs
@@ -4784,52 +4988,105 @@ class BristleStroke(FlatStroke):
         self.recorded.append(tuple(cols))
         return cols
 
-    def _base_colours(self, rgb, u):
-        """Each hair's own colour for a stamp of colour *rgb* (before Wet)."""
+    DRIFT_STEPS = 6         # steps a hair's colour goes in between its two (see _base_colours)
+
+    def _base_colours(self, rgb, u, at=None):
+        """Each hair's own colour for a stamp of colour *rgb* (before Wet).
+        *at*: the stamp's (x, y), picture px - where along the stroke it is."""
         n = len(u)
         if isinstance(rgb, tuple) and rgb and rgb[0] < 0:
             # Colour jitter 'every speck (particles)': every hair its own
-            # colour from them (HeavyPaint's per-point colour), the same hair
-            # the same colour all along - dealt once, from the first stamp
-            # (the stamps' sets change at random: each stamp anew flickered).
-            # Their average, as before, gave the bristles one colour.
-            dealt = self.__dict__.get('_dealt')
-            if dealt is None:
-                # Dealt across the brush, not at random: hairs side by side
-                # (by their place across it) in runs of 1-3 of one colour. The
-                # bundle's hairs trail one another on the same track - given
-                # different colours they took turns on top, step by step: a
-                # dashed ladder along the strands.
-                colours = [c for c in rgb[1:] if isinstance(c, int)] or [0xFFFFFF]
+            # colour from them (HeavyPaint's per-point colour). Their average,
+            # as before that, gave the bristles one colour.
+            #
+            # Dealt once, from the first stamp (the stamps' sets change at
+            # random: each stamp anew flickered), and so that it does not show
+            # how it was dealt:
+            #  - across the brush the colours run into one another: a pick every
+            #    few hairs (by their place across), the hairs between them in
+            #    between. The bundle's hairs trail one another on the same track
+            #    and are laid stamp by stamp, so two of different colours took
+            #    turns on top: a ladder of rungs along the strands, one a stamp -
+            #    the more plainly the closer the stamps (dealt in runs of 1-3 of
+            #    one colour, as it was, every run's border was such a ladder);
+            #  - along the stroke every hair drifts between two such colours of
+            #    its own, by where the stamp is (two slow waves, their lengths
+            #    not multiples of one another, their phase running on across the
+            #    brush): a hair of one colour from end to end read as printed.
+            plan = self.__dict__.get('_dealt_plan')
+            if plan is None:
+                count = len([c for c in rgb[1:] if isinstance(c, int)]) or 1
                 rng = np.random.default_rng(104729 + n)
-                dealt = [0] * n
-                which = [0] * n
-                order = np.argsort(np.round(np.asarray(u) * 4 * n))       # (across, a hair's breadth apart)
-                j = 0
-                while j < n:
-                    pick = int(rng.integers(0, len(colours)))
-                    run = int(rng.integers(1, 4))
-                    for idx in order[j:j + run]:
-                        dealt[int(idx)] = colours[pick]
-                        which[int(idx)] = pick
-                    j += run
-                dealt = self._dealt = dealt
-                self._dealt_which = (particles_step(rgb)[0], len(colours), which)
+                # (by a hair's place across the brush itself, not its turn among
+                # the hairs: two at the same place lie on the same track and must
+                # be the same colour - one after the other in turn, they were not)
+                across = np.asarray(u, np.float64)
+                lo, hi = float(across.min()), float(across.max())
+                span = max(hi - lo, 1e-6)
+                parts = int(max(6, min(24, n // 4)))
+
+                def deal():
+                    marks = np.sort(np.concatenate([[0.0, 1.0], rng.uniform(0.0, 1.0, parts - 1)]))
+                    picks = rng.integers(0, count, len(marks))
+                    place = np.clip((across - lo) / span, 0.0, 1.0)
+                    i = np.clip(np.searchsorted(marks, place, side='right') - 1, 0, len(marks) - 2)
+                    t = (place - marks[i]) / np.maximum(marks[i + 1] - marks[i], 1e-6)
+                    return picks[i], picks[i + 1], np.clip(t, 0.0, 1.0)
+                rank = np.clip((across - lo) / span, 0.0, 1.0)
+                # (the fine streaks inside the hairs, on the card: the same run of them
+                # for hairs on the same track - gpu_flat._bristle_instances)
+                self._fine_variant = np.floor(rank * 4.0 * parts).astype(np.int64)
+                turn = rng.uniform(0.0, 2.0 * math.pi, 2)
+                plan = self._dealt_plan = {
+                    'set': particles_step(rgb)[0], 'count': count, 'a': deal(), 'b': deal(),
+                    'first': tuple(c for c in rgb[1:] if isinstance(c, int)) or (0xFFFFFF,),
+                    # (two waves: which way each runs, how long - brush widths - and its phase across)
+                    'waves': ((math.cos(turn[0]), math.sin(turn[0]), 2.3, rank * 2.0 * math.pi * 1.5 + rng.uniform(0, 6.28)),
+                              (math.cos(turn[1]), math.sin(turn[1]), 3.7, -rank * 2.0 * math.pi * 2.5 + rng.uniform(0, 6.28))),
+                    'size': None, 'made': {}}
             # (for the graphics card: fine streaks of these inside every hair -
             # gpu_flat.GpuBristleStroke._bristle_instances)
             self._fine_set = tuple(c for c in rgb[1:] if isinstance(c, int))
-            base = list(dealt)
-            # The jitter settling (StampTrail): a later stamp of the same set
-            # brings that set's colours nearer the brush's own - each hair
-            # keeps its place in the set, so it fades, it does not jump.
-            dealt_set, count, which = self.__dict__.get('_dealt_which') or (None, 0, None)
-            if which is not None and len(which) == n and particles_step(rgb) != (dealt_set, 0):
-                colours = [c for c in rgb[1:] if isinstance(c, int)]
-                if particles_step(rgb)[0] == dealt_set and len(colours) == count:
-                    base = [colours[k] for k in which]
-        else:
-            base = self._colours(rgb, u)
-        return base
+            # The jitter settling, a dirty brush coming clean (StampTrail): a
+            # later stamp of the same set brings that set's colours nearer the
+            # brush's own - each hair keeps its place in the set, so it fades,
+            # it does not jump. (Another set: the colours dealt at first.)
+            colours = self._fine_set
+            if particles_step(rgb)[0] != plan['set'] or len(colours) != plan['count']:
+                colours = plan['first']
+            made = plan['made'].get(colours)
+            if made is None:
+                c = np.array(colours, np.int64)
+                rgbf = np.stack([(c >> 16) & 255, (c >> 8) & 255, c & 255], 1).astype(np.float64)
+
+                def blend(dealt):
+                    k0, k1, t = dealt
+                    return rgbf[k0] + (rgbf[k1] - rgbf[k0]) * t[:, None]
+                if len(plan['made']) >= 64:
+                    plan['made'].clear()
+                made = plan['made'][colours] = (blend(plan['a']), blend(plan['b']))
+            w = np.full(n, 0.5)
+            if at is not None:
+                if plan['size'] is None:
+                    plan['size'] = max(1.0, float(at[2]))
+                x, y = float(at[0]) / plan['size'], float(at[1]) / plan['size']
+                w = np.full(n, 0.5)
+                for dx, dy, length, phase in plan['waves']:
+                    w = w + 0.25 * np.sin((x * dx + y * dy) * (2.0 * math.pi / length) + phase)
+                # (in steps: the card keeps a slot for every colour laid)
+                w = np.rint(np.clip(w, 0.0, 1.0) * self.DRIFT_STEPS) / self.DRIFT_STEPS
+            # (kept: stamps close together are at the same steps, hair for hair)
+            steps = np.rint(w * self.DRIFT_STEPS).astype(np.uint8)
+            kept = plan.setdefault('laid', {})
+            key = (colours, steps.tobytes())
+            cols = kept.get(key)
+            if cols is None:
+                out = np.clip(np.rint(made[0] + (made[1] - made[0]) * w[:, None]), 0, 255).astype(np.int64)
+                if len(kept) >= 256:
+                    kept.clear()
+                cols = kept[key] = (out[:, 0] << 16) | (out[:, 1] << 8) | out[:, 2]
+            return cols
+        return self._colours(rgb, u)
 
     def segments(self, texture, stamps, view):
         """The bristles moved on over *stamps* (picture coords, *view* to
@@ -4894,6 +5151,20 @@ class BristleStroke(FlatStroke):
             ax, ay = -np.sin(sang), np.cos(sang)                    # across the brush
             fx, fy = ay, -ax                                        # along it
             spread = ssize * (0.42 + 0.58 * np.clip(spres, 0.0, 1.0))
+            # ... as the brush GOES: the bundle opens and closes along its way (it
+            # closes slower than it opens), not on the spot. A pen pressing harder
+            # or lifting while it hardly moves - both ends of every stroke - had
+            # each hair run sideways to its new place: a lattice of crossing hairs.
+            wide, at = self._splay, self._splay_at
+            for j in range(len(spread)):
+                if wide is None:
+                    wide = float(spread[j])
+                else:
+                    gone = math.hypot(sx[j] - at[0], sy[j] - at[1])
+                    wide += min(max(float(spread[j]) - wide, -0.6 * gone), 3.0 * gone)
+                spread[j] = wide
+                at = (sx[j], sy[j])
+            self._splay, self._splay_at = wide, at
             tx = sx[:, None] + (ax[:, None] * u + fx[:, None] * v) * spread[:, None]
             ty = sy[:, None] + (ay[:, None] * u + fy[:, None] * v) * spread[:, None]
             row_of = {i: j for j, i in enumerate(targets_of)}
@@ -5011,11 +5282,22 @@ class BristleStroke(FlatStroke):
         wet = self._under is not None
         cache = {}
 
-        def base_of(rgb):
+        def base_of(stamp):
+            rgb = stamp[5]
             key = rgb if isinstance(rgb, int) else None
             if key is not None and key in cache:
                 return cache[key]
-            b = np.asarray(self._base_colours(rgb, u), np.int64)
+            if isinstance(rgb, tuple) and rgb and rgb[0] >= 0:
+                # bands across the brush (streaks, a dirty brush): the same few
+                # sets stamp after stamp - each hair's band worked out once
+                kept = self.__dict__.setdefault('_band_cols', {})
+                b = kept.get(rgb)
+                if b is None:
+                    if len(kept) >= 64:
+                        kept.clear()
+                    b = kept[rgb] = np.asarray(self._base_colours(rgb, u), np.int64)
+                return b
+            b = np.asarray(self._base_colours(rgb, u, (stamp[0], stamp[1], stamp[2])), np.int64)
             if key is not None:
                 cache[key] = b
             return b
@@ -5026,7 +5308,7 @@ class BristleStroke(FlatStroke):
             # 🖌 Wet on the card: what each hair carries is worked out there
             # (gpu_flat.WetCarry) - here only the brush's own colours, and where
             # the hairs are for every laid stamp
-            b = np.stack([base_of(stamp[5]) for stamp in stamps]) if stamps else np.zeros((0, n), np.int64)
+            b = np.stack([base_of(stamp) for stamp in stamps]) if stamps else np.zeros((0, n), np.int64)
             lay = [i for i, (kind, _r) in enumerate(keys) if kind == 'lay']
             first = next((i for i, (kind, _r) in enumerate(keys) if kind != 'skip'), 0)
             self.wet_rows = {
@@ -5047,9 +5329,10 @@ class BristleStroke(FlatStroke):
                 if keep:
                     cols = np.asarray(stamp[5][1:], np.int64)
                 elif wet:
-                    cols = np.asarray(self._hair_colours(stamp[5], u, None, 0.0, stamp[2], view), np.int64)
+                    cols = np.asarray(self._hair_colours(stamp[5], u, None, 0.0, stamp[2], view,
+                                                         (stamp[0], stamp[1], stamp[2])), np.int64)
                 else:
-                    cols = base_of(stamp[5])
+                    cols = base_of(stamp)
                 if kind == 'lay':
                     out[row] = cols
             return out
@@ -5067,7 +5350,7 @@ class BristleStroke(FlatStroke):
             under = px[..., [2, 1, 0]]
         # (each stamp's own colour; how much each hair takes up and is topped
         # up a laid stamp - all at once; only the carry itself goes in order)
-        b = np.stack([base_of(stamp[5]) for stamp in stamps])                  # (stamps, n)
+        b = np.stack([base_of(stamp) for stamp in stamps])                  # (stamps, n)
         fresh = np.stack([(b >> 16) & 255, (b >> 8) & 255, b & 255], 2).astype(np.float64)
         if m:
             step = np.asarray(steps, np.float64)[:, None]
@@ -5566,6 +5849,16 @@ class WaterStroke:
             # paint skip the paper's ridges - none in the body of the wash
             hole = dry * 0.9 * np.clip(1.0 - S, 0.0, 1.0) ** 1.5 - 0.08
             Wa = Wa * self._smooth(hole - 0.06, hole + 0.06, 1.0 - G)
+        dryness = p.get('dry', 0.0)
+        if dryness > 0.01:
+            # Dry: little paint on the brush - it stays out of the paper's ridges all through
+            # the mark, in patches, more at a light touch (gpu_water's wetArea, without what
+            # only the card lays: the hairs' streaks and the brush running out)
+            G2 = 0.55 * G + 0.45 * self._field('grain', area, tooth * 2.9, (37.0, 91.0))
+            G2 = np.clip((G2 - 0.5) * 1.3 + 0.5, 0.0, 1.0)
+            C = self._field('bleed', area, cloud * 0.5, (self._seed[0] + 31.0, self._seed[1] + 73.0))
+            thr = dryness * (0.40 - 0.34 * P + 0.34 * C + 0.25 * np.clip(1.0 - S, 0.0, 1.0) ** 1.5)
+            Wa = Wa * self._smooth(thr - 0.035, thr + 0.035, 1.0 - G2)
         # wet edges: pigment drifted to the rim (the area minus its blur),
         # pooled more in some places than others
         sigma = self._rim_sigma()

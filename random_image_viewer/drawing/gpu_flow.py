@@ -485,6 +485,14 @@ class WetFlow:
         self.W = [_fbo(w, h), _fbo(w, h)]
         self.B = [_fbo(w, h), _fbo(w, h)]       # the water blurred (across; across and down)
         self.out = _fbo(w, h, half=False)
+        if gp.DEEP:
+            # 16 bits a channel: the paint as it lies, shown and read back that deep
+            from PySide6.QtOpenGL import QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat
+            deep_fmt = QOpenGLFramebufferObjectFormat()
+            deep_fmt.setInternalTextureFormat(gp.GL_RGBA16)
+            deep_out = QOpenGLFramebufferObject(w, h, deep_fmt)
+            if deep_out.isValid():
+                self.out = deep_out
         self.P = _fbo(w, h, half=False)
         self._paper_for = None
         for fbo in self.M + self.F + self.W + self.B + [self.out, self.P]:
@@ -645,15 +653,13 @@ class WetFlow:
         g = self.g
         g.current()
         self.wait()
-        image = QImage(self.w, self.h, QImage.Format_ARGB32_Premultiplied)
-        self.out.bind()
-        f = g.f
-        f.glPixelStorei(gp.GL_PACK_ALIGNMENT, 4)
-        f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, image.bytesPerLine() // 4)
-        f.glReadPixels(0, 0, self.w, self.h, gp.GL_BGRA, gp.GL_UNSIGNED_BYTE, image.bits())
-        f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, 0)
-        a = np.frombuffer(image.constBits(), np.uint8, count=image.bytesPerLine() * self.h).reshape(
-            self.h, image.bytesPerLine())[:, 3:self.w * 4:4]
+        image = gp.read_pixels(g.f, self.out, QRect(0, 0, self.w, self.h))
+        if image.format() == QImage.Format_RGBA64_Premultiplied:
+            a = np.frombuffer(image.constBits(), np.uint16, count=image.bytesPerLine() * self.h // 2).reshape(
+                self.h, image.bytesPerLine() // 2)[:, 3:self.w * 4:4]
+        else:
+            a = np.frombuffer(image.constBits(), np.uint8, count=image.bytesPerLine() * self.h).reshape(
+                self.h, image.bytesPerLine())[:, 3:self.w * 4:4]
         rows = np.flatnonzero(a.any(1))
         if not len(rows):
             return None, None

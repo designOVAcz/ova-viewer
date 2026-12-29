@@ -45,6 +45,7 @@ class OvaTestRunner : Instrumentation() {
             "palette" to { PaletteCheck(this).run() },
             "impastolook" to { ImpastoLookCheck(this).run() },
             "plough" to { PloughCheck(this).run() },
+            "thick" to { ThickCheck(this).run() },
             "mix" to { MixCheck(this).run() },
             "sharpen" to { SharpenCheck(this).run() },
             "jitter" to { JitterCheck(this).run() },

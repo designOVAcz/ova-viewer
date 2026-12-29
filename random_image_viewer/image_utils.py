@@ -6,9 +6,10 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QPixmap, QPainter, QFont, QIcon, QImageReader, QImage
 from PySide6.QtCore import Qt, QSize, QRect, QObject, Signal
 
+from random_image_viewer.colour_profile import to_srgb, pil_to_srgb
 from random_image_viewer.constants import (IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, MEDIA_EXTENSIONS,
                                            PLAYLIST_EXTENSIONS, ANIMATED_EXTENSIONS,
-                                           AUDIO_EXTENSIONS)
+                                           AUDIO_EXTENSIONS, SNIFFED_EXTENSIONS)
 
 # JPEG XL through Pillow (see jxl_plugin): every Pillow fallback reads .jxl
 try:
@@ -229,7 +230,7 @@ def _load_pixmap_via_pillow(file_path, max_dimension=None):
         return None, "Cannot read image format"
     try:
         with Image.open(file_path) as pil_img:
-            pil_img = pil_img.convert('RGBA')
+            pil_img = pil_to_srgb(pil_img).convert('RGBA')
             if max_dimension:
                 w, h = pil_img.size
                 if w > max_dimension or h > max_dimension:
@@ -251,7 +252,7 @@ def read_qimage(file_path):
     no plugin for (AVIF, JPEG XL, JPEG 2000). Null when neither can."""
     image = QImageReader(file_path).read()
     if not image.isNull():
-        return image
+        return to_srgb(image)
     pixmap, _ = _load_pixmap_via_pillow(file_path)
     return pixmap.toImage() if pixmap is not None else QImage()
 
@@ -265,7 +266,7 @@ def load_thumbnail_pixmap(file_path, size=40):
             reader.setScaledSize(QSize(size, size))
             thumb_image = reader.read()
             if not thumb_image.isNull():
-                return QPixmap.fromImage(thumb_image)
+                return QPixmap.fromImage(to_srgb(thumb_image))
     except Exception:
         pass
     pixmap, _ = _load_pixmap_via_pillow(file_path, size)
@@ -304,8 +305,8 @@ def smart_load_pixmap(file_path, max_dimension=2048):
         if image.isNull():
             return None, f"Failed to load image"
 
-        # Convert to pixmap
-        pixmap = QPixmap.fromImage(image)
+        # Convert to pixmap (a picture with a colour profile of its own: as sRGB)
+        pixmap = QPixmap.fromImage(to_srgb(image))
 
         # For very large files, warn but continue
         if file_size_mb > 100:
@@ -342,11 +343,11 @@ def read_image_region(file_path, left, top, right, bottom):
         reader.setClipRect(QRect(x0, y0, x1 - x0, y1 - y0))
         image = reader.read()
         if not image.isNull():
-            return image
+            return to_srgb(image)
     try:
         from PIL import Image
         with Image.open(file_path) as pil_img:
-            region = pil_img.crop(pixel_box(*pil_img.size)).convert('RGBA')
+            region = pil_to_srgb(pil_img.crop(pixel_box(*pil_img.size))).convert('RGBA')
             data = region.tobytes('raw', 'RGBA')
             return QImage(data, region.width, region.height, QImage.Format_RGBA8888).copy()
     except Exception:
@@ -363,12 +364,36 @@ def natural_sort_key(text):
     return [convert(c) for c in re.split(r'(\d+)', text)]
 
 
+def is_transport_stream(path):
+    """True when *path* holds an MPEG transport stream: its packets start
+    with the byte 0x47, 188 bytes apart (192 with a timestamp in front, as
+    camcorders and Blu-ray write them). A .ts file can as well be TypeScript."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(4 + 192 * 3)
+    except OSError:
+        return False
+    for start, step in ((0, 188), (4, 192)):
+        marks = head[start::step][:3]
+        if len(marks) >= 2 and all(b == 0x47 for b in marks):
+            return True
+    return False
+
+
+def listed(root, name, extensions):
+    """Whether the file *name* in *root* belongs in a folder's list."""
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in extensions:
+        return False
+    return ext not in SNIFFED_EXTENSIONS or is_transport_stream(os.path.join(root, name))
+
+
 def get_images_in_folder(folder):
     image_paths = []
     for root, _, files in os.walk(folder):
         # Sort files in each directory using natural sorting for proper number ordering
         for f in sorted(files, key=natural_sort_key):
-            if os.path.splitext(f)[1].lower() in MEDIA_EXTENSIONS:
+            if listed(root, f, MEDIA_EXTENSIONS):
                 image_paths.append(os.path.join(root, f))
     # Final global sort using natural sorting so overall list is in proper order
     image_paths.sort(key=lambda p: natural_sort_key(os.path.basename(p)))
@@ -385,7 +410,7 @@ def get_playlist_items_in_folder(folder):
     items = []
     for root, _, files in os.walk(folder):
         for f in sorted(files, key=natural_sort_key):
-            if os.path.splitext(f)[1].lower() in PLAYLIST_EXTENSIONS:
+            if listed(root, f, PLAYLIST_EXTENSIONS):
                 items.append(os.path.join(root, f))
     items.sort(key=lambda p: natural_sort_key(os.path.basename(p)))
     return drop_dub_tracks(items)
@@ -462,7 +487,7 @@ class PlaylistScanner(QObject):
                         self.cancelled.emit()
                         return
                     for f in sorted(files, key=natural_sort_key):
-                        if os.path.splitext(f)[1].lower() in extensions:
+                        if listed(root, f, extensions):
                             items.append(os.path.join(root, f))
                     now = time.monotonic()
                     if now - last_emit >= self._PROGRESS_INTERVAL:

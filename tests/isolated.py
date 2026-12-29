@@ -3,11 +3,27 @@ import sys, os, json, time, traceback, shutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+_HANDS = {'own': False}
+
+
+class hands:
+    """with isolated.hands(): the clicks and keys a check sends with QTest are let through
+    (they look like the window system's, which run() drops)."""
+
+    def __enter__(self):
+        _HANDS['own'] = True
+
+    def __exit__(self, *exc):
+        _HANDS['own'] = False
+
+
 def run(tag, body):
     home = os.path.join(HERE, 'iso_' + tag)
     os.makedirs(home, exist_ok=True)
     shutil.rmtree(os.path.join(home, 'OvaViewer', 'recovery'), ignore_errors=True)
     os.environ['TEMP'] = os.environ['TMP'] = os.environ['LOCALAPPDATA'] = home
+    # (a test's app starts with fresh settings every time: no welcome card over it, unless it asks)
+    os.environ.setdefault('OVA_NO_WELCOME', '1')
     sys.path.insert(0, os.path.dirname(HERE))
     import PySide6.QtCore as QtCore
     Native = QtCore.QSettings
@@ -45,6 +61,24 @@ def run(tag, body):
         for name in ('getOpenFileName', 'getSaveFileName'):
             setattr(QFileDialog, name, staticmethod(lambda *a, **k: ('', '')))
         QFileDialog.getExistingDirectory = staticmethod(lambda *a, **k: '')
+        # ... and no hand may reach it: the test's window is on the user's screen while they
+        # work, and a pen or mouse passing over it landed in the stroke being drawn (strokes cut
+        # short, a different check failing each time). What the window system sends is dropped;
+        # what a check sends itself goes through (QTest's too, inside `with isolated.hands():`).
+        from PySide6.QtCore import QEvent, QObject
+        real = {QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick,
+                QEvent.MouseMove, QEvent.Wheel, QEvent.TabletPress, QEvent.TabletMove,
+                QEvent.TabletRelease, QEvent.TabletEnterProximity, QEvent.TabletLeaveProximity,
+                QEvent.KeyPress, QEvent.KeyRelease, QEvent.TouchBegin, QEvent.TouchUpdate,
+                QEvent.TouchEnd, QEvent.HoverMove, QEvent.HoverEnter, QEvent.HoverLeave,
+                QEvent.NativeGesture, QEvent.ContextMenu}
+
+        class NoHands(QObject):
+            def eventFilter(self, obj, event):
+                return bool(not _HANDS['own'] and event.spontaneous() and event.type() in real)
+
+        v._no_hands = NoHands(v)
+        app.installEventFilter(v._no_hands)
         try:
             pump(0.8)
             v.showNormal()

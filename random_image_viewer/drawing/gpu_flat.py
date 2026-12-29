@@ -456,12 +456,14 @@ class _FlatKit:
 
     def layer_buffers(self, w, h):
         """Mask, colour (and the overlay), at least w x h, made / grown here."""
-        if self.buffers is None or self.buffers[0].width() < w or self.buffers[0].height() < h:
+        if (self.buffers is None or self.buffers[0].width() < w or self.buffers[0].height() < h
+                or self.overlay.format().internalTextureFormat() != _gp.overlay_format()):
             if self.buffers is not None:
                 w, h = max(w, self.buffers[0].width()), max(h, self.buffers[0].height())
             self.buffers = self.overlay = None
             self.buffers = (self._fbo(w, h, GL_R8), self._fbo(w, h, GL_RGBA8))
-            self.overlay = self._fbo(w, h, GL_RGBA8)
+            # (the stroke as it is laid: 16 bits a channel with the layers - gpu_paint.DEEP)
+            self.overlay = self._fbo(w, h, _gp.overlay_format())
             for fbo in self.buffers + (self.overlay,):
                 self.clear(fbo, None)
             self.last_bounds = None
@@ -710,7 +712,7 @@ def keep_overlay(gpu, overlay_fbo, rect):
     gpu.current()
     f = gpu.f
     fmt = QOpenGLFramebufferObjectFormat()
-    fmt.setInternalTextureFormat(GL_RGBA8)
+    fmt.setInternalTextureFormat(overlay_fbo.format().internalTextureFormat())     # (as deep as the overlay)
     fbo = QOpenGLFramebufferObject(rect.width(), rect.height(), fmt)
     if not fbo.isValid():
         raise RuntimeError(f"No {rect.width()}x{rect.height()} framebuffer")
@@ -731,13 +733,7 @@ def keep_overlay(gpu, overlay_fbo, rect):
 def read_kept(gpu, fbo):
     """A kept stroke (keep_overlay) as a premultiplied ARGB32 QImage."""
     gpu.current()
-    f = gpu.f
-    out = QImage(fbo.width(), fbo.height(), QImage.Format_ARGB32_Premultiplied)
-    fbo.bind()
-    f.glPixelStorei(GL_PACK_ALIGNMENT, 4)
-    f.glPixelStorei(GL_PACK_ROW_LENGTH, out.bytesPerLine() // 4)
-    f.glReadPixels(0, 0, fbo.width(), fbo.height(), GL_BGRA, GL_UNSIGNED_BYTE, out.bits())
-    f.glPixelStorei(GL_PACK_ROW_LENGTH, 0)
+    out = _gp.read_pixels(gpu.f, fbo, QRect(0, 0, fbo.width(), fbo.height()))
     fbo.release()
     return out
 
@@ -913,16 +909,8 @@ class GpuFlatStroke:
 
     def read_overlay(self, rect):
         """The preview inside *rect* as a premultiplied ARGB32 QImage."""
-        out = QImage(rect.width(), rect.height(), QImage.Format_ARGB32_Premultiplied)
         self.gpu.current()
-        self.kit.overlay.bind()
-        f = self.gpu.f
-        f.glPixelStorei(GL_PACK_ALIGNMENT, 4)
-        f.glPixelStorei(GL_PACK_ROW_LENGTH, out.bytesPerLine() // 4)
-        f.glReadPixels(rect.x(), rect.y(), rect.width(), rect.height(), GL_BGRA, GL_UNSIGNED_BYTE,
-                       out.bits())
-        f.glPixelStorei(GL_PACK_ROW_LENGTH, 0)
-        return out
+        return _gp.read_pixels(self.gpu.f, self.kit.overlay, rect)     # (16 bits a channel when the overlay is)
 
     # -- FlatStroke's geometry (see brushes.FlatStroke for the why) -----------
 
@@ -1585,7 +1573,13 @@ class GpuBristleStroke(GpuFlatStroke):
             # texels of the profile a streak: a device px of the hair's width, a power of two
             run = np.clip(ph / np.maximum(full * FINE_PX, 1e-3), 1.0, float(ph))
             run = np.exp2(np.rint(np.log2(run))).astype(np.int64)
-            which = hair % FINE_VARIANTS
+            # (hairs on the same track share their streaks: each its own, two that
+            # overlap took turns on top stamp by stamp - rungs along the strand)
+            place = getattr(self.model, '_fine_variant', None)
+            if place is not None and len(place) > int(hair.max()):
+                which = np.asarray(place)[hair.astype(np.int64)] % FINE_VARIANTS
+            else:
+                which = hair % FINE_VARIANTS
             code = which * 64 + run
             for value in np.unique(code).tolist():
                 v, r = divmod(int(value), 64)

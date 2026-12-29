@@ -61,7 +61,7 @@ object RealPaint {
     var gpuCanvas by mutableStateOf(true)
         private set
     fun changeGpuCanvas(on: Boolean) { gpuCanvas = on; prefs?.edit()?.putBoolean("gpuCanvas", on)?.apply() }
-    /** 🧵 The tooth for the card's compositor: the canvas's heights (512 x 512, 0..255), or null with no tooth. */
+    /** 🧵 The tooth for the card's compositor: the canvas's heights (1024 x 1024, 0..255), or null with no tooth. */
     fun toothHeights(): IntArray? = if (toothOn) height(weave) else null
     /** ... one tile of them in picture px on a [docW] x [docH] painting, and how strongly (applyTooth's g). */
     fun toothSide(docW: Int, docH: Int): Float = tilePx(weave, max(docW, docH))
@@ -158,9 +158,11 @@ object RealPaint {
     fun threadPx(k: String, longSide: Int): Float = kind(k)?.let { longSide.toFloat() / it.across * scale / 100f } ?: 1f
 
     private val reliefs = HashMap<String, IntArray>()      // 1024², grey 0..255
-    private val heights = HashMap<String, IntArray>()      // 512², 0..255
+    private val heights = HashMap<String, IntArray>()      // 1024², 0..255 (as the desktop's: at 512 a tile's 340 threads had 1.5 px
+                                                           // each, and thin paint came off in coarse blocks, not along the threads)
     private const val RELIEF = 1024
-    private const val HEIGHT = 512
+    private const val HEIGHT = 1024
+    const val HEIGHT_SIZE = HEIGHT
 
     private fun grey(name: String, n: Int): IntArray? = runCatching {
         assets?.open("canvas_textures/$name.jpg")?.use { BitmapFactory.decodeStream(it) }?.let { b ->
@@ -176,24 +178,40 @@ object RealPaint {
 
     private val overlays = LinkedHashMap<String, Bitmap>()
 
+    /** Which halved copy of the relief is laid over a tile shown [devicePx] px (0: the whole one, 1: half ...). */
+    fun reliefLevel(devicePx: Float): Int {
+        var size = RELIEF; var level = 0
+        while (size / 2 >= max(64f, devicePx)) { size /= 2; level++ }
+        return level
+    }
+
+    private val halved = HashMap<String, IntArray>()
+
+    /** The relief of [k] halved [level] times, by averaging 2 × 2 (an area average, as the desktop's INTER_AREA). */
+    private fun reliefAt(k: String, level: Int): IntArray? {
+        if (level <= 0) return relief(k)
+        halved["$k/$level"]?.let { return it }
+        val src = reliefAt(k, level - 1) ?: return null
+        val n = RELIEF shr (level - 1); val m = n / 2
+        val dst = IntArray(m * m)
+        for (y in 0 until m) for (x in 0 until m) {
+            val i = 2 * y * n + 2 * x
+            dst[y * m + x] = (src[i] + src[i + 1] + src[i + n] + src[i + n + 1]) shr 2
+        }
+        if (halved.size > 12) halved.clear()
+        halved["$k/$level"] = dst
+        return dst
+    }
+
     /** The relief as white / black with alpha for a tile shown [devicePx] px, at [str] (0..100):
      *  a copy about that size (halved down from 1024 - no shimmer zoomed out). Kept (a few). */
     fun overlay(k: String, devicePx: Float, str: Int): Bitmap? {
-        var size = RELIEF
-        while (size / 2 >= max(64f, devicePx)) size /= 2
+        val level = reliefLevel(devicePx)
+        val size = RELIEF shr level
         val key = "$k/$size/$str"
         overlays[key]?.let { return it }
-        val r = relief(k) ?: return null
-        // halved by averaging 2 × 2 (an area average, as the desktop's INTER_AREA)
-        var src = r; var n = RELIEF
-        while (n > size) {
-            val m = n / 2; val dst = IntArray(m * m)
-            for (y in 0 until m) for (x in 0 until m) {
-                val i = 2 * y * n + 2 * x
-                dst[y * m + x] = (src[i] + src[i + 1] + src[i + n] + src[i + n + 1]) shr 2
-            }
-            src = dst; n = m
-        }
+        val src = reliefAt(k, level) ?: return null
+        val n = size
         val px = IntArray(n * n)
         val gain = str / 100f * 1.0f
         for (i in px.indices) {
@@ -221,8 +239,9 @@ object RealPaint {
         val amount = amountAt(docW, docH, scale)
         // (⛰ the screen's: what an impasto layer's Cover gives back - see Impasto.light)
         if (shown) shownAmount = (amount * 16f).roundToInt() / 16f
-        if (amount <= 0f) return
         val tile = tilePx(k, long) * scale
+        if (shown) shownLevel = reliefLevel(tile)
+        if (amount <= 0f) return
         val bmp = overlay(k, tile, (strength * amount).roundToInt()) ?: return
         val shader = BitmapShader(bmp, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
         val m = Matrix()
@@ -277,19 +296,34 @@ object RealPaint {
 
     /** ⛰ How much of the weave the screen shows now (in 1/16): what Cover gives back on screen. */
     @Volatile var shownAmount = 1f
+    /** ... and which halved copy of it ([reliefLevel]): Cover gives back that one, read as the screen reads it. */
+    @Volatile var shownLevel = 0
 
     /** The weave's relief (grey 0..255, 128 flat), [RELIEF_SIZE]² - the picture drawCanvas lays over the painting. */
     fun reliefPx(): IntArray? = if (weave.isEmpty()) null else relief(weave)
     const val RELIEF_SIZE = RELIEF
 
     /** The weave's relief under each pixel of [w] × [h] at ([ox], [oy]) of a [docW] × [docH] painting (as [heightsInto]). */
-    fun reliefInto(out: IntArray, w: Int, h: Int, ox: Int, oy: Int, docW: Int, docH: Int) {
-        val r = relief(weave) ?: return
+    fun reliefInto(out: IntArray, w: Int, h: Int, ox: Int, oy: Int, docW: Int, docH: Int, level: Int = shownLevel) {
+        // As the screen lays it (drawCanvas): the copy halved [level] times, between its px
+        // (bilinear, a px's middle at its middle), in 1/16 of a grey level. Whole px of the
+        // 1024 px one - as it was - did not cancel what the screen laid: a grid on thick paint.
+        val r = reliefAt(weave, level) ?: return
+        val n = RELIEF shr level
         val side = tilePx(weave, max(docW, docH))
-        val f = RELIEF / side
+        val f = n / side
         for (j in 0 until h) {
-            val v = Math.floorMod(((oy + j) * f).toInt(), RELIEF)
-            for (i in 0 until w) out[j * w + i] = r[v * RELIEF + Math.floorMod(((ox + i) * f).toInt(), RELIEF)]
+            val v = (oy + j + 0.5f) * f - 0.5f
+            val v0f = floor(v); val fy = v - v0f
+            val v0 = Math.floorMod(v0f.toInt(), n); val v1 = (v0 + 1) % n
+            for (i in 0 until w) {
+                val u = (ox + i + 0.5f) * f - 0.5f
+                val u0f = floor(u); val fx = u - u0f
+                val u0 = Math.floorMod(u0f.toInt(), n); val u1 = (u0 + 1) % n
+                val top = r[v0 * n + u0] + (r[v0 * n + u1] - r[v0 * n + u0]) * fx
+                val bot = r[v1 * n + u0] + (r[v1 * n + u1] - r[v1 * n + u0]) * fx
+                out[j * w + i] = ((top + (bot - top) * fy) * 16f + 0.5f).toInt()
+            }
         }
     }
 

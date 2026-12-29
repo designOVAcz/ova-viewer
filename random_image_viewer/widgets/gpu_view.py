@@ -22,6 +22,8 @@ from PySide6.QtGui import QBrush, QColor, QPainter, QRegion, QTransform
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QWidget
 
+from random_image_viewer.drawing.paint_amount import FURROW_GLSL, FURROW_AT_GLSL
+
 
 GpuView_PUSHED_PAINT_FN = """
         // the paint pushed onto a place (plough field 1: colour x amount, amount) as
@@ -349,6 +351,17 @@ class GpuView(QOpenGLWidget):
             dw, dh = self._device_size(self.width(), self.height(), dpr)
             fmt = QOpenGLFramebufferObjectFormat()
             fmt.setAttachment(QOpenGLFramebufferObject.CombinedDepthStencil)
+            # (16 bits a channel: what a Blend / Smudge takes up from the canvas, kept on
+            # the card, as deep as the layers it is drawn from - gpu_paint.DEEP)
+            deep = False
+            if as_texture:
+                try:
+                    from random_image_viewer.drawing import gpu_paint as _gp
+                    deep = bool(_gp.DEEP)
+                except Exception:
+                    deep = False
+            if deep:
+                fmt.setInternalTextureFormat(0x805B)        # GL_RGBA16
             fbo = QOpenGLFramebufferObject(dw, dh, fmt)
             if not fbo.isValid():
                 raise RuntimeError("no framebuffer")
@@ -362,7 +375,12 @@ class GpuView(QOpenGLWidget):
                 # (*size*: wanted that big - the stroke buffer's pixels, not the screen's
                 # real ones: scaled here on the card, and the smaller picture read back.
                 # Read back whole and scaled in memory it was 7.7 million pixels twice.)
-                small = QOpenGLFramebufferObject(size.width(), size.height())
+                if deep:
+                    small_fmt = QOpenGLFramebufferObjectFormat()
+                    small_fmt.setInternalTextureFormat(0x805B)
+                    small = QOpenGLFramebufferObject(size.width(), size.height(), small_fmt)
+                else:
+                    small = QOpenGLFramebufferObject(size.width(), size.height())
                 if small.isValid():
                     QOpenGLFramebufferObject.blitFramebuffer(
                         small, QRect(0, 0, size.width(), size.height()), fbo, QRect(0, 0, dw, dh),
@@ -636,6 +654,11 @@ class GpuView(QOpenGLWidget):
         uniform sampler2D pushColTex;   // colour: the paint the brush pushed (plough field 1), the same uv
         uniform int hasPushCol;
         """ + GpuView_PUSHED_PAINT_FN + """
+        uniform float combK;            // relief: Furrows - how deep the hairs comb (0: none)
+        uniform float combW;            // ... the brush's width in the map's texels
+        """ + FURROW_GLSL + """
+#define AMT(uv) TEX(amtTex, uv)
+        """ + FURROW_AT_GLSL + """
         float covered(vec2 q) {
             if (q.x < 0.0 || q.y < 0.0 || q.x > srcSize.x || q.y > srcSize.y) return 0.0;
             return TEX(srcTex, q / srcSize).a;
@@ -675,8 +698,12 @@ class GpuView(QOpenGLWidget):
             }
             if (hasAmt == 1) {
                 // a coat over a coat: passed c times, 1 - (1 - t)^c high
-                float c = 1.0 + 3.0 * TEX(amtTex, vec2(dot(amtX, vec3(P, 1.0)), dot(amtY, vec3(P, 1.0)))).r;
+                vec2 auv = vec2(dot(amtX, vec3(P, 1.0)), dot(amtY, vec3(P, 1.0)));
+                vec4 am = TEX(amtTex, auv);
+                float c = 1.0 + 3.0 * am.r;
                 t = 1.0 - pow(max(1.0 - t, 0.0), c);
+                // the furrows its hairs combed along the stroke (paint_amount.furrow_at)
+                if (combK > 0.0) t *= 1.0 - combK * furrowAt(auv, amtCells, combW);
             }
             H = s.a * t + H * (1.0 - s.a * t);
             float v = floor(clamp(H, 0.0, 1.0) * 65535.0 + 0.5);
@@ -1364,7 +1391,8 @@ class GpuView(QOpenGLWidget):
         cannot - then nothing was changed."""
         if self.failed or not self.active or getattr(self, '_lay_failed', False):
             return None
-        if image.format() != image.Format.Format_ARGB32_Premultiplied or note is None:
+        deep = image.format() == image.Format.Format_RGBA64_Premultiplied      # (16 bits a channel)
+        if (image.format() != image.Format.Format_ARGB32_Premultiplied and not deep) or note is None:
             return None
         serial = image.cacheKey() >> 32
         kept = (getattr(self, '_textures', None) or {}).get(serial)
@@ -1397,12 +1425,21 @@ class GpuView(QOpenGLWidget):
             if kit is None:
                 kit = self._lay_kit = self._quad_program('lay', self._LAY_FRAG)
             prog, vao, _buf = kit
-            temp = self.__dict__.get('_lay_temp')
+            # (the piece is worked out in a buffer as deep as the layer's texture)
+            temp_name = '_lay_temp16' if deep else '_lay_temp'
+            temp = self.__dict__.get(temp_name)
             if temp is None or temp.width() < box.width() or temp.height() < box.height():
                 tw = max(box.width(), temp.width() if temp is not None else 256)
                 th = max(box.height(), temp.height() if temp is not None else 256)
-                self._lay_temp = None
-                temp = self._lay_temp = QOpenGLFramebufferObject(tw, th)
+                setattr(self, temp_name, None)
+                if deep:
+                    from PySide6.QtOpenGL import QOpenGLFramebufferObjectFormat
+                    fmt = QOpenGLFramebufferObjectFormat()
+                    fmt.setInternalTextureFormat(0x805B)        # GL_RGBA16
+                    temp = QOpenGLFramebufferObject(tw, th, fmt)
+                else:
+                    temp = QOpenGLFramebufferObject(tw, th)
+                setattr(self, temp_name, temp)
                 if not temp.isValid():
                     raise RuntimeError("no framebuffer")
             tex = kept[0]
@@ -1440,6 +1477,9 @@ class GpuView(QOpenGLWidget):
                 prog.setUniformValue1i("hasAmt", 1)
                 prog.setUniformValue("amtX", *[float(v) for v in amount['X']])
                 prog.setUniformValue("amtY", *[float(v) for v in amount['Y']])
+                prog.setUniformValue1f("combK", float(amount.get('comb', 0.0)))
+                prog.setUniformValue1f("combW", float(amount.get('combW', 0.0)))
+                prog.setUniformValue("amtCells", float(amount['image'].width()), float(amount['image'].height()))
             else:
                 prog.setUniformValue1i("hasAmt", 0)
             if plough is not None and relief is not None:
@@ -1509,7 +1549,9 @@ class GpuView(QOpenGLWidget):
         GL_UNPACK_ROW_LENGTH, GL_UNPACK_ALIGNMENT = 0x0CF2, 0x0CF5
         if not hasattr(self, '_textures'):
             self._textures = {}
-        if image.format() != image.Format.Format_ARGB32_Premultiplied:
+        # (16 bits a channel: a layer's image with the setting on - its texture as deep)
+        deep = image.format() == image.Format.Format_RGBA64_Premultiplied
+        if image.format() != image.Format.Format_ARGB32_Premultiplied and not deep:
             return None
         serial = image.cacheKey() >> 32
         w, h = image.width(), image.height()
@@ -1522,11 +1564,14 @@ class GpuView(QOpenGLWidget):
                 kept[0].destroy()
             (self.__dict__.get('_card_revs') or {}).pop(serial, None)   # (as memory has it, from here)
             tex = QOpenGLTexture(QOpenGLTexture.Target2D)
-            tex.setFormat(QOpenGLTexture.RGBA8_UNorm)
+            tex.setFormat(QOpenGLTexture.RGBA16_UNorm if deep else QOpenGLTexture.RGBA8_UNorm)
             tex.setSize(w, h)
             mip = note.get('mip', True)        # the live stroke (drawn 1:1) needs none
             tex.setMipLevels(tex.maximumMipLevels() if mip else 1)
-            tex.allocateStorage(QOpenGLTexture.BGRA, QOpenGLTexture.UInt8)
+            if deep:
+                tex.allocateStorage(QOpenGLTexture.RGBA, QOpenGLTexture.UInt16)
+            else:
+                tex.allocateStorage(QOpenGLTexture.BGRA, QOpenGLTexture.UInt8)
             tex.setMinMagFilters(QOpenGLTexture.LinearMipMapLinear if mip else QOpenGLTexture.Linear,
                                  QOpenGLTexture.Linear)
             tex.setWrapMode(QOpenGLTexture.ClampToEdge)
@@ -1544,6 +1589,12 @@ class GpuView(QOpenGLWidget):
                 # slice of the whole image, the binding copied all the rest
                 # of it (megabytes) for every upload.
                 piece = image if r == image.rect() else image.copy(r)
+                if deep:
+                    # (QImage's RGBA64: R G B A, a 16-bit word each, as the machine has them)
+                    f.glPixelStorei(GL_UNPACK_ROW_LENGTH, piece.bytesPerLine() // 8)
+                    f.glTexSubImage2D(GL_TEXTURE_2D, 0, r.x(), r.y(), r.width(), r.height(),
+                                      0x1908, 0x1403, piece.constBits())     # GL_RGBA, GL_UNSIGNED_SHORT
+                    continue
                 f.glPixelStorei(GL_UNPACK_ROW_LENGTH, piece.bytesPerLine() // 4)
                 f.glTexSubImage2D(GL_TEXTURE_2D, 0, r.x(), r.y(), r.width(), r.height(),
                                   GL_BGRA, GL_UNSIGNED_BYTE, piece.constBits())
@@ -1836,6 +1887,11 @@ class GpuView(QOpenGLWidget):
         uniform int hasPlough;
         uniform sampler2D ploughCol;    // ... and that paint's colour (field 1)
         """ + GpuView_PUSHED_PAINT_FN + """
+        uniform float combK;        // Furrows of the stroke being drawn (see _LAY_FRAG)
+        uniform float combW;
+        """ + FURROW_GLSL + """
+#define AMT(uv) TEXB(amtTex, uv, 0.0)
+        """ + FURROW_AT_GLSL + """
         uniform int hasAmt;
         uniform vec3 amtX;          // this layer's uv -> that picture's uv
         uniform vec3 amtY;
@@ -1895,8 +1951,12 @@ class GpuView(QOpenGLWidget):
                 float t = liveThick;
                 if (hasAmt == 1) {
                     vec3 q = vec3(uv, 1.0);
-                    float c = 1.0 + 3.0 * TEXB(amtTex, vec2(dot(amtX, q), dot(amtY, q)), 0.0).r;
+                    vec2 auv = vec2(dot(amtX, q), dot(amtY, q));
+                    vec4 am = TEXB(amtTex, auv, 0.0);
+                    float c = 1.0 + 3.0 * am.r;
                     t = 1.0 - pow(max(1.0 - liveThick, 0.0), c);
+                    // (a blurred lookup of the map: its furrows as fine as that blur fade too)
+                    if (combK > 0.0) t *= 1.0 - combK * furrowAt(auv, amtCells, combW * exp2(-0.5 * max(bias - 0.8, 0.0)));
                 }
                 H = a * t + H * (1.0 - a * t);
             }
@@ -2530,6 +2590,9 @@ class GpuView(QOpenGLWidget):
             prog.setUniformValue1i("hasAmt", 1)
             prog.setUniformValue("amtX", *[float(v) for v in amount['X']])
             prog.setUniformValue("amtY", *[float(v) for v in amount['Y']])
+            prog.setUniformValue1f("combK", float(amount.get('comb', 0.0)))
+            prog.setUniformValue1f("combW", float(amount.get('combW', 0.0)))
+            prog.setUniformValue("amtCells", float(amount['image'].width()), float(amount['image'].height()))
         else:
             prog.setUniformValue1i("hasAmt", 0)
         self._blend_vao.bind()
