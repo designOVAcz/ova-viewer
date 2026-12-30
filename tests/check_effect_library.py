@@ -227,6 +227,42 @@ def body(v, pump, r, home):
     wait_previews()
     win.use(0); pump(0.4)
     v.toggle_studio_fx_canvas(False)
+    # "As a layer": the look laid as a new layer, the effects left as they are
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QColor
+
+    def canvas_at_the_red():
+        b = v.pixmap_cache[v.current_image]
+        image = v._render_sheet_part(QRect(0, 0, b.width(), b.height()), 1)
+        c = QColor(image.pixelColor(int(b.width() * 0.25), int(b.height() * 0.72)))
+        return c.red(), c.green(), c.blue()
+    v.fx_library_btn.setChecked(True); pump(0.4)
+    ok['"As a layer" is there, off'] = not win._layer_btn.isHidden() and not win.as_layer()
+    win._source_btns[False].click(); pump(0.4)
+    win._layer_btn.click(); pump(0.1)
+    wait_previews()
+    plain_canvas = canvas_at_the_red()
+    layers, names = len(v.layers), [layer.name for layer in v.layers]
+    win.use(tile("Strong black and white")); pump(1.0)
+    ok['as a layer: a new layer, named after the look'] = (len(v.layers) == layers + 1
+                                                           and v.active_layer.name == "Strong black and white"
+                                                           and v.active_layer.name not in names)
+    ok['... the effects left as they were'] = (effect_looks.differences(v._fx_state()) == {}
+                                               and v.grayscale_slider.value() == 0 and not v.studio_fx_canvas)
+    got = r['as a layer: the canvas at the red block'] = canvas_at_the_red()
+    r['as a layer: the canvas before'] = plain_canvas
+    ok['... the reference through the look lies on the canvas'] = (
+        max(got) - min(got) < 14 and max(abs(a - b) for a, b in zip(got, plain_canvas)) > 12)
+    ok['... the choice is kept'] = str(v._settings.value('fx_library_layer')).lower() in ('true', '1')
+    v.undo_last_line(); pump(0.6)
+    ok['undo takes its picture off'] = max(abs(a - b) for a, b in zip(canvas_at_the_red(), plain_canvas)) < 6
+    v.fx_library_btn.setChecked(True); pump(0.4)
+    ok['open again: still "As a layer"'] = win.as_layer()
+    win.use(0); pump(0.5)
+    ok['Original as a layer: nothing laid'] = len(v.layers) == layers + 1
+    v.fx_library_btn.setChecked(True); pump(0.4)
+    win._layer_btn.click(); win._source_btns[True].click(); pump(0.4)
+    v.fx_library_btn.setChecked(False); pump(0.3)
     v.toggle_studio_mode(False); pump(0.8)
     r.update(ok)
     bad = [k for k, val in ok.items() if not val]

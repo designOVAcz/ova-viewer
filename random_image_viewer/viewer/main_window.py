@@ -1464,7 +1464,7 @@ class RandomImageViewer(
         self.studio_btn.setContextMenuPolicy(Qt.CustomContextMenu)
         self.studio_btn.customContextMenuRequested.connect(lambda _p: self.studio_menu())
         add_spacer(2)
-        self.reference_btn = QToolButton(); self.reference_btn.setText("Ref"); self.reference_btn.setToolTip("Reference panel: a picture to paint from in a floating window of its own, beside or over the canvas (a sketch keeps the whole window). Wheel zooms, drag moves, right-click takes a colour for the brush. Right-click here: another picture"); self.reference_btn.setCheckable(True); self.reference_btn.setFixedSize(24,24); self.reference_btn.toggled.connect(self.toggle_reference_panel); toolbar.addWidget(self.reference_btn)
+        self.reference_btn = QToolButton(); self.reference_btn.setText("Ref"); self.reference_btn.setToolTip("Reference panel: a picture to paint from in a floating window of its own, beside or over the canvas (a sketch keeps the whole window). Wheel zooms, drag moves, right-click or the eyedropper (I) takes a colour for the brush. Right-click here: another picture"); self.reference_btn.setCheckable(True); self.reference_btn.setFixedSize(24,24); self.reference_btn.toggled.connect(self.toggle_reference_panel); toolbar.addWidget(self.reference_btn)
         self.reference_btn.setContextMenuPolicy(Qt.CustomContextMenu)
         self.reference_btn.customContextMenuRequested.connect(lambda _p: self.open_reference_file())
         add_spacer(2)
@@ -2546,7 +2546,19 @@ class RandomImageViewer(
             shown = True
         t0 = time.perf_counter()
         try:
-            return self._display_image_now(img_path)
+            # (◧ Studio's picture in the floating panel: the view on the canvas, the panel
+            # given the picture - viewer/reference.py)
+            try:
+                self._studio_float_before(img_path)
+            except Exception as e:
+                print(f"Studio's picture in the panel (before the draw): {e!r}")
+            out = self._display_image_now(img_path)
+            try:
+                if self._studio_float_after(img_path):
+                    out = self._display_image_now(img_path)
+            except Exception as e:
+                print(f"Studio's picture in the panel (after the draw): {e!r}")
+            return out
         finally:
             self._display_cost = costs[heavy] = time.perf_counter() - t0
             if shown and getattr(self, '_settle_job', None) is None:
@@ -4018,6 +4030,12 @@ class RandomImageViewer(
 
     def reset_zoom(self):
         """Reset image zoom and pan to 100% with smart LUT caching"""
+        if self.image_label and self._studio_floating():
+            # (◧ the picture is in the floating panel: fitted is the canvas alone)
+            if self._studio_float_fit(self.current_image, force=True):
+                self._smart_zoom_display()
+            self.status.showMessage("Fitted to the canvas - the picture is in the floating panel")
+            return
         if self.image_label:
             self.image_label.reset_zoom()
             if self.current_image:

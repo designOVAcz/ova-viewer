@@ -5,8 +5,9 @@ window and every other part's methods and attributes are on it. The looks themse
 effect_looks.py, the panel in widgets/effect_library_window.py."""
 import os
 
-from PySide6.QtCore import Qt, QTimer, QPoint, QRect
-from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtCore import Qt, QEventLoop, QTimer, QPoint, QRect
+from PySide6.QtGui import QColor, QImage, QPixmap
+from PySide6.QtWidgets import QApplication
 
 from random_image_viewer import effect_looks
 from random_image_viewer.image_utils import smart_load_pixmap, is_animated_image, is_video_file
@@ -195,6 +196,7 @@ class EffectLibraryMixin:
             win.closed.connect(self._fx_library_closed)
             win.framed.connect(self._fx_library_frame)
             win.source_changed.connect(self._fx_library_source_set)
+            win.layer_changed.connect(lambda on: self._settings.setValue("fx_library_layer", bool(on)))
             win.set_thumb_size(self._settings.value("fx_library_thumb", win.THUMB))
             win.size_changed.connect(lambda px: self._settings.setValue("fx_library_thumb", int(px)))
             watch = self._fx_library_watch = QTimer(self)
@@ -210,6 +212,7 @@ class EffectLibraryMixin:
         win.raise_()
         win.setFocus()
         win.set_canvas_choice(bool(self.studio_mode), self._fx_library_on_canvas())
+        win.set_as_layer(str(self._settings.value("fx_library_layer", False)).lower() in ("true", "1"))
         self._fx_library_fill()
         self._fx_library_watch.start()
         self._fx_quiet('fx_library_btn', lambda w: w.setChecked(True))
@@ -336,9 +339,10 @@ class EffectLibraryMixin:
             QTimer.singleShot(0, self._fx_library_next)
 
     def _fx_library_preview(self, small, fx):
-        """*small* through the look *fx*. Everything of the window's own
-        effects - settings, what they keep for the palette panel - is as it
-        was after."""
+        """*small* through the look *fx* - None: through the effects as they are
+        set now (Studio's picture in the floating panel: viewer/reference.py).
+        Everything of the window's own effects - settings, what they keep for
+        the palette panel - is as it was after."""
         raw = self._fx_raw()
         kept = {k: self.__dict__.get(k) for k in self._FX_LIB_KEPT}
         flags = {k: self.__dict__.get(k) for k in ('_fx_piece', '_fx_projecting', '_fx_palette_pin')}
@@ -347,7 +351,8 @@ class EffectLibraryMixin:
         self._push_group_swatches = lambda *a, **k: None
         self._fx_piece, self._fx_projecting, self._fx_palette_pin = True, True, None
         try:
-            self._fx_set_plain(effect_looks.full(fx))
+            if fx is not None:
+                self._fx_set_plain(effect_looks.full(fx))
             # what is measured in pixels, at the preview's scale: a field of 10 px on
             # the picture is a fraction of one on a preview this small
             base = self.pixmap_cache.get(self.current_image) if self.current_image else None
@@ -387,14 +392,93 @@ class EffectLibraryMixin:
         if 0 <= index < len(looks):
             _g, name, fx, _own = looks[index]
             on_canvas = self._fx_library_on_canvas()
+            win = self.__dict__.get('_fx_library')
+            as_layer = bool(win is not None and win.as_layer())
             self.toggle_effect_library(False)       # back to the picture, to see it there
+            if as_layer:
+                self.effect_look_to_layer(fx, name, on_canvas)
+                return
+            # (a look of heavy effects takes a second or more on the whole picture: the loader
+            # is up while it is made - before, the app just stood still)
+            state = effect_looks.full(fx)
+            heavy = any(state.get(k) for k in self._FX_LIB_HEAVY)
+            if heavy:
+                with self._working(f"{name}\u2026"):
+                    QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)   # (the card drawn first)
+                    self._fx_library_apply(fx, name, on_canvas)
+            else:
+                self._fx_library_apply(fx, name, on_canvas)
+
+    def effect_look_to_layer(self, fx, name, on_canvas=None):
+        """The look *fx* laid as a new layer over the canvas, the view's effects left
+        as they are: what the library's previews show - Studio's canvas with its
+        paint (*on_canvas*), or its reference picture; outside Studio the picture
+        with the paint on it - through the look, at full size. An image mark on a
+        layer of its own, named after the look: its opacity, blend and eye are in
+        Layers, undo takes it off. The layer, or None."""
+        path = self.current_image
+        base = self.pixmap_cache.get(path) if path else None
+        if base is None or base.isNull() or is_video_file(path) or is_animated_image(path):
+            self.status.showMessage("Effect library: a look as a layer needs a still picture", 4000)
+            return None
+        if not effect_looks.differences(effect_looks.full(fx)):
+            self.status.showMessage("Effect library: Original has no effect to lay as a layer", 4000)
+            return None
+        if on_canvas is None:
+            on_canvas = self._fx_library_on_canvas()
+        w, h = base.width(), base.height()
+        self.commit_selection()
+        with self._working(f"{name or 'The look'} as a layer\u2026"):
+            QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)   # (the card drawn first)
+            try:
+                if self.studio_mode and not on_canvas:
+                    source = base
+                else:
+                    # (the canvas - or, outside Studio, the picture - with the paint on it)
+                    source = QPixmap.fromImage(self._render_sheet_part(QRect(0, 0, w, h), 1))
+                made = self._fx_library_preview(source, fx)
+            except Exception as e:
+                print(f"Effect library: {name!r} not made as a layer: {e!r}")
+                self.status.showMessage("Effect library: the look could not be made as a layer", 5000)
+                return None
+            image = made.toImage().convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            image.setDevicePixelRatio(1.0)
+            if image.width() != w or image.height() != h:
+                image = image.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            self.add_layer()
+            layer = self.active_layer
+            layer.name = str(name or f"Look {self._layer_count}")
+            self.drawn_images.append({'image': image, 'corners': [(0.0, 0.0), (float(w), 0.0), (0.0, float(h))]})
+            self._undo_stack.append('image')
+            self._keep_group_palette(layer)     # (its numbers keep their colours)
+            layer.raster = None
+            self._refresh_layer_window()
+            self._redraw_layers()
+        self.status.showMessage(f"{layer.name}: a new layer over the canvas - its opacity and blend are in "
+                                "Layers; the effects are as they were", 6000)
+        return layer
+
+    #: The effects that take long on a whole picture (a look with one of them on: the loader)
+    _FX_LIB_HEAVY = ('object_groups_enabled', 'form_lines_enabled', 'color_groups_enabled', 'iris_enabled',
+                     'toon_enabled', 'edge_detection_enabled')
+
+    def _fx_library_apply(self, fx, name, on_canvas):
+        if on_canvas and self._studio_fx_picture_only():
+            # chosen by how the canvas looked through it: shown there too (Studio keeps the
+            # effects off its canvas until asked). Set first, quietly: the look is then made
+            # once, for the canvas and the picture - not for the picture, then again for both
+            self.studio_fx_canvas = True
+            try:
+                self._settings.setValue("studio_fx_canvas", True)
+            except Exception:
+                pass
+            self._fx_quiet('studio_fx_btn', lambda w: w.setChecked(True))
+            self._studio_kept = None
             self.apply_effect_look(fx, name)
-            if on_canvas and self._studio_fx_picture_only():
-                # chosen by how the canvas looked through it: shown there too
-                # (Studio keeps the effects off its canvas until asked)
-                self.toggle_studio_fx_canvas(True)
-                self.status.showMessage(f"{name}: shown over the canvas too (the effects over the Studio "
-                                        "canvas are on now)", 5000)
+            self.status.showMessage(f"{name}: shown over the canvas too (the effects over the Studio "
+                                    "canvas are on now)", 5000)
+        else:
+            self.apply_effect_look(fx, name)
 
     def save_effect_look(self, name=None):
         """The effects as they are now kept as a look of the user's own.

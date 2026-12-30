@@ -941,7 +941,10 @@ class GpuDisplayMixin:
     def _gpu_overlay_rest(self, p, area):
         """What _gpu_overlay draws over the stroke: the clean reference, the
         grid / crosshair, the dot grid, a tool's preview."""
-        if self._clean_reference_on():
+        cover = self._studio_float_cover()
+        if cover is not None:
+            self._draw_studio_float_cover(p, cover)     # ◧ the picture is in the floating panel
+        elif self._clean_reference_on():
             self._draw_clean_reference(p)       # ◧🔒 the picture as it is
         if (self.crosshair_overlay or self.grid_overlay) and self.lines_visible:
             tx = self._compute_line_transform()

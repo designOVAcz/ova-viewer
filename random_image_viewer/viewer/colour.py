@@ -37,9 +37,12 @@ class ColourMixin:
             self._sync_popup_eyedropper()
 
     def _sync_popup_eyedropper(self):
+        """The eyedropper went on / off: the picker's button and the Reference
+        panel (picked from while it is on - viewer/reference.py) follow."""
         popup = self.__dict__.get('_color_popup')
         if popup is not None:
             popup.set_eyedropper_on(getattr(self, 'color_snap_mode', False))
+        self._reference_eyedropper()
 
     def toggle_color_snap(self, checked):
         """Toggle the eyedropper color-snap tool.
@@ -378,6 +381,25 @@ class ColourMixin:
         self.snapped_rows = []
         self._rebuild_snap_palette_ui()
 
+    def add_harmony_to_palette(self, name, colours):
+        """A colour harmony chosen in the palette panel (its wheel button): its
+        colours as a new row - those the palette has already are not doubled.
+        The row added."""
+        new_row = []
+        for c in colours or []:
+            h = QColor(c).name().lower()
+            if not self._palette_contains(h) and h not in new_row:
+                new_row.append(h)
+        if not new_row:
+            self.status.showMessage(f"Color palette: {name} - all its colours are in the palette already", 4000)
+            return []
+        self.snapped_rows.append(new_row)
+        self._trim_snapped_palette()
+        self._rebuild_snap_palette_ui()
+        self._show_snap_palette_window()
+        self.status.showMessage(f"Color palette: {name} - {len(new_row)} colour(s) added as a row", 4000)
+        return new_row
+
     def _rebuild_snap_palette_ui(self):
         """Push current snapped_rows into the floating palette window (if any)."""
         win = getattr(self, '_snap_palette_window', None)
@@ -394,6 +416,8 @@ class ColourMixin:
             win.swatch_clicked.connect(self._palette_swatch_clicked)
             win.group_swatch_double_clicked.connect(self._toon_pick_rule_colour)    # 🍭
             win.swatch_removed.connect(self._remove_from_snapped_palette)
+            win.base_colour = lambda: QColor(self.line_color)       # the harmonies' colour: the brush's
+            win.harmony_chosen.connect(self.add_harmony_to_palette)
             win.closed.connect(self._hide_snap_palette_window)
             win.drag_finished.connect(lambda: self._dock_dragged('palette'))
             try:
@@ -493,8 +517,9 @@ class ColourMixin:
         except Exception:
             return None
 
-    def extract_palette_from_image(self):
-        """Auto-extract a small set of dominant colors from the current image.
+    def extract_palette_from_image(self, image=None):
+        """Auto-extract a small set of dominant colors from the current image -
+        or from *image* (a QImage: the Reference panel's picture).
 
         Method: downscale image to ≤80px on the long edge, bin RGB into a
         4×4×4 cube (64 buckets), keep the top buckets by population, use the
@@ -502,7 +527,10 @@ class ColourMixin:
         """
         # What is on screen - paint, layers and effects included; the picture
         # alone is only the canvas under them (a new sketch: all grey).
-        img = self._shown_picture_image() or self._get_color_snap_source_image()
+        if isinstance(image, QImage) and not image.isNull():
+            img = image
+        else:       # (a button's click hands its 'checked' here)
+            img = self._shown_picture_image() or self._get_color_snap_source_image()
         if img is None:
             self.status.showMessage("Color palette: no image loaded")
             return
@@ -569,7 +597,7 @@ class ColourMixin:
         if getattr(self, 'eraser_mode', False):
             self.status.showMessage("Eraser: drag over lines/drawings to erase them (the image stays intact)")
         elif getattr(self, 'color_snap_mode', False):
-            self.status.showMessage("Color Snap: hover over image and click to pick a color (toggle button to exit)")
+            self.status.showMessage("Color Snap: hover over image or the Reference panel and click to pick a color (toggle button to exit)")
         elif self.free_draw_mode:
             self.status.showMessage("Free draw mode - Drag mouse to draw continuous lines")
         elif self.free_line_drawing_mode:
@@ -664,6 +692,8 @@ class ColourMixin:
             popup.enable_eyedropper(True)
             popup.eyedropper_requested.connect(self._eyedropper_from_popup)
             popup.set_eyedropper_on(getattr(self, 'color_snap_mode', False))
+            popup.enable_harmonies(True)
+            popup.harmony_chosen.connect(self.add_harmony_to_palette)
             popup.set_anchor(getattr(self, 'line_color_btn', None))
             popup.drag_finished.connect(lambda: self._dock_dragged('color'))
             popup.snap_hook = self._color_snap_to_paint

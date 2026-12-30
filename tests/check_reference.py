@@ -25,6 +25,9 @@ def body(v, pump, r, home):
     from random_image_viewer.drawing import brushes
     app = QApplication.instance()
     ok = {}
+    # (another program in front while this runs - someone working beside it - and the app puts
+    # its floating panels away: not what is checked here, and a different check failed each time)
+    v._hide_panels_if_away = lambda: None
     # a picture: red on the left, blue on the right
     pic = os.path.join(home, 'ref.png')
     im = Image.new('RGB', (800, 600), (200, 40, 30))
@@ -71,6 +74,50 @@ def body(v, pump, r, home):
     grey = view.colour_at(QPointF(view.target().x() + view.target().width() * 0.25, view.target().center().y()))
     ok['Grey shows values'] = grey is not None and abs(grey.red() - grey.blue()) < 3
     win._grey.setChecked(False)
+    # the eyedropper (I) picks from it as from the canvas
+    from PySide6.QtTest import QTest
+
+    def near(c, rgb):
+        return c is not None and all(abs(a - b) < 8 for a, b in zip((c.red(), c.green(), c.blue()), rgb))
+    t = view.target()
+    on_red = QPointF(t.x() + t.width() * 0.25, t.center().y()).toPoint()
+    on_blue = QPointF(t.x() + t.width() * 0.75, t.center().y()).toPoint()
+    v.set_line_color('#101010'); v.clear_snapped_palette()
+    with isolated.hands():
+        QTest.mouseClick(view, Qt.LeftButton, Qt.NoModifier, on_blue); pump(0.2)
+    ok['no eyedropper: a click takes nothing'] = near(v.line_color, (16, 16, 16)) and not view.picking
+    v.i_shortcut.activated.emit(); pump(0.3)
+    ok['I: the panel is picked from'] = v.color_snap_mode and view.picking and 'Eyedropper' in win._hint.text()
+    with isolated.hands():
+        QTest.mouseMove(view, on_red); pump(0.2)
+        QTest.mouseMove(view, on_red + (on_blue - on_red) / 8); pump(0.3)
+    prev = v._color_snap_preview
+    ok['the swatch follows over it'] = prev is not None and prev.isVisible() and near(prev.color(), (200, 40, 30))
+    with isolated.hands():
+        QTest.mouseClick(view, Qt.LeftButton, Qt.NoModifier, on_blue); pump(0.3)
+    ok['a click takes the colour'] = near(v.line_color, (30, 60, 200))
+    ok['... into the palette'] = any(near(QColor(h), (30, 60, 200)) for row in v.snapped_rows for h in row)
+    ok['... the eyedropper stays (no tool was in hand)'] = v.color_snap_mode and view.picking
+    edge = view.colour_at(QPointF(t.x() + t.width() * 0.5, t.center().y()), 2)
+    ok['it averages round the pointer'] = edge is not None and 40 < edge.red() < 190 and 40 < edge.blue() < 190
+    with isolated.hands():
+        QTest.mouseMove(view, QPointF(3, 3).toPoint()); pump(0.3)
+    ok['off the picture: no swatch'] = t.top() < 4 or not prev.isVisible()
+    v.i_shortcut.activated.emit(); pump(0.3)
+    ok['I again: put away'] = not v.color_snap_mode and not view.picking and 'Eyedropper' not in win._hint.text()
+    v.free_draw_tool_btn.setChecked(True); pump(0.2)
+    v.i_shortcut.activated.emit(); pump(0.2)
+    with isolated.hands():
+        QTest.mouseClick(view, Qt.LeftButton, Qt.NoModifier, on_red); pump(0.4)
+    ok['from the brush: a pick, and the brush is back'] = (near(v.line_color, (200, 40, 30)) and not v.color_snap_mode
+                                                           and not view.picking and v.free_draw_tool_btn.isChecked())
+    v.free_draw_tool_btn.setChecked(False); pump(0.2)
+    # Palette: the picture's main colours as a row
+    v.clear_snapped_palette()
+    win._palette.click(); pump(0.3)
+    row = [QColor(h) for h in (v.snapped_rows[-1] if v.snapped_rows else [])]
+    ok['Palette: its colours as a row'] = (len(row) == 2 and any(near(c, (200, 40, 30)) for c in row)
+                                           and any(near(c, (30, 60, 200)) for c in row))
     ok['another picture shows'] = v.reference_show(other) and win.path == other
     ok['... the last ones kept'] = win.recent[:2] == [other, pic]
     ok['a file that is none: the picture stays'] = (v.reference_show(os.path.join(home, 'nothing.png'))
@@ -99,6 +146,127 @@ def body(v, pump, r, home):
     v.reference_btn.setChecked(True); pump(0.3)
     ok['shown again with the same picture'] = win.isVisible() and win.path == other
     v.reference_btn.setChecked(False); pump(0.3)
+
+    # -- Studio's picture in the panel, the canvas alone in the window
+    from PySide6.QtCore import QSize
+    label = v.image_label
+
+    def canvas_in_view():
+        """Where the canvas and the picture side lie in the view: (canvas left, its
+        width, its height, the picture side's left)."""
+        b = v.pixmap_cache[v.current_image]
+        off = v._studio_offset(b)
+        fitted = QSize(off + b.width(), b.height()).scaled(label.size(), Qt.KeepAspectRatio)
+        zw = int(fitted.width() * label.zoom_factor)
+        s = zw / float(off + b.width())
+        x0 = (label.width() - zw) // 2 + int(label.pan_offset_x)
+        return x0, b.width() * s, b.height() * s, x0 + off * s
+
+    def view_px(x, y):
+        c = v._view_pixmap().toImage().pixelColor(int(x), int(y))
+        return c.red(), c.green(), c.blue()
+    v.toggle_studio_float(True); pump(1.2)
+    ok['float: Studio goes on with it'] = v.studio_mode and v.studio_btn.isChecked()
+    ok['the panel is Studio\'s picture side'] = (win.isVisible() and win.studio and win._studio.isChecked()
+                                                 and win.path == pic and win._title.text().startswith('Studio'))
+    x0, cw, ch, px = canvas_in_view()
+    r['float: the canvas in the view'] = [round(x0), round(cw), round(ch), round(px), label.width(), label.height()]
+    ok['the canvas fills the window, in the middle'] = (
+        abs(x0 + cw / 2.0 - label.width() / 2.0) < 3 and x0 >= -1 and x0 + cw <= label.width() + 1
+        and (cw > 0.93 * label.width() or ch > 0.93 * label.height()))
+    t = view.target()
+    ok['the panel shows the picture'] = (near(view.colour_at(QPointF(t.x() + t.width() * 0.25, t.center().y())), (200, 40, 30))
+                                         and near(view.colour_at(QPointF(t.x() + t.width() * 0.75, t.center().y())), (30, 60, 200)))
+    if px < label.width() - 12:
+        got = view_px((px + label.width()) / 2.0, label.height() / 2.0)
+        back = v.canvas_color
+        r['float: beside the canvas'] = got
+        ok['no picture beside the canvas in the window'] = all(abs(a - b) < 12 for a, b in zip(
+            got, (back.red(), back.green(), back.blue())))
+    # the window's effects reach the panel's picture
+    v.grayscale_value = 100
+    v.enhancement_cache.clear()
+    v.display_image(v.current_image); pump(0.8)
+    grey = view.colour_at(QPointF(view.target().x() + view.target().width() * 0.25, view.target().center().y()))
+    r['float: the panel through grey'] = [grey.red(), grey.green(), grey.blue()] if grey else None
+    ok['an effect on: the panel\'s picture through it'] = grey is not None and abs(grey.red() - grey.blue()) < 12
+    v.grayscale_value = 0
+    v.enhancement_cache.clear()
+    v.display_image(v.current_image); pump(0.8)
+    back_red = view.colour_at(QPointF(view.target().x() + view.target().width() * 0.25, view.target().center().y()))
+    ok['... off again: the picture as it is'] = near(back_red, (200, 40, 30))
+    # the window's grids lie over the panel's picture
+    plain = arr(view.grab().toImage())
+    was = (dict(v._comp_grids), v.__dict__.get('_comp_grids_shown', True), v.crosshair_overlay)
+    v.crosshair_overlay = True
+    v._refresh_grid_view(); pump(0.5)
+    crossed = arr(view.grab().toImage())
+    ok['a crosshair on: over the panel\'s picture too'] = int((np.abs(crossed - plain).max(2) > 30).sum()) > 200
+    v.crosshair_overlay = False
+    from random_image_viewer.drawing import comp_grids
+    some = ['thirds']
+    if some:
+        v._comp_grids = {some[0]: 0}
+        v._comp_grids_shown = True
+        v._refresh_grid_view(); pump(0.5)
+        gridded = arr(view.grab().toImage())
+        ok['a grid on: over the panel\'s picture too'] = int((np.abs(gridded - plain).max(2) > 20).sum()) > 200
+    v._comp_grids, v._comp_grids_shown = was[0], was[1]
+    v.crosshair_overlay = was[2]
+    v._refresh_grid_view(); pump(0.5)
+    ok['grids off: the picture plain again'] = int((np.abs(arr(view.grab().toImage()) - plain).max(2) > 20).sum()) < 50
+    # another picture in the window: the panel follows, the canvas fitted anew (a tall one)
+    v.display_image(other); pump(1.0)
+    x0, cw, ch, px = canvas_in_view()
+    ok['another picture: the panel follows'] = (win.path == other and win.studio and near(view.colour_at(
+        QPointF(view.target().center())), (40, 160, 70)))
+    ok['... and its canvas is fitted'] = abs(x0 + cw / 2.0 - label.width() / 2.0) < 3 and ch > 0.93 * label.height()
+    ok['the last ones are a reference\'s own'] = pic not in win.recent[:1] or win.recent[0] != pic
+    # the view moved by hand is kept; fitted again when asked
+    label.zoom_factor *= 1.5
+    v._smart_zoom_display(); pump(0.3)
+    moved = label.zoom_factor
+    v.display_image(other); pump(0.4)
+    ok['a view moved by hand is left alone'] = abs(label.zoom_factor - moved) < 1e-6
+    v.reset_zoom(); pump(0.4)
+    x0, cw, ch, px = canvas_in_view()
+    ok['fit: the canvas again'] = abs(x0 + cw / 2.0 - label.width() / 2.0) < 3 and ch > 0.93 * label.height()
+    # the panel's arrows are the window's next / previous here
+    stepped = []
+    real_next, real_prev = v.show_next_image, v.show_previous_image
+    v.show_next_image = lambda: stepped.append(1)
+    v.show_previous_image = lambda: stepped.append(-1)
+    win._next.click(); win._prev.click(); pump(0.1)
+    v.show_next_image, v.show_previous_image = real_next, real_prev
+    ok['the arrows: the window\'s next / previous'] = stepped == [1, -1] and win.path == other
+    # off: the picture beside the canvas again
+    v.display_image(pic); pump(0.8)
+    win._studio.click(); pump(1.0)
+    x0, cw, ch, px = canvas_in_view()
+    ok['off: both sides in the window again'] = (v.studio_mode and not win.studio and not win._studio.isChecked()
+                                                 and abs(label.zoom_factor - 1.0) < 1e-6
+                                                 and px + cw <= label.width() + 2)
+    ok['... the panel a reference again'] = win._title.text().startswith('Reference') and win.path == pic
+    got = view_px(px + cw / 4.0, label.height() / 2.0)
+    r['float off: the picture side'] = got
+    ok['... the picture side shows in the window'] = got[0] > 150 and got[2] < 90
+    # on again from the panel, then the panel closed: back beside the canvas
+    win._studio.click(); pump(1.0)
+    ok['on again from the panel'] = win.studio and v.__dict__.get('_studio_float_on') is True
+    win.close(); pump(1.0)
+    ok['the panel closed: beside the canvas again'] = (not v.studio_float and v.studio_mode
+                                                       and abs(label.zoom_factor - 1.0) < 1e-6)
+    # Studio off and on with the choice made: it comes up floating
+    v.toggle_studio_float(True); pump(0.8)
+    v.toggle_studio_mode(False); pump(0.8)
+    ok['Studio off: no longer its side'] = not win.studio and abs(label.zoom_factor - 1.0) < 1e-6
+    v.toggle_studio_mode(True); pump(1.0)
+    ok['Studio on again: floating, as chosen'] = win.studio and win.isVisible() and label.zoom_factor > 1.05
+    v.toggle_studio_float(False); pump(0.6)
+    v.toggle_studio_mode(False); pump(0.8)
+    v.free_draw_tool_btn.setChecked(False); pump(0.2)
+    win.close(); pump(0.3)
+    v.display_image(pic); pump(0.6)
 
     # -- a Studio canvas, on by itself
     ok['not in Studio: nothing happens'] = v.continue_on_canvas() is None and v.current_image == pic

@@ -6,11 +6,19 @@ keeps the whole window (a sketch, or what was a Studio canvas). It only shows:
 - the wheel zooms about the pointer, a drag moves the picture, a double-click
   fits it again;
 - a right click (or Alt + click) takes the colour under the pointer for the brush;
+- with the eyedropper on (I, or its button) a plain click takes it as on the canvas:
+  the swatch follows the pointer, the colour goes into the palette, the tool that
+  was in hand comes back;
 - Flip mirrors it, Grey shows its values;
+- Palette puts its main colours into the colour palette, as a row of their own;
 - Open... / a file dropped on it shows another picture; the last ones are kept
   in the button's menu;
 - the two arrows (and a mouse's back / forward buttons) go to the picture before /
-  after it in its folder.
+  after it in its folder;
+- Studio: the panel is Studio's picture side - the canvas has the window alone, and
+  the picture here is the one the window is on, through its effects; the slideshow
+  and next / previous are the window's own (viewer/reference.py, "Studio's picture
+  in the panel"). The panel only shows what it is given (show_image).
 
 It never takes the keyboard from the painting (shown without activating).
 """
@@ -19,12 +27,13 @@ import os
 from PySide6.QtCore import Qt, Signal, QPointF, QRectF, QSize, QPoint
 from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPixmap, QCursor
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QToolButton, QSizeGrip,
-                               QMenu)
+                               QMenu, QSizePolicy)
 
 MAX_SIDE = 4096             # px: a reference is held no bigger than this
 ZOOM_STEP = 1.2
 ZOOM_MIN, ZOOM_MAX = 0.05, 32.0
 RECENT = 8
+PICK_RADIUS = 2             # screen px round the pointer the eyedropper averages (as on the canvas)
 
 
 def load_picture(path):
@@ -54,6 +63,8 @@ class _View(QWidget):
     """The picture itself: zoomed, moved, flipped, greyed; colours picked from it."""
 
     picked = Signal(QColor)
+    snapped = Signal(QColor)        # the eyedropper's click
+    hovered = Signal(object, QPoint)    # the eyedropper over it: the colour there (None off it), where on screen
     dropped = Signal(str)
     stepped = Signal(int)           # a mouse's back (-1) / forward (+1) button
 
@@ -65,6 +76,10 @@ class _View(QWidget):
         self.setCursor(Qt.OpenHandCursor)
         self._image = QImage()
         self._shown = QPixmap()         # the image as shown (flipped / grey)
+        self._shown_image = QImage()    # ... and as read by colour_at
+        self.picking = False            # the eyedropper is on: a click takes the colour
+        self._pick_cursor = None
+        self.overlay = None             # (painter, the picture's rectangle): drawn over it (the app's grids)
         self.zoom = 1.0                 # 1: fitted
         self.centre = QPointF(0.5, 0.5)     # the picture point (0..1) at the view's middle
         self.flipped = False
@@ -72,9 +87,17 @@ class _View(QWidget):
         self._drag = None
 
     # -- the picture
-    def set_image(self, image):
+    def set_image(self, image, keep_view=False):
+        """*image* shown, fitted - or, *keep_view*, where and as big as the one before
+        was (the same picture looked at another way: its effects changed)."""
+        # (the same picture at another size - through the effects it comes smaller - is the
+        # same view: where it is looked at is kept as parts of the picture, not as pixels)
+        keep = (bool(keep_view) and not self._image.isNull() and not image.isNull()
+                and abs(image.width() * self._image.height() - image.height() * self._image.width())
+                <= 2 * max(image.width(), image.height(), self._image.width(), self._image.height()))
         self._image = image
-        self.zoom, self.centre = 1.0, QPointF(0.5, 0.5)
+        if not keep:
+            self.zoom, self.centre = 1.0, QPointF(0.5, 0.5)
         self._remake()
 
     def has_image(self):
@@ -83,6 +106,7 @@ class _View(QWidget):
     def _remake(self):
         if self._image.isNull():
             self._shown = QPixmap()
+            self._shown_image = QImage()
         else:
             image = self._image
             if self.grey:
@@ -90,6 +114,7 @@ class _View(QWidget):
             if self.flipped:
                 image = image.mirrored(True, False)
             self._shown = QPixmap.fromImage(image)
+            self._shown_image = image
         self.update()
 
     def set_flipped(self, on):
@@ -139,17 +164,50 @@ class _View(QWidget):
         self._clamp()
         self.update()
 
-    def colour_at(self, pos):
-        """The colour of the picture as shown under view point *pos*, or None off it."""
+    def colour_at(self, pos, radius=0):
+        """The colour of the picture as shown under view point *pos*, or None off it.
+        *radius*: averaged over the (2 * radius + 1)² screen pixels round it that
+        lie on the picture (the eyedropper's way)."""
         t = self.target()
-        if self._shown.isNull() or not t.contains(QPointF(pos)):
+        image = self._shown_image
+        if image.isNull() or not t.contains(QPointF(pos)):
             return None
-        x = int((pos.x() - t.x()) / t.width() * self._shown.width())
-        y = int((pos.y() - t.y()) / t.height() * self._shown.height())
-        image = self._shown.toImage() if (self.grey or self.flipped) else self._image
-        x, y = max(0, min(image.width() - 1, x)), max(0, min(image.height() - 1, y))
-        c = image.pixelColor(x, y)
-        return QColor(c.red(), c.green(), c.blue())
+        w, h = image.width(), image.height()
+        seen = set()
+        for dy in range(-radius, radius + 1):
+            for dx in range(-radius, radius + 1):
+                u = (pos.x() + dx - t.x()) / t.width()
+                v = (pos.y() + dy - t.y()) / t.height()
+                if 0.0 <= u < 1.0 and 0.0 <= v < 1.0:
+                    seen.add((min(w - 1, int(u * w)), min(h - 1, int(v * h))))
+        if not seen:
+            seen.add((max(0, min(w - 1, int((pos.x() - t.x()) / t.width() * w))),
+                      max(0, min(h - 1, int((pos.y() - t.y()) / t.height() * h)))))
+        r = g = b = 0
+        for x, y in seen:
+            c = image.pixelColor(x, y)
+            r += c.red(); g += c.green(); b += c.blue()
+        n = len(seen)
+        return QColor(r // n, g // n, b // n)
+
+    def shown_image(self):
+        """The picture as shown (flipped / grey) - a null image with none."""
+        return self._shown_image
+
+    # -- the eyedropper
+    def _cursor(self):
+        return self._pick_cursor if (self.picking and self._pick_cursor is not None) else Qt.OpenHandCursor
+
+    def set_picking(self, on, cursor=None):
+        """The eyedropper on / off: on, a click takes the colour (snapped) and the
+        colour under the pointer is told as it moves (hovered). *cursor*: its cursor."""
+        self.picking = bool(on)
+        self._pick_cursor = cursor if self.picking else None
+        if self._drag is None:
+            self.setCursor(self._cursor())
+        if self.picking and self.underMouse():      # (I pressed with the pointer resting on it)
+            at = QCursor.pos()
+            self.hovered.emit(self.colour_at(QPointF(self.mapFromGlobal(at)), PICK_RADIUS), at)
 
     # -- events
     def paintEvent(self, _event):
@@ -160,7 +218,20 @@ class _View(QWidget):
             p.drawText(self.rect(), Qt.AlignCenter, "Open a picture, or drop one here")
             return
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        p.drawPixmap(self.target(), self._shown, QRectF(self._shown.rect()))
+        target = self.target()
+        p.drawPixmap(target, self._shown, QRectF(self._shown.rect()))
+        if self.overlay is not None:
+            p.save()
+            try:
+                p.setClipRect(QRectF(self.rect()).intersected(target))
+                if self.flipped:        # (what lies over the picture is mirrored with it)
+                    p.translate(2 * target.center().x(), 0)
+                    p.scale(-1, 1)
+                self.overlay(p, target)
+            except Exception as e:
+                print(f"Reference: what lies over the picture not drawn ({e!r})")
+            finally:
+                p.restore()
 
     def wheelEvent(self, event):
         dy = event.angleDelta().y()
@@ -175,6 +246,12 @@ class _View(QWidget):
     def mousePressEvent(self, event):
         if event.button() in (Qt.BackButton, Qt.ForwardButton):
             self.stepped.emit(-1 if event.button() == Qt.BackButton else 1)
+            event.accept()
+            return
+        if self.picking and event.button() == Qt.LeftButton:
+            c = self.colour_at(event.position(), PICK_RADIUS)
+            if c is not None:
+                self.snapped.emit(c)
             event.accept()
             return
         if self._picks(event):
@@ -200,11 +277,18 @@ class _View(QWidget):
             c = self.colour_at(event.position())    # (dragged with the right button: the colour follows)
             if c is not None:
                 self.picked.emit(c)
+        elif self.picking:
+            self.hovered.emit(self.colour_at(event.position(), PICK_RADIUS), event.globalPosition().toPoint())
         event.accept()
+
+    def leaveEvent(self, event):
+        if self.picking:
+            self.hovered.emit(None, QPoint())
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event):
         self._drag = None
-        self.setCursor(Qt.OpenHandCursor)
+        self.setCursor(self._cursor())
         event.accept()
 
     def mouseDoubleClickEvent(self, event):
@@ -229,11 +313,20 @@ class ReferenceWindow(QWidget):
     """The floating panel round _View: its bar (moved by it), its buttons, a grip to size it."""
 
     picked = Signal(QColor)             # a colour taken from the picture
+    snapped = Signal(QColor)            # ... by the eyedropper's click
+    hovered = Signal(object, QPoint)    # the eyedropper over the picture: the colour (None off it), where
     open_requested = Signal()           # Open...: the app's file dialog
     path_requested = Signal(str)        # a file dropped, or one of the last ones chosen
+    palette_requested = Signal()        # Palette: its main colours into the colour palette
+    studio_requested = Signal(bool)     # Studio: the panel as Studio's picture side, on / off
     closed = Signal()
     moved = Signal()                    # moved or sized by hand (the app keeps where)
     step_requested = Signal(int)        # the picture before (-1) / after (+1) it in its folder
+
+    HINT = ("Wheel zooms \u00b7 drag moves \u00b7 right-click or I takes the colour \u00b7 "
+            "Studio: the window's picture here, with its slideshow, effects and grids")
+    HINT_PICKING = "Eyedropper: click takes the colour (Alt: the second colour) \u00b7 I puts it away"
+    HINT_STUDIO = "Studio's picture: the slideshow, \u25c0 \u25b6 and the effects are the window's own"
 
     def __init__(self, parent=None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -249,6 +342,8 @@ class ReferenceWindow(QWidget):
             "QToolButton:checked { background: #5a5d61; color: #fff; }")
         self.path = None
         self.recent = []
+        self.studio = False             # Studio's picture side (see set_studio)
+        self._picking = False
         self._drag = None
         outer = QVBoxLayout(self)
         outer.setContentsMargins(4, 3, 4, 4)
@@ -257,6 +352,9 @@ class ReferenceWindow(QWidget):
         bar.setSpacing(4)
         self._title = QLabel("Reference")
         self._title.setToolTip("Drag here to move the panel")
+        # (a narrow panel: the name is cut short, not the buttons' words)
+        self._title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._title.setMinimumWidth(30)
         bar.addWidget(self._title, 1)
 
         def button(text, tip, checkable=False):
@@ -268,10 +366,16 @@ class ReferenceWindow(QWidget):
             b.setCursor(Qt.PointingHandCursor)
             bar.addWidget(b, 0)
             return b
-        self._prev = button("\u25c0", "The picture before this one in its folder")
-        self._next = button("\u25b6", "The next picture in its folder")
+        self._prev = button("\u25c0", self.TIP_PREV)
+        self._next = button("\u25b6", self.TIP_NEXT)
         self._prev.clicked.connect(lambda: self.step_requested.emit(-1))
         self._next.clicked.connect(lambda: self.step_requested.emit(1))
+        self._studio = button("Studio", "Studio's picture here, the canvas alone in the window: the picture "
+                                        "the window is on, through its effects - the slideshow, next / previous "
+                                        "and the effects go on as in Studio, and this panel can be put, sized "
+                                        "and laid over the canvas as you like. Off: the picture back beside "
+                                        "the canvas", True)
+        self._studio.clicked.connect(lambda on: self.studio_requested.emit(bool(on)))
         self._open = button("Open\u2026", "Another picture as the reference. Right-click: the last ones")
         self._open.clicked.connect(self.open_requested.emit)
         self._open.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -279,6 +383,9 @@ class ReferenceWindow(QWidget):
         self._fit = button("Fit", "The whole picture in the panel (or double-click it)")
         self._flip = button("Flip", "Mirrored left to right: a fresh look at the shapes", True)
         self._grey = button("Grey", "Its values only, without the colour", True)
+        self._palette = button("Palette", "Its main colours into the colour palette, as a row of their own "
+                                          "(as it is shown: with Grey on, its values)")
+        self._palette.clicked.connect(lambda: self.palette_requested.emit())
         close = button("\u2715", "Close the panel (the picture is kept for next time)")
         close.clicked.connect(self.close)
         outer.addLayout(bar)
@@ -288,16 +395,62 @@ class ReferenceWindow(QWidget):
         self._flip.toggled.connect(self.view.set_flipped)
         self._grey.toggled.connect(self.view.set_grey)
         self.view.picked.connect(self.picked.emit)
+        self.view.snapped.connect(self.snapped.emit)
+        self.view.hovered.connect(self.hovered.emit)
         self.view.dropped.connect(self.path_requested.emit)
         self.view.stepped.connect(self.step_requested.emit)
         foot = QHBoxLayout()
         foot.setContentsMargins(0, 0, 0, 0)
-        self._hint = QLabel("Wheel zooms \u00b7 drag moves \u00b7 right-click takes the colour")
+        self._hint = QLabel(self.HINT)
         self._hint.setStyleSheet("color: #8a8d90; font-size: 8pt;")
         foot.addWidget(self._hint, 1)
         foot.addWidget(QSizeGrip(self), 0, Qt.AlignBottom | Qt.AlignRight)
         outer.addLayout(foot)
-        self.resize(420, 360)
+        self.resize(560, 440)
+
+    TIP_PREV = "The picture before this one in its folder"
+    TIP_NEXT = "The next picture in its folder"
+
+    def _say_hint(self):
+        self._hint.setText(self.HINT_PICKING if self._picking else self.HINT_STUDIO if self.studio else self.HINT)
+
+    def set_picking(self, on, cursor=None):
+        """The eyedropper on / off (see _View.set_picking)."""
+        self._picking = bool(on)
+        self._say_hint()
+        self.view.set_picking(on, cursor)
+
+    def set_studio(self, on):
+        """The panel as Studio's picture side, or a reference of its own again: its
+        button, its title and what the arrows say (the app gives the pictures)."""
+        on = bool(on)
+        if self._studio.isChecked() != on:
+            self._studio.blockSignals(True)
+            self._studio.setChecked(on)
+            self._studio.blockSignals(False)
+        if on == self.studio:
+            return
+        self.studio = on
+        self._prev.setToolTip("The picture before this one (the window's own)" if on else self.TIP_PREV)
+        self._next.setToolTip("The next picture (the window's own)" if on else self.TIP_NEXT)
+        self._say_hint()
+        if self.path:
+            self._say_title(self.path, None)
+
+    def _say_title(self, path, place):
+        count = f"  ({place[0]} / {place[1]})" if place else ""
+        self._title.setText(("Studio" if self.studio else "Reference") + " \u2014 " + os.path.basename(path) + count)
+        self._title.setToolTip(path + "\nDrag here to move the panel")
+
+    def show_image(self, image, path, keep_view=False):
+        """*image* (a QImage: *path*'s picture as the app shows it) shown - Studio's
+        picture side. Not one of the last ones, not kept as the reference."""
+        if image is None or image.isNull():
+            return False
+        self.path = path
+        self.view.set_image(image, keep_view)
+        self._say_title(path, None)
+        return True
 
     # -- the picture
     def show_picture(self, path, place=None):
@@ -308,9 +461,7 @@ class ReferenceWindow(QWidget):
             return False
         self.path = path
         self.view.set_image(image)
-        count = f"  ({place[0]} / {place[1]})" if place else ""
-        self._title.setText("Reference \u2014 " + os.path.basename(path) + count)
-        self._title.setToolTip(path + "\nDrag here to move the panel")
+        self._say_title(path, place)
         self.recent = ([path] + [p for p in self.recent if p != path])[:RECENT]
         return True
 

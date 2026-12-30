@@ -10,18 +10,23 @@ Swatches are grouped into rows. Each ✨ auto-extract creates a new row;
 Above them, ◐ Values: a value scale (black to white, 2-10 steps) to pick
 greys from for value studies - built in, never removed with the colours.
 
+The wheel button in the title row offers the colour harmonies of the brush
+colour (its opposite, a triad ... - widgets/harmony_popup.py); the one chosen
+is told (harmony_chosen) and becomes a row.
+
 Signals:
     swatch_clicked(str)  — left-click on a swatch (hex color)
     swatch_removed(str)  — right-click on a swatch (hex color)
     closed()             — user clicked the ✕ close button
     values_changed(int)  — the value scale's number of steps
+    harmony_chosen(str, list)  — a harmony picked from the wheel button: its name, its colours
     dragging()           — moved by hand (each step of the drag)
     drag_finished()      — dropped after a drag (it may dock: see the main window)
 """
 
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QGridLayout, QLabel,
                                 QToolButton, QSizePolicy, QSizeGrip, QSpinBox)
-from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtCore import QPoint, QTimer, Qt, Signal
 from random_image_viewer.widgets.title_drag import on_title_row
 from random_image_viewer import look
 
@@ -64,6 +69,7 @@ class SnappedPaletteWindow(QWidget):
     group_swatch_double_clicked = Signal(str, int, str)    # (row title, number 1.., hex)
     closed = Signal()
     values_changed = Signal(int)
+    harmony_chosen = Signal(str, list)
     dragging = Signal()
     drag_finished = Signal()
 
@@ -89,6 +95,8 @@ class SnappedPaletteWindow(QWidget):
 
         self._drag_offset = None
         self._rows = []  # list[list[str]]
+        self.base_colour = None     # () -> the colour the harmonies are made of (the app: the brush's)
+        self._harmony_popup = None
 
         # Root container
         outer = QVBoxLayout(self)
@@ -127,6 +135,22 @@ class SnappedPaletteWindow(QWidget):
         self._header.setCursor(Qt.SizeAllCursor)
         self._header.setToolTip("Drag to move • swatches: left-click use, right-click remove")
         header.addWidget(self._header, 1)
+
+        from random_image_viewer.widgets.harmony_popup import wheel_icon
+        self._harmony_btn = QToolButton()
+        self._harmony_btn.setIcon(wheel_icon(16))
+        self._harmony_btn.setFixedSize(20, 20)
+        self._harmony_btn.setFocusPolicy(Qt.NoFocus)
+        self._harmony_btn.setCursor(Qt.PointingHandCursor)
+        self._harmony_btn.setToolTip("Colour harmonies of the brush colour: its opposite, split opposite, "
+                                     "neighbours, triad, tetrad, square, tints & shades, tones. "
+                                     "Choose one: its colours go into the palette as a row")
+        self._harmony_btn.setStyleSheet(
+            "QToolButton { background: transparent; border: 1px solid transparent; border-radius: 3px;"
+            " padding: 0px; }"
+            "QToolButton:hover { background: #3a3d41; border: 1px solid #5a5d61; }")
+        self._harmony_btn.clicked.connect(self.show_harmonies)
+        header.addWidget(self._harmony_btn, 0)
 
         self._close_btn = QToolButton()
         self._close_btn.setText("✕")
@@ -195,7 +219,7 @@ class SnappedPaletteWindow(QWidget):
         inner.addWidget(self._rows_container, 0)
 
         # Empty-state placeholder
-        self._empty_label = QLabel("(no colors yet — click on the image or ✨ extract)")
+        self._empty_label = QLabel("(no colors yet — click on the image, ✨ extract, or the wheel above for harmonies)")
         self._empty_label.setStyleSheet(
             "QLabel { color: #888; font-size: 8pt; padding: 2px 4px;"
             " background: transparent; font-style: italic; }"
@@ -267,6 +291,9 @@ class SnappedPaletteWindow(QWidget):
         self._rows_container.setVisible(non_empty)
         # NOTE: do not call adjustSize() — preserve the user's resized window
         self._fit_min_width()
+        # ... and once more when the new rows have been laid: asked now, they are not
+        # counted yet, and the panel stayed a row short (the last row cut off)
+        QTimer.singleShot(0, self._fit_squares)
 
     def _fit_min_width(self):
         """The swatches as squares for the panel's width (see _fit_squares)."""
@@ -429,6 +456,35 @@ class SnappedPaletteWindow(QWidget):
     def set_colors(self, colors):
         """Backward-compatible wrapper: treat the flat list as a single row."""
         self.set_rows([list(colors or [])])
+
+    # ───────────── harmonies ─────────────
+    def show_harmonies(self):
+        """The wheel button: the harmonies of base_colour() in a popup under it.
+        Pressed again: the popup put away. The popup (for a check to click in)."""
+        from PySide6.QtGui import QColor
+        if self._harmony_popup is not None:
+            self._harmony_popup.close()
+            self._harmony_popup = None
+            return None
+        from random_image_viewer.widgets.harmony_popup import HarmonyPopup
+        colour = None
+        if callable(self.base_colour):
+            try:
+                colour = self.base_colour()
+            except Exception:
+                colour = None
+        popup = HarmonyPopup(QColor(colour) if colour is not None else QColor('#c8503c'), self,
+                             anchor=self._harmony_btn)
+        popup.chosen.connect(self.harmony_chosen.emit)
+        self._harmony_popup = popup
+        popup.gone.connect(lambda: self._harmony_gone(popup))
+        btn = self._harmony_btn
+        popup.show_at(btn.mapToGlobal(btn.rect().bottomLeft()) + QPoint(0, 3))
+        return popup
+
+    def _harmony_gone(self, popup):
+        if self._harmony_popup is popup:
+            self._harmony_popup = None
 
     # ───────────── close button ─────────────
     def _on_close_clicked(self):

@@ -94,6 +94,7 @@ class EffectLibraryWindow(QWidget):
     closed = Signal()
     size_changed = Signal(int)
     source_changed = Signal(bool)       # Studio: previews of the canvas (True) or of the reference
+    layer_changed = Signal(bool)        # "As a layer": a look used is laid as a new layer (True) or set as the effects
 
     # the box a preview is fitted in (px): the three sizes to jump to
     SIZES = {'small': 220, 'medium': 360, 'large': 520}
@@ -168,6 +169,18 @@ class EffectLibraryWindow(QWidget):
             b.hide()
             self._source_btns[on_canvas] = b
             header.addWidget(b, 0)
+        layer = QToolButton()
+        layer.setText("As a layer")
+        layer.setCheckable(True)
+        layer.setCursor(Qt.PointingHandCursor)
+        layer.setFocusPolicy(Qt.NoFocus)
+        layer.setToolTip("A look you use is laid as a new layer - what the previews show, through the look, "
+                         "at full size - and the effects stay as they are. Its opacity, blend and eye are "
+                         "in Layers; undo takes it off. Off: the look is set as the effects over the view")
+        layer.setStyleSheet(plain)
+        layer.clicked.connect(lambda on: self.layer_changed.emit(bool(on)))
+        self._layer_btn = layer
+        header.addWidget(layer, 0)
         save = QToolButton()
         save.setText("\uff0b Save this look")
         save.setToolTip("Keep the effects as they are set now under a name - it joins the library")
@@ -342,6 +355,15 @@ class EffectLibraryWindow(QWidget):
         for key, b in self._source_btns.items():
             b.setVisible(bool(shown))
             b.setChecked(key == bool(on_canvas))
+
+    def set_as_layer(self, on):
+        """The "As a layer" button in or out, without a signal."""
+        self._layer_btn.blockSignals(True)
+        self._layer_btn.setChecked(bool(on))
+        self._layer_btn.blockSignals(False)
+
+    def as_layer(self):
+        return self._layer_btn.isChecked()
 
     def _source_picked(self, on_canvas):
         for key, b in self._source_btns.items():    # (a click on the one in use leaves it marked)

@@ -508,6 +508,7 @@ class ColorPickerPopup(QWidget):
     swap_requested = Signal()       # ⇄
     second_picked = Signal(QColor)  # Alt+click on a palette swatch
     eyedropper_requested = Signal(bool)     # 💉 pressed (on) / pressed again (off)
+    harmony_chosen = Signal(str, list)      # a harmony of the colour picked from the wheel button
 
     def __init__(self, parent=None):
         # A frameless tool window rather than Qt.Popup: a popup is closed by Qt
@@ -574,6 +575,22 @@ class ColorPickerPopup(QWidget):
                                   "Off: the smooth field")
         self._grid_btn.setStyleSheet(tool_style)
         header.addWidget(self._grid_btn, 0)
+        # the colour wheel: the harmonies of the colour (its opposite, a triad ...) to
+        # choose from - shown where the picker is the brush's (enable_harmonies)
+        from random_image_viewer.widgets.harmony_popup import wheel_icon
+        self._harmony_popup = None
+        self._harmony_btn = QToolButton()
+        self._harmony_btn.setIcon(wheel_icon(14))
+        self._harmony_btn.setFixedSize(20, 18)
+        self._harmony_btn.setFocusPolicy(Qt.NoFocus)
+        self._harmony_btn.setCursor(Qt.PointingHandCursor)
+        self._harmony_btn.setToolTip("Colour harmonies of this colour: its opposite, split opposite, neighbours, "
+                                     "triad, tetrad, square, tints & shades, tones. Choose one: its colours go "
+                                     "into the palette as a row")
+        self._harmony_btn.setStyleSheet(tool_style)
+        self._harmony_btn.clicked.connect(lambda: self.show_harmonies())
+        self._harmony_btn.hide()
+        header.addWidget(self._harmony_btn, 0)
         # 💉 the eyedropper (I): pick a colour off the canvas - shown where
         # the picker is the brush's (enable_eyedropper)
         self._drop_btn = QToolButton()
@@ -581,7 +598,7 @@ class ColorPickerPopup(QWidget):
         self._drop_btn.setCheckable(True)
         self._drop_btn.setFixedSize(20, 18)
         self._drop_btn.setCursor(Qt.PointingHandCursor)
-        self._drop_btn.setToolTip("Eyedropper (I): click on the canvas to take its colour")
+        self._drop_btn.setToolTip("Eyedropper (I): click on the canvas or the Reference panel to take its colour")
         self._drop_btn.setStyleSheet(tool_style)
         self._drop_btn.clicked.connect(lambda on: self.eyedropper_requested.emit(bool(on)))
         self._drop_btn.hide()
@@ -723,6 +740,30 @@ class ColorPickerPopup(QWidget):
         self._swap_btn.setVisible(self._second_on)
         self._second_btn.setVisible(self._second_on)
 
+    def enable_harmonies(self, on=True):
+        """Show the colour wheel button (a harmony chosen is told: harmony_chosen)."""
+        self._harmony_btn.setVisible(bool(on))
+
+    def show_harmonies(self):
+        """The wheel button: the harmonies of the colour now, in a popup under it.
+        Pressed again: the popup put away. The popup (for a check to click in)."""
+        from random_image_viewer.widgets.harmony_popup import HarmonyPopup
+        if self._harmony_popup is not None:
+            self._harmony_popup.close()
+            self._harmony_popup = None
+            return None
+        popup = HarmonyPopup(QColor(self._color), self, anchor=self._harmony_btn)
+        popup.chosen.connect(self.harmony_chosen.emit)
+        self._harmony_popup = popup
+        popup.gone.connect(lambda: self._harmony_gone(popup))
+        btn = self._harmony_btn
+        popup.show_at(btn.mapToGlobal(btn.rect().bottomLeft()) + QPoint(0, 3))
+        return popup
+
+    def _harmony_gone(self, popup):
+        if self._harmony_popup is popup:
+            self._harmony_popup = None
+
     def enable_eyedropper(self, on=True):
         """Show the 💉 eyedropper button (it emits eyedropper_requested)."""
         self._drop_btn.setVisible(bool(on))
@@ -810,6 +851,9 @@ class ColorPickerPopup(QWidget):
         if (event.type() == QEvent.MouseButtonPress and self.isVisible()
                 and not self._pinned):
             gp = event.globalPosition().toPoint()
+            harmonies = self._harmony_popup
+            if harmonies is not None and harmonies.frameGeometry().contains(gp):
+                return False        # (a press in its own harmonies popup is not a click away)
             if not self.frameGeometry().contains(gp):
                 anchor = self._anchor
                 on_anchor = False

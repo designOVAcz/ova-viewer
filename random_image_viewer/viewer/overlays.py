@@ -237,6 +237,7 @@ class OverlaysMixin:
     def _refresh_grid_view(self, live=False):
         """The grids drawn again: on the GPU canvas a repaint (they are its
         overlay), else the view made again."""
+        self._studio_float_repaint()        # ◧ (the picture's are in the floating panel)
         gpu = self.__dict__.get('_gpu_canvas')
         if self.__dict__.get('_gpu_display') and gpu is not None and getattr(gpu, 'active', False):
             gpu._full = True
@@ -264,6 +265,9 @@ class OverlaysMixin:
         sheet = offset + base.width()
         if self.rotation_angle % 180 == 0:
             k = zoomed_width / sheet
+            if self.__dict__.get('_studio_float_on'):
+                # (the picture is in the floating panel, and its grid with it: _reference_overlay)
+                return [QRectF(draw_x, draw_y, base.width() * k, zoomed_height)]
             return [QRectF(draw_x, draw_y, base.width() * k, zoomed_height),
                     QRectF(draw_x + offset * k, draw_y, base.width() * k, zoomed_height)]
         k = zoomed_height / sheet           # turned a quarter: the halves one above the other
@@ -274,7 +278,8 @@ class OverlaysMixin:
         """Something is laid over the finished view: crosshair, ▦ grids, or
         ◧🔒 the clean reference."""
         grids = self.grid_overlay and not self._guides_off_for_video()
-        return bool(self.crosshair_overlay or grids or self._clean_reference_on())
+        return bool(self.crosshair_overlay or grids or self._clean_reference_on()
+                    or self._studio_float_cover() is not None)
 
     def _clean_reference_on(self):
         """◧🔒 Studio keeps the picture clean: effects, blends and anything
@@ -360,10 +365,11 @@ class OverlaysMixin:
         Returns a copy with overlays painted, or the original if nothing to draw.
         """
         clean = self._clean_reference_on()
+        cover = self._studio_float_cover()      # ◧ the picture is in the floating panel
         grids = self.grid_overlay and not self._guides_off_for_video()
-        if not (self.crosshair_overlay or grids or clean):
+        if not (self.crosshair_overlay or grids or clean or cover is not None):
             return pixmap
-        if not getattr(self, 'lines_visible', True) and not clean:
+        if not getattr(self, 'lines_visible', True) and not clean and cover is None:
             return pixmap
         if not pixmap or pixmap.isNull():
             return pixmap
@@ -375,8 +381,10 @@ class OverlaysMixin:
         result = pixmap.copy()
         painter = QPainter(result)
         painter.setRenderHint(QPainter.Antialiasing, False)
-        if clean:
+        if clean and cover is None:
             self._draw_clean_reference(painter)
+        if cover is not None:
+            self._draw_studio_float_cover(painter, cover)
         if getattr(self, 'lines_visible', True):
             self._draw_fixed_overlays(
                 painter,
