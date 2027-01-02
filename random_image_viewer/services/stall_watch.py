@@ -32,7 +32,17 @@ SAMPLE_S = 0.1          # where the main thread is, this often while stalled
 LOG_MAX = 2_000_000     # bytes: then the log starts over (the old one kept as .old)
 LINE_H = 3              # logical px: the busy line along the window's bottom (as _BusyLine)
 SWEEPS_PER_S = 0.8      # its amber piece runs across this often
-AMBER = (240, 160, 48)  # the app's amber
+def _line_colour():
+    """The busy line's colour: the icons' (look.highlight), as the app's own busy line."""
+    try:
+        from random_image_viewer import look
+        c = look.highlight().lstrip('#')
+        return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+    except Exception:
+        return (197, 200, 206)
+
+
+AMBER = _line_colour()  # (the name from when it was the app's amber)
 TRACK_ALPHA = 40        # the line's faint white track
 
 

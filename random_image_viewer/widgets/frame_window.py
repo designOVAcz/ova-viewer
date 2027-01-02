@@ -70,13 +70,11 @@ class FrameWindow(QWidget):
             " font-weight: bold; font-size: 10pt; padding: 0px; }"
             "QToolButton:hover { color: #fff; background: #c54040; border-radius: 3px; }")
         close.clicked.connect(self._close)
+        from random_image_viewer.widgets.fold_section import info_dot
+        header.addWidget(info_dot("Click: a frame this size, its top-left corner there\n"
+                                  "Drag: any size (Shift: this shape)"))
         header.addWidget(close)
         inner.addLayout(header)
-
-        hint = QLabel("Click: a frame this size, its top-left corner there\n"
-                      "Drag: any size (Shift: this shape)")
-        hint.setStyleSheet(_HINT)
-        inner.addWidget(hint)
 
         # Size: width × height, picture px
         row = QHBoxLayout()

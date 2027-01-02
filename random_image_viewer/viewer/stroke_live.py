@@ -919,6 +919,34 @@ class StrokeMixin:
             # Clear the reference to allow garbage collection
             self._stroke_image = None
 
+    def _erase_on_card(self):
+        """🧽 The eraser's stroke is shown by the graphics card alone: its rub
+        (laid on the card, _gpu_flat) is taken out of the active layer in the
+        layer's own shader each frame (GpuView liveErase - as a paint stroke is
+        laid into it: _live_merge_tooth / _live_merge_impasto / _live_merge),
+        the tooth, the relief's light and the blend mode then over what is
+        left. Nothing is read back and no frame is put together by the CPU
+        (_erase_partial made the view's three parts at every stroke's start:
+        0.15 s on a flat layer, 0.45 s on an impasto one, seconds the first
+        time - and read the rub back every frame). False where it cannot (no
+        GPU stroke or canvas, a shader that failed): _erase_partial then.
+        (Paint still flowing on the layer never meets it: every stroke's start
+        bakes that first - _start_stamp_trail. A selection held is no matter:
+        its marks are out of the layer's texture already.)
+        When the pen lifts the rub goes into the layer's texture on the card
+        as a paint stroke does (_card_ahead_wanted / _card_lay)."""
+        if not self._brush_erasing() or self.__dict__.get('_erase_live') is not None:
+            return False        # (not erasing - or this stroke went the CPU's way already)
+        gpu = self.__dict__.get('_gpu_canvas')
+        if (self.__dict__.get('_gpu_flat') is None or not self.__dict__.get('_gpu_display')
+                or gpu is None or not gpu.active or gpu.failed
+                or getattr(gpu, '_tooth_failed', False) or getattr(gpu, '_textures_failed', False)
+                or getattr(gpu, '_impasto_failed', False)
+                or self.__dict__.get('_flow') is not None):
+            return False
+        layer = self.active_layer
+        return bool(layer in self.layers and layer.visible and (layer.raster or {}).get('canvas'))
+
     def _erase_partial(self):
         """🧽 An erase stroke's frame, made only where it changed: what is
         under the active layer, the layer itself and what is over it are
@@ -1125,13 +1153,14 @@ class StrokeMixin:
         self._bb_preview = QImage(image.size(), QImage.Format_ARGB32_Premultiplied)
         self._bb_preview.fill(Qt.transparent)
 
-    def _brush_blended(self, stroke, rect, ink=1.0, halo=None, gpu=False):
+    def _brush_blended(self, stroke, rect, ink=1.0, halo=None, gpu=False, keep=None):
         """What the stroke makes of what is under it inside *rect* (stroke
         buffer px): blended in the brush's mode, opaque where the stroke
         touches, see-through elsewhere (premultiplied ARGB32). *halo* (the
         stroke buffer's size): 💦 its wet bleed, blended in the same mode and
         laid see-through - as much as the bleed is there (opaque, a faint
-        bleed would keep a wide box of what was under it)."""
+        bleed would keep a wide box of what was under it). *keep* (a list):
+        made on the card, its framebuffer is put there (gpu_wet.bake)."""
         import numpy as np
         under = self._bb_under.copy(rect).convertToFormat(QImage.Format_ARGB32_Premultiplied)
         piece = stroke.copy(rect)
@@ -1145,7 +1174,7 @@ class StrokeMixin:
                 mode = GpuView._blend_id(self._bb_mode)
                 if mode is not None:
                     return gpu_wet.bake(under, piece.convertToFormat(QImage.Format_ARGB32_Premultiplied),
-                                        halo.copy(rect) if halo is not None else None, mode, ink)
+                                        halo.copy(rect) if halo is not None else None, mode, ink, keep=keep)
             except Exception as e:
                 print(f"🖍 brush blend bake on the graphics card off (on the CPU): {e!r}")
                 type(self)._bake_gpu_failed = True
@@ -1213,9 +1242,29 @@ class StrokeMixin:
         if image is None:
             return False
         halo = None
+        own = None          # (the stroke's own picture, kept on the card: for its relief there)
+        ahead_layer = None
         if trail is not None:
-            render = (self._finished_render(trail, stamps) if stamps else None) \
-                or (self._live_stroke_render(trail, stamps) if stamps else None)
+            # (on the card where it can be - below: then the stroke's own picture stays there too)
+            if stamps and self._card_ahead_wanted(trail, blended=True):
+                ahead_layer = self.active_layer
+            render = self._finished_render(trail, stamps, keep=ahead_layer is not None) if stamps else None
+            if isinstance(render, dict):
+                own, render = render, None
+                try:
+                    from random_image_viewer.drawing import gpu_paint
+                    from random_image_viewer.drawing.gpu_flat import read_kept
+                    g = gpu_paint.shared()
+                    g.current()
+                    g.delete_sync(own.pop('sync', None))
+                    got = read_kept(g, own['fbo'])
+                    if got.format() != QImage.Format_ARGB32_Premultiplied and not self._deep_render_ok(trail):
+                        got = got.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+                    render = (QTransform(own['to_screen']), got, own['box'].topLeft())
+                except Exception as e:
+                    print(f"🖍 the stroke kept on the card could not be read: {e!r}")
+                    own = None
+            render = render or (self._live_stroke_render(trail, stamps) if stamps else None)
             if render is None:
                 return False
             to_screen, piece, top_left = render
@@ -1256,13 +1305,14 @@ class StrokeMixin:
             ink = getattr(self, '_live_ink_alpha', 1.0)
         if box.isEmpty():
             return False
-        kept = self._brush_blended(buffer, box, ink, halo=halo, gpu=True)
+        baked = [] if (own is not None and ahead_layer is not None) else None
+        kept = self._brush_blended(buffer, box, ink, halo=halo, gpu=True, keep=baked)
         to_picture, ok = to_screen.inverted()
         if not ok:
             return False
         x, y, w, h = box.x(), box.y(), box.width(), box.height()
         corners = [to_picture.map(QPointF(px, py)) for px, py in ((x, y), (x + w, y), (x, y + h))]
-        mark = {'image': kept, 'corners': [(p.x(), p.y()) for p in corners]}
+        mark = ImageMark({'image': kept, 'corners': [(p.x(), p.y()) for p in corners]})
         clip = self.__dict__.get('_pending_clip')
         if clip:
             self._clip_image_mark(mark, clip)       # a shape run over: inside it only
@@ -1278,8 +1328,39 @@ class StrokeMixin:
             if trail.texture.path != brushes.KNIFE:
                 # (the stroke's own picture, for its relief: _lay_height_render)
                 self._relief_render = (mark, (QTransform(to_screen), piece, top_left))
+        if (baked and not clip and halo is None
+                and (mark.get('relief') or not getattr(ahead_layer, 'impasto', None))):
+            # 🎮 what it made is on the card as well (the bake's own framebuffer): from
+            # there into the layer's texture - and the stroke's own picture, kept there,
+            # as its relief into the thickness map's - with nothing painted by the CPU
+            # now. (Memory has the pixels already: it lays them when it catches up.)
+            try:
+                from random_image_viewer.drawing import gpu_paint
+                g = gpu_paint.shared()
+                g.current()
+                ob = own['box']
+                mark.pending = {'to_screen': QTransform(to_screen), 'fbo': None, 'sync': g.fence(),
+                                'tex': int(baked[0].texture()), 'size': (w, h), 'origin': box.topLeft(),
+                                'box': QRect(box), 'bytes': 0,
+                                'relief_tex': (int(own['fbo'].texture()), (ob.width(), ob.height()), ob.topLeft()),
+                                'hold': (baked[0], own['fbo'])}
+            except Exception as e:
+                print(f"🖍 brush blend stroke not laid on the card, the usual way: {e!r}")
+                mark.pending = None
         self.drawn_images.append(mark)
         self._undo_stack.append('image')
+        if mark.pending is not None:
+            done = False
+            try:
+                done = self._card_lay(ahead_layer, mark)
+            except Exception as e:
+                import traceback
+                print(f"🖍 brush blend stroke not laid on the card, the usual way: {e!r}\n{traceback.format_exc()}")
+                self._card_ahead_failed = True
+            if done:
+                mark.pending.pop('hold', None)      # (laid: the card's copies are done with)
+            else:
+                mark.pending = None
         return True
 
     def _live_direct_ok(self):
@@ -1790,8 +1871,9 @@ class StrokeMixin:
             except Exception as e:
                 print(f"🎮 GPU brush preview failed: {e}")
                 rect = None
-            if rect is not None and self._brush_erasing():
+            if rect is not None and self._brush_erasing() and not self._erase_on_card():
                 # 🧽 the rub, as the CPU's erase puts the frame together from it
+                # (not on the card: it stays there, see _erase_on_card)
                 image = getattr(self, '_stroke_image', None)
                 try:
                     if image is not None and not image.isNull():
@@ -1833,7 +1915,8 @@ class StrokeMixin:
 
         self._live_frame_t = time.perf_counter()
         self._flush_flat_live()
-        if self._live_direct_ok():
+        if self._live_direct_ok() or self._erase_on_card():
+            # (🧽 the eraser on the card: the same - the canvas takes the rub out of its layer)
             # ✏ Straight onto the screen: the view stays as it is and the
             # label paints the stroke over it (see live_stroke_overlay), only
             # where it changed since the last frame. Compositing the whole view
@@ -2298,6 +2381,8 @@ class StrokeMixin:
                         self._card_ahead_failed = True
                     if not done:
                         self._card_render(stroke)       # read back now: the pen-up as it was
+                elif watered:
+                    self._flow_hold(self.active_layer, stroke)      # 🌊 still running: not laid in memory yet
             self.apply_tool_cursor()    # the outline turns back to the pen's lean
         elif (self.current_stroke is not None and len(self.current_stroke) > 1
                 and self.__dict__.get('_bb_under') is not None and self._bake_brush_blend(None, None)):

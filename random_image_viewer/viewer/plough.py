@@ -246,7 +246,10 @@ class PloughMixin:
                     continue
                 ax, ay = st['at']
                 d = math.hypot(px - ax, py - ay)
-                step = max(1.5, rad / 4.0)
+                # (a tenth of the radius: at a quarter every step left a rim of its own,
+                # rows of ripples across the stroke - plain under a Blend, which lays no
+                # paint over them)
+                step = max(1.5, rad / 10.0)
                 if d < step:
                     continue
                 n = max(1, int(math.ceil(d / step)))

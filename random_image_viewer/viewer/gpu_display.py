@@ -172,6 +172,8 @@ class GpuDisplayMixin:
                         note['impasto'] = {'packed': packed, 'note': hnote,
                                            'uniforms': self._impasto_uniforms(layer.impasto,
                                                                               k * self._HEIGHT_SCALE)}
+                        note['impasto']['uniforms']['pic'] = (float(rect.x()), float(rect.y()),
+                                                              canvas.width() / k, canvas.height() / k)
                         # 🧵 thick paint covers the weave laid over the view (a Normal
                         # layer: in a blend mode what is laid over it is not a sum)
                         if mode is None and note['impasto']['uniforms']['coverK'] > 0 and window is not None:
@@ -293,6 +295,7 @@ class GpuDisplayMixin:
                 gpu.live_merge = self._live_merge   # a blended layer takes its stroke in (see _blend_layer)
                 gpu.live_merge_tooth = self._live_merge_tooth   # ... and a toothed Normal one (_draw_layer_texture)
                 gpu.live_merge_impasto = self._live_merge_impasto   # ... and an impasto one, lit with it (_draw_impasto)
+                gpu.live_erasing = self._erase_on_card      # 🧽 ... the eraser's rub taken out of it instead
                 self._pen_watch_frames(gpu)         # ✒ how long after the pen a picture is shown
             except Exception as e:
                 print(f"🎮 GPU canvas off: {e}")
@@ -470,6 +473,18 @@ class GpuDisplayMixin:
             if gpu is not None:
                 gpu.put_away()
 
+    def _gpu_thumb(self):
+        """The view as the GPU canvas shows it, read back from the card - or
+        None: it is not the display (the plain frame is the view then)."""
+        if not self.__dict__.get('_gpu_display'):
+            return None
+        gpu = self.__dict__.get('_gpu_canvas')
+        try:
+            image = gpu.grabFramebuffer() if gpu is not None and not gpu.failed else None
+        except Exception:
+            image = None
+        return image if image is not None and not image.isNull() else None
+
     def _view_pixmap(self):
         """The view as a picture (the label's frame), made now when the GPU
         canvas is ahead of it."""
@@ -489,6 +504,10 @@ class GpuDisplayMixin:
         levels and how thick it stands (as _card_lay lays it when the pen
         lifts: the stroke so far, as if it ended here). None: not such a
         stroke (the overlay draws it, flat)."""
+        if self._erase_on_card():
+            # 🧽 the rub: out of the colour and the thickness alike (no level, no paint)
+            live = self._live_merge_tooth(gpu, layer_image, area, impasto=True, blended=True)
+            return None if live is None else tuple(live) + (0.0, 0.0, None, None)
         trail = self.__dict__.get('_stamp_trail')
         if (trail is None or self.__dict__.get('_flow') is not None
                 or trail.settings.get('mode') not in self._RELIEF_MODES or not trail.stamps):
@@ -590,6 +609,8 @@ class GpuDisplayMixin:
         dpr = pm.devicePixelRatio() or 1.0
         sw, sh = pm.width() / dpr, pm.height() / dpr
         x0, y0 = (label.width() - sw) // 2, (label.height() - sh) // 2
+        gpu.live_erase = False
+        erase = self._erase_on_card()       # 🧽 the rub: taken out of the layer, not laid into it
 
         def on(layer):
             canvas = (layer.raster or {}).get('image') if layer is not None else None
@@ -628,14 +649,16 @@ class GpuDisplayMixin:
             return self._live_mirror_texture(gpu, live[0], area, k, x0, y0,
                                              getattr(self, '_live_ink_alpha', 1.0))
         if (live is None or gflat is None or live[2] is not None or self.__dict__.get('_erase_live')
-                or self._brush_erasing() or (under is not None and not blended)
+                or (self._brush_erasing() and not erase) or (under is not None and not blended)
                 or self.__dict__.get('_live_halo') is not None and self._live_halo.box is not None
                 # (History, and an effect under the brush: the stroke is only their coverage, in
                 # the brush colour - the overlay's shader puts the picture in its place. Laid in
                 # here it showed as plain brush colour until the pen lifted)
                 or self.__dict__.get('_hist_under') is not None or self.__dict__.get('_tile_fx') is not None
-                or not on(self.active_layer) or not self._live_stroke_inside(self.active_layer)):
+                or not on(self.active_layer)
+                or (not erase and not self._live_stroke_inside(self.active_layer))):
             return None
+        gpu.live_erase = erase
         if hasattr(gflat, 'wait'):
             gflat.wait()
         ow, oh = gflat.overlay_size
@@ -678,6 +701,7 @@ class GpuDisplayMixin:
             sim.wait()
             return (sim.texture_id, sim.w, sim.h, sim.w / max(1.0, sw_), (self.image_label.width() - sw_) // 2,
                     (self.image_label.height() - sh_) // 2, 1.0)
+        gpu.live_erase = False
         live = self.live_stroke_overlay()
         if live is None:
             return None
@@ -701,6 +725,9 @@ class GpuDisplayMixin:
         gflat = self.__dict__.get('_gpu_flat')
         if gflat is not None:
             ow, oh = gflat.overlay_size
+            gpu.live_erase = self._erase_on_card()      # 🧽 the rub: out of the layer, then blended
+            if gpu.live_erase and hasattr(gflat, 'wait'):
+                gflat.wait()
             return (gflat.overlay_texture_id, ow, oh, k, x0, y0, ink)       # (k: see _live_merge_tooth)
         return self._live_mirror_texture(gpu, image, area, k, x0, y0, ink)
 
@@ -988,8 +1015,27 @@ class GpuDisplayMixin:
         self._view_in_motion = False
         self._settle_job = None
         if self.current_image:
-            self._smart_zoom_display(settled=True)
+            self._settled_frame()
         self._hide_gpu_view()
+
+    def _settled_frame(self):
+        """The view has come to rest: the plain canvas's frame made for it -
+        unless the GPU canvas is the display. There the view is on screen
+        already, drawn from the layers' own images, and the plain frame under
+        it is only made when something asks for it (_view_pixmap). Made here
+        every time, a painting with thick paint was lit again on the CPU after
+        each zoom and pan: the app not answering for 3-13 s."""
+        if self.__dict__.get('_gpu_display') and not self._force_cpu_frame:
+            gpu = self.__dict__.get('_gpu_canvas')
+            try:
+                scene = self._gpu_scene('canvas') if gpu is not None and not gpu.failed else None
+                if scene is not None:
+                    gpu.set_scene(*scene)
+                    self._cpu_frame_stale = True
+                    return
+            except Exception as e:
+                print(f"\U0001F3AE GPU frame at rest failed, the plain one made: {e}")
+        self._smart_zoom_display(settled=True)
 
     def _motion_frame(self):
         """Zooming / panning with effects on: the last finished frame moved

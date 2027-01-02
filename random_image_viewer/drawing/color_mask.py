@@ -9,6 +9,12 @@ out half in, not as stairs. Contiguous: only what touches the click.
 Several colours make one mask: each adds to it (+) or takes from it (-), in the
 order picked. Then for the whole mask: invert, grow / shrink, feather.
 
+A pick need not be by colour (similarity's *by*): 'value' takes what is about as
+light as the spot clicked, whatever its hue (Lab L alone); 'depth' what is about
+as near (a depth map the viewer gives: 0 far .. 1 near, NaN where there is none).
+The threshold is on the same 0..100 scale for all three, and picks of different
+kinds make one mask together ("this near, but not that colour").
+
 All of it is numpy / OpenCV on an image's pixels; the viewer decides which
 image (the picture, a layer) and at what size.
 """
@@ -57,19 +63,43 @@ def lab_to_rgb(lab):
     return int(r), int(g), int(b)
 
 
-def similarity(lab, alpha, x, y, threshold, contiguous, radius=2):
-    """How much each pixel is the colour at (x, y): float32 0..1."""
-    ref, empty = seed_colour(lab, alpha, x, y, radius)
-    if empty:
-        # an empty spot on a layer: the emptiness round it, not a colour
-        m = (alpha < EMPTY_ALPHA).astype(np.float32)
+def seed_depth(depth, x, y, radius=2):
+    """The depth picked at pixel (x, y): averaged over a small patch (0 far .. 1
+    near), or None where the map has none (off the picture)."""
+    h, w = depth.shape
+    x, y = int(min(max(x, 0), w - 1)), int(min(max(y, 0), h - 1))
+    patch = depth[max(0, y - radius):min(h, y + radius + 1), max(0, x - radius):min(w, x + radius + 1)]
+    patch = patch[np.isfinite(patch)]
+    return float(patch.mean()) if patch.size and np.isfinite(depth[y, x]) else None
+
+
+def similarity(lab, alpha, x, y, threshold, contiguous, radius=2, by='colour', depth=None):
+    """How much each pixel is like the one at (x, y): float32 0..1. *by*:
+    'colour' (Lab distance), 'value' (lightness alone) or 'depth' (*depth*: the
+    map for these pixels - how near, x 100, so the threshold reads alike)."""
+    t = float(threshold)
+    soft = max(SOFT_MIN, t * SOFT_SHARE)
+    if by == 'depth':
+        ref = seed_depth(depth, x, y, radius) if depth is not None else None
+        if ref is None:
+            m = np.zeros(alpha.shape, np.float32)
+        else:
+            d = np.abs(depth - ref) * 100.0
+            m = np.clip((t + soft * 0.5 - d) / soft, 0.0, 1.0)
+            m = np.where(np.isfinite(m), m, 0.0).astype(np.float32)
     else:
-        t = float(threshold)
-        soft = max(SOFT_MIN, t * SOFT_SHARE)
-        d = lab - ref
-        d = np.sqrt(np.einsum('ijk,ijk->ij', d, d))
-        m = np.clip((t + soft * 0.5 - d) / soft, 0.0, 1.0)
-        m[alpha < EMPTY_ALPHA] = 0.0
+        ref, empty = seed_colour(lab, alpha, x, y, radius)
+        if empty:
+            # an empty spot on a layer: the emptiness round it, not a colour
+            m = (alpha < EMPTY_ALPHA).astype(np.float32)
+        else:
+            if by == 'value':
+                d = np.abs(lab[..., 0] - ref[0])
+            else:
+                d = lab - ref
+                d = np.sqrt(np.einsum('ijk,ijk->ij', d, d))
+            m = np.clip((t + soft * 0.5 - d) / soft, 0.0, 1.0).astype(np.float32)
+            m[alpha < EMPTY_ALPHA] = 0.0
     if contiguous:
         h, w = alpha.shape
         cx, cy = int(min(max(x, 0), w - 1)), int(min(max(y, 0), h - 1))

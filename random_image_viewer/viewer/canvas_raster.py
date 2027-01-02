@@ -110,7 +110,7 @@ class CanvasRasterMixin:
         layer.impasto_lit = (key, lit, image)
         return lit
 
-    def _impasto_export(self, layer, image, view, world=None):
+    def _impasto_export(self, layer, image, view, world=None, height=None):
         """⛰ For a file: *layer*'s image (laid at the file's size) lit from
         its thickness, laid again at that size too - the screen's look
         (impasto.light_height), as fine as the file. Not kept: the screen's
@@ -118,6 +118,11 @@ class CanvasRasterMixin:
         from random_image_viewer.drawing import impasto
         scale = self._impasto_scale(view, world)
         w, h = image.width(), image.height()
+        if height is not None:
+            # (the layer's own thickness map, brought to the file's size:
+            # _file_layer_from_canvas - no stroke's relief laid again)
+            threads, over = self._impasto_export_weave(layer, w, h, view, world)
+            return impasto.light_height(image, height, layer.impasto, scale, threads=threads, over=over)
         share = 1.0 if w * h <= self._EXPORT_HEIGHT_FULL else 0.5
         height = QImage(max(1, math.ceil(w * share)), max(1, math.ceil(h * share)),
                         QImage.Format_RGBA64_Premultiplied)
@@ -387,7 +392,7 @@ class CanvasRasterMixin:
             if busy is not None and busy.isVisible():
                 busy.show_progress(1.0)
             if self.current_image:
-                self._smart_zoom_display(settled=True)
+                self._settled_frame()
             self._hide_gpu_view()           # the plain canvas is there now, for this view
             if busy is not None:
                 busy.hide()
@@ -599,53 +604,73 @@ class CanvasRasterMixin:
         except Exception:
             return 1.0
 
-    def _card_ahead_wanted(self, trail, blend=None):
+    def _card_ahead_wanted(self, trail, blend=None, blended=False):
         """Whether the stroke ending now can be laid into its layer on the card.
         *blend*: a Blend stroke's (brushes.SmearStroke, worked on the card) -
-        kept as its pixels, they are laid there likewise (_bake_blend_stroke)."""
+        kept as its pixels, they are laid there likewise (_bake_blend_stroke).
+        What turned it away, when it cannot: self._card_ahead_why (the audit shows it)."""
+        why = self._card_ahead_reason(trail, blend, blended)
+        self._card_ahead_why = why
+        return why is None
+
+    def _card_ahead_reason(self, trail, blend=None, blended=False):
+        """None: the stroke ending now can be laid on the card; else what stops it.
+        *blended*: a brush in a blend mode (Multiply ...) - kept as the pixels it made
+        of what was under it, they are laid there (_bake_brush_blend)."""
         try:
             gflat = self.__dict__.get('_gpu_flat')
             gpu = self.__dict__.get('_gpu_canvas')
             layer = self.active_layer
             if blend is not None:
-                if (type(blend) is not brushes.SmearStroke or getattr(blend, '_gl', None) is None
+                # (Blend, Pick, Smudge, 🌊 Smear, 🧊 Push: all worked on the card - drag_gl -
+                # and kept as the pixels their preview there holds. Not one on its layer
+                # alone: that takes paint out of the layer as well - its cut, in memory)
+                if (type(blend) not in (brushes.SmearStroke, brushes.SmudgeStroke, brushes.DragStroke,
+                                        brushes.PushStroke)
+                        or getattr(blend, '_gl', None) is None
                         or getattr(blend, 'backdrop', None) is not None
-                        or trail.settings['mode'] not in brushes.BLENDING):
-                    return False
+                        or trail.settings['mode'] not in brushes.BLENDING + ('smudge', 'smear', 'push')):
+                    return 'not a Blend stroke worked on the card'
             elif gflat is None or getattr(gflat, 'overlay_fbo', None) is None:
-                return False
+                return 'no stroke buffer on the card'
             if (gpu is None
                     or not self.__dict__.get('_gpu_display') or not getattr(gpu, 'active', False)
                     or getattr(gpu, 'failed', False) or getattr(gpu, '_lay_failed', False)
                     or not hasattr(gpu, 'lay_on_card') or os.environ.get('OVA_NO_CARD_AHEAD')
                     or self.__dict__.get('_card_ahead_failed')):
-                return False
-            if ((blend is None and trail.settings['mode'] != 'paint') or self.__dict__.get('_bb_under') is not None
+                return 'the GPU canvas is not the display'
+            # 🧽 the eraser's rub: taken out of the layer there (_card_lay) - it does not
+            # run on a wet canvas, and a knife's ridges are nothing to it
+            erase = blend is None and trail.settings['mode'] == 'erase'
+            if ((blend is None and trail.settings['mode'] not in ('paint', 'erase'))
+                    or (self.__dict__.get('_bb_under') is not None) != bool(blended)
+                    or (blended and erase)
                     or self.__dict__.get('_pending_clip') or self._sel_hidden
-                    or (blend is None and self._wet_applies(trail.texture.path))    # (paint runs on a wet canvas: a Blend stroke does not)
+                    or (blend is None and not erase and self._wet_applies(trail.texture.path))    # (paint runs on a wet canvas: a Blend stroke does not)
                     or self.rotation_angle or self.flipped_h or self.flipped_v):
-                return False
+                return 'mode, brush blend, a shape run over, a hidden selection, a wet canvas or a turned view'
             kept = layer.raster if (layer.raster or {}).get('canvas') else None
             if kept is None or not isinstance(kept.get('key'), tuple):
-                return False
+                return 'the layer has no image yet'
             ahead = getattr(layer, 'card_ahead', None) or []
             marks = [(k, m) for k, m in self._ordered_marks(layer) if not self._is_guide(k, m)]
             if kept['count'] + len(ahead) != len(marks) or not self._card_same(layer, kept, marks):
-                return False
+                return 'memory and the card are not at the same strokes'
             if len(ahead) >= self._CARD_AHEAD_MAX or sum(
                     m.pending['bytes'] for l in self.layers for m in (getattr(l, 'card_ahead', None) or [])
                     if m.pending) > self._CARD_AHEAD_BYTES:
-                return False
+                return 'too many strokes ahead'
             if layer.impasto:
                 hm = getattr(layer, 'height_map', None)
-                if (trail.texture.path == brushes.KNIFE or hm is None or hm.get('packed') is None
+                # (🔪 a knife too: its ridges are found on the card as memory found them - _LAY_FRAG)
+                if (hm is None or hm.get('packed') is None
                         or hm['count'] != kept['count'] or hm['key'] != kept['key']
                         or hm['canvas'] != (kept['image'].cacheKey() >> 32)):
-                    return False        # (🔪 the knife's ridges are worked out from its picture in memory)
-            return True
+                    return "the thickness map is not at the layer's strokes"
+            return None
         except Exception as e:
             print(f"🎮 stroke on the card ahead of memory: not this one ({e!r})")
-            return False
+            return 'error: %r' % (e,)
 
     def _card_same(self, layer, kept, marks):
         """*layer*'s strokes on the card ahead of memory are exactly the marks
@@ -692,6 +717,7 @@ class CanvasRasterMixin:
         relief_of = (stroke.get('relief') or {}) if pixels else None
         stamps = (relief_of.get('stamps') or []) if pixels else stroke.stamps
         tip = relief_of.get('fill_tip', '') if pixels else getattr(stroke, 'texture', '')
+        erase = (not pixels) and bool(getattr(stroke, 'erase', False))      # 🧽 its rub: taken out
         new = self._paint_bounds([('image' if pixels else 'free_stroke', stroke)])
         if new.isEmpty() or not QRectF(rect).contains(new):
             return False                # (past the image's edge: it grows, in memory)
@@ -725,24 +751,38 @@ class CanvasRasterMixin:
         pend['prev'] = gpu.card_rev(image)
         pushed = None
         closed = self.__dict__.get('_plough_closed') if layer.impasto else None
-        if closed is not None and closed.get('ctex') is not None and hm is not None:
+        if closed is not None and closed.get('ctex') is not None and hm is not None and not erase:
             # ⛰ the paint it pushed, with its colour (the map's box, in this image's px)
             sx, sy = w_img / max(1, hm['packed'].width()), h_img / max(1, hm['packed'].height())
             b = closed['box']
             pushed = (closed['ctex'], QRect(int(b.x() * sx) - 2, int(b.y() * sy) - 2,
                                             int(math.ceil(b.width() * sx)) + 4, int(math.ceil(b.height() * sy)) + 4))
-        laid = gpu.lay_on_card(image, note, tex, size, to_image, sync=sync, plough=pushed)
+        laid = gpu.lay_on_card(image, note, tex, size, to_image, sync=sync, plough=pushed, erase=erase)
         if laid is None:
             return False
         pend['serial'], pend['laid'], pend['rev'] = serial, QRect(laid), gpu.card_rev(image)
-        if layer.impasto:
+        if layer.impasto and erase:
+            # 🧽 the thickness goes with the paint: all of it levelled where the rub
+            # covers, nothing laid over (as memory takes it out: _paint_height_each)
+            pend['hprev'] = gpu.card_rev(hm['packed'])
+            self._live_amount = None
+            hbox = gpu.lay_on_card(hm['packed'], hnote, tex, size,
+                                   to_image * QTransform.fromScale(self._HEIGHT_SCALE, self._HEIGHT_SCALE),
+                                   relief=(1.0, 0.0, 0.0))
+            if hbox is None:
+                note['rects'] = list(note.get('rects') or []) + [QRect(laid)]   # (the colour back from memory)
+                return False
+            pend['hserial'], pend['hlaid'] = hm['packed'].cacheKey() >> 32, QRect(hbox)
+            pend['hrev'] = gpu.card_rev(hm['packed'])
+        elif layer.impasto:
             f = self._HEIGHT_STROKE * self._height_factor(stamps) * self._mark_body(stroke)
             edge = 0.0
             if tip == brushes.KNIFE and stamps:
                 # 🔪 a knife: thicker, even along the stroke, ridges along the blade's
                 # edges (as _lay_height_render's - on the card it was a flat slab)
+                # (the blur that finds the ridges: a tenth of the blade, in the stroke's px)
                 f = self._HEIGHT_STROKE * self._KNIFE_THICK * self._mark_body(stroke)
-                edge = max(2.0, 0.16 * max(float(s[2]) for s in stamps)
+                edge = max(1.5, 0.10 * max(float(s[2]) for s in stamps)
                            * math.sqrt(abs(pend['to_screen'].determinant())))
             pend['hprev'] = gpu.card_rev(hm['packed'])
             # ⛰ where the brush passed again, and the heap where it lifted
@@ -762,8 +802,14 @@ class CanvasRasterMixin:
                 if 'comb' in amount:
                     amount['combW'] = amount['size'] * math.sqrt(abs(to_map.determinant()))
             closed = self.__dict__.get('_plough_closed')
-            hbox = gpu.lay_on_card(hm['packed'], hnote, tex, size,
-                                   to_image * QTransform.fromScale(self._HEIGHT_SCALE, self._HEIGHT_SCALE),
+            rtex, rsize, r_to_image = tex, size, to_image
+            if pend.get('relief_tex') is not None:
+                # (a brush blend: the colour is what it made of what was under it - its
+                # relief is the stroke's own picture, kept on the card beside it)
+                rtex, rsize, at = pend['relief_tex']
+                r_to_image = QTransform.fromTranslate(at.x(), at.y()) * back * tview
+            hbox = gpu.lay_on_card(hm['packed'], hnote, rtex, rsize,
+                                   r_to_image * QTransform.fromScale(self._HEIGHT_SCALE, self._HEIGHT_SCALE),
                                    plough=(closed['tex'], closed['box']) if closed is not None else None,
                                    relief=(min(1.0, f * self._HEIGHT_LEVEL / self._HEIGHT_STROKE), min(1.0, f),
                                            edge),
@@ -828,10 +874,13 @@ class CanvasRasterMixin:
                     entry = notes.get(pend.get(skey))
                     if entry is not None and pend.get(bkey) is not None:
                         entry['rects'] = list(entry.get('rects') or []) + [QRect(pend[bkey])]
+        # (⛰ where each of them changed the card's thickness map: memory takes those
+        # pieces from the card as they are - _update_height)
+        hboxes = [QRect(a.pending['hlaid']) for a in ahead if a.pending and a.pending.get('hlaid') is not None]
         for a in ahead:
             self._card_render(a)
         if same:
-            self._card_laid = (kept['image'].cacheKey() >> 32, len(ahead))
+            self._card_laid = (kept['image'].cacheKey() >> 32, len(ahead), hboxes)
         else:
             self.__dict__.pop('_card_laid', None)
 
@@ -870,6 +919,10 @@ class CanvasRasterMixin:
         a kept step or lays it again (see _lay_marks). *ahead_ok*: the caller
         draws the layer's texture on the card (the GPU canvas): where that is
         ahead of the image by strokes just drawn, the image as it is will do."""
+        # 🌊 (a stroke whose paint still runs on the card is not in the image until
+        # it is dry - _flow_hold: nothing of it laid, nothing read back, at its pen-up)
+        while marks and self._flow_held(marks[-1][1]):
+            marks = marks[:-1]
         if getattr(layer, 'card_ahead', None):
             kept0 = layer.raster if (layer.raster or {}).get('canvas') else None
             if (ahead_ok and kept0 is not None and not self._sel_hidden
@@ -985,7 +1038,7 @@ class CanvasRasterMixin:
             on_card = (carded is not None and carded[0] == (key_before >> 32) and not rects[:-1]
                        and len(marks) - laid_from == carded[1])
             self._canvas_note(image, rects, key_before, skip='canvas' if on_card else None)
-            self._height_on_card = on_card
+            self._height_on_card = {'count': carded[1], 'boxes': carded[2]} if on_card else False
         layer.raster = {'canvas': True, 'key': key, 'image': image, 'count': len(marks),
                         'last': marks[-1][1] if marks else None, 'rect': rect, 'k': k}
         if layer.impasto:

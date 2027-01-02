@@ -504,6 +504,13 @@ class ProjectMixin:
                 6000)
         else:
             self.status.showMessage("◧ Studio off", 3000)
+        if on:
+            # (the Reference panel is open: it is Studio's picture side from here - viewer/reference.py)
+            ref = self.__dict__.get('_reference')
+            if ref is not None and ref.isVisible() and not self.__dict__.get('_studio_float_on'):
+                self._studio_float_auto()
+        if self.mask_mode:
+            self._mask_new_picture()    # 🎭 (the picture moved on the sheet: a new mask, its panel's ◧ row)
 
     def _working(self, title):
         """⏳ with self._working("Saving ...") as card: the loader card
@@ -528,9 +535,24 @@ class ProjectMixin:
                     card.finish()
         return run()
 
-    def save_project(self, ask=False):
-        """💼 Save the painting as an Ova project. True when saved."""
+    def save_project(self, ask=False, wait=False):
+        """💼 Save the painting as an Ova project. True when saved - or, in
+        the background, when the saving has begun.
+
+        What is saved is taken here in a moment (project_file.snapshot) and
+        written by a thread of its own, as an autosave is: the thin line along
+        the bottom and the status bar say how far it got, and the app goes on
+        answering - painting too, the writing gives way to the pen. Written
+        here, a big painting held the app 11 s (Windows' busy cursor, "not
+        answering"). *wait*: written before this returns (the painting is
+        about to go: closing, another project)."""
         from random_image_viewer import project_file
+        job = self.__dict__.get('_save_job')
+        if job is not None:
+            if not wait:
+                self.status.showMessage(f"💼 Still saving {os.path.basename(job['path'])} ...", 3000)
+                return True
+            self._save_join()
         if not self.current_image or not os.path.isfile(self.current_image):
             self.status.showMessage("💼 Nothing to save - open a picture or start a sketch first", 4000)
             return False
@@ -550,40 +572,103 @@ class ProjectMixin:
                 return False
             if not path.lower().endswith(project_file.SUFFIX):
                 path += project_file.SUFFIX
-        # ⏳ The thin amber line along the bottom, as other busy work: the
-        # save runs in this call, so each step is painted straight away. (The
-        # floating card, a window of its own, did not show while Windows
-        # waited on the app: only the spinning cursor for 5-7 s.)
-        busy = getattr(self, '_busy_line', None)
-        name = os.path.basename(path)
-        last = [0.0]
-
-        def progress(fraction, what=None):
-            now = time.monotonic()
-            if now - last[0] < 0.033 and fraction < 1.0:
-                return
-            last[0] = now
-            if busy is not None:
-                busy.show_progress(fraction)
-                busy.repaint()
-            self.status.showMessage(f"💼 Saving {name} - {what or ''} {fraction * 100:.0f}%")
-            self.status.repaint()
-            _still_answering()
-
-        QApplication.setOverrideCursor(Qt.WaitCursor)
+        import threading
         try:
-            progress(0.01, "starting")
-            project_file.save_project(self, path, progress=progress)
+            snap = project_file.snapshot(self, thumbnail=True)
         except Exception as e:
             self.status.showMessage(f"💼 Project not saved: {e}", 6000)
             return False
+        job = self._save_job = {'path': path, 'picture': self.current_image, 'sig': self._marks_signature(),
+                                'error': None, 'at': (0.01, "starting"), 'waited': bool(wait)}
+
+        def progress(fraction, what=None):
+            job['at'] = (fraction, what)        # (read by the main thread's timer)
+
+        def painting():
+            # (read from the thread: plain attributes, a moment old at worst)
+            return bool(not job['waited'] and (
+                self.is_drawing_free_stroke or self.current_stroke
+                or time.monotonic() - self.__dict__.get('_last_paint_t', 0.0) < 1.0))
+
+        def write():
+            try:
+                project_file.write_snapshot(snap, path, progress, pause=painting)
+            except Exception as e:
+                job['error'] = e
+
+        job['thread'] = threading.Thread(target=write, name="save", daemon=True)
+        job['thread'].start()
+        if wait:
+            return self._save_join()
+        timer = self.__dict__.get('_save_timer')
+        if timer is None:
+            timer = self._save_timer = QTimer(self)
+            timer.setInterval(80)
+            timer.timeout.connect(self._save_tick)
+        timer.start()
+        self._save_tick()
+        return True
+
+    def _save_tick(self):
+        """The save in the background: how far it got, shown; done, noted."""
+        job = self.__dict__.get('_save_job')
+        if job is None:
+            self._save_timer.stop()
+            return
+        if job['thread'].is_alive():
+            fraction, what = job['at']
+            busy = getattr(self, '_busy_line', None)
+            if busy is not None:
+                busy.show_progress(fraction)
+            self.status.showMessage(
+                f"💼 Saving {os.path.basename(job['path'])} - {what or ''} {fraction * 100:.0f}%")
+            return
+        self._save_timer.stop()
+        self._save_done()
+
+    def _save_join(self):
+        """The save under way finished before going on (the wait cursor
+        meanwhile). True when it was saved."""
+        job = self.__dict__.get('_save_job')
+        if job is None:
+            return True
+        job['waited'] = True                # (no giving way to the pen any more)
+        busy = getattr(self, '_busy_line', None)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            while job['thread'].is_alive():
+                job['thread'].join(0.05)
+                fraction, what = job['at']
+                if busy is not None:
+                    busy.show_progress(fraction)
+                    busy.repaint()
+                self.status.showMessage(
+                    f"💼 Saving {os.path.basename(job['path'])} - {what or ''} {fraction * 100:.0f}%")
+                self.status.repaint()
+                _still_answering()
         finally:
             QApplication.restoreOverrideCursor()
-            if busy is not None and getattr(self, '_settle_job', None) is None:
-                busy.hide()
+        timer = self.__dict__.get('_save_timer')
+        if timer is not None:
+            timer.stop()
+        return self._save_done()
+
+    def _save_done(self):
+        """A written save: the project is this file from here (or why not)."""
+        job, self._save_job = self.__dict__.get('_save_job'), None
+        busy = getattr(self, '_busy_line', None)
+        if busy is not None and getattr(self, '_settle_job', None) is None:
+            busy.hide()
+        if job is None:
+            return True
+        if job['error'] is not None:
+            self.status.showMessage(f"💼 Project not saved: {job['error']}", 6000)
+            return False
+        path = job['path']
         self._project_path = path
-        self._project_picture = self.current_image
-        self._project_saved_marks = self._marks_signature()
+        self._project_picture = job['picture']
+        self._project_saved_marks = job['sig']      # (as it was when taken: strokes since are unsaved)
+        self._autosaved_sig = (job['picture'], job['sig'])      # (... and nothing to autosave till then)
         self._settings.setValue("project_dir", os.path.dirname(path))
         self._remember_project(path)
         self._update_title()
@@ -615,6 +700,9 @@ class ProjectMixin:
         self._settings.setValue("project_dir", os.path.dirname(path))
         self._remember_project(path)
         self._update_title()
+        # (just opened: nothing new to keep safe - an autosave of all of it started a
+        # moment later all the same, 5-7 s of writing beside the first strokes)
+        self._autosaved_sig = (self.current_image, self._marks_signature())
         self.status.showMessage(f"💼 Opened {os.path.basename(path)}", 4000)
         return True
 
@@ -780,6 +868,8 @@ class ProjectMixin:
     def _project_may_close(self):
         """Before the project's painting goes (another project, quitting):
         its unsaved changes saved, dropped - or the action cancelled."""
+        if self.__dict__.get('_save_job') is not None:
+            self._save_join()               # (a save still being written: finished first)
         if not self.project_unsaved():
             return True
         from PySide6.QtWidgets import QMessageBox
@@ -788,7 +878,7 @@ class ProjectMixin:
             f"Save the changes to {os.path.basename(self._project_path)} first?",
             QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
         if answer == QMessageBox.Save:
-            return self.save_project()
+            return self.save_project(wait=True)
         return answer == QMessageBox.Discard
 
     def _unique_download_path(self, base, ext):

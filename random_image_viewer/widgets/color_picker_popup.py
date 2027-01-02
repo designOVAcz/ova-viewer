@@ -18,7 +18,7 @@ Signals:
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
                                QLabel, QLineEdit, QSizePolicy, QToolButton)
 from PySide6.QtGui import QColor, QPainter, QImage, QPen, QLinearGradient, QPainterPath, QFont
-from PySide6.QtCore import Qt, Signal, QRect, QRectF, QPoint, QPointF, QEvent, QSettings
+from PySide6.QtCore import Qt, Signal, QRect, QRectF, QPoint, QPointF, QEvent, QSettings, QTimer
 
 from random_image_viewer.drawing import okhsl
 from random_image_viewer import look
@@ -463,17 +463,25 @@ class _Header(QLabel):
         self._offset = None
         self._moved = False
         self.setCursor(Qt.SizeAllCursor)
-        self.setToolTip("Drag to move — dragging pins it open")
+        self.setToolTip("Click: fold the panel to this row, and open it again. "
+                        "Drag: move it — dragging pins it open")
+        self._press = None
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._offset = (event.globalPosition().toPoint()
                             - self._window.frameGeometry().topLeft())
+            self._press = event.globalPosition().toPoint()
             self._moved = False
             event.accept()
 
     def mouseMoveEvent(self, event):
         if self._offset is not None and (event.buttons() & Qt.LeftButton):
+            # (a few px of a shaky click is still a click: it folds the panel)
+            if (not self._moved and self._press is not None
+                    and (event.globalPosition().toPoint() - self._press).manhattanLength() < 5):
+                event.accept()
+                return
             pos = event.globalPosition().toPoint() - self._offset
             # 🧲 the app may pull it onto a panel (snap_hook(pos) -> pos;
             # Shift: no snapping)
@@ -489,12 +497,16 @@ class _Header(QLabel):
             event.accept()
 
     def mouseReleaseEvent(self, event):
-        self._offset = None
+        pressed, self._offset = self._offset is not None, None
         if self._moved:
             self._moved = False
             done = getattr(self._window, 'drag_finished', None)
             if done is not None:
                 done.emit()
+        elif pressed and event.button() == Qt.LeftButton:
+            fold = getattr(self._window, 'set_folded', None)
+            if fold is not None:
+                fold(not self._window.folded())
         event.accept()
 
 
@@ -509,6 +521,7 @@ class ColorPickerPopup(QWidget):
     second_picked = Signal(QColor)  # Alt+click on a palette swatch
     eyedropper_requested = Signal(bool)     # 💉 pressed (on) / pressed again (off)
     harmony_chosen = Signal(str, list)      # a harmony of the colour picked from the wheel button
+    folded_changed = Signal(bool)           # folded to its title row / opened again
 
     def __init__(self, parent=None):
         # A frameless tool window rather than Qt.Popup: a popup is closed by Qt
@@ -543,13 +556,24 @@ class ColorPickerPopup(QWidget):
         # ── header: drag handle, pin, close ──
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(4)
+        header.setSpacing(2)
+        self._header = header
+        self._title_text = "Color"
         self._title = _Header("\U0001f3a8 Color", self)
         self._title.setStyleSheet(
             "QLabel { color: #c8c8c8; font-size: 10pt; font-weight: bold;"
             " padding: 2px 2px; background: transparent; }")
         self._title.dragged.connect(lambda: self.set_pinned(True))
-        header.addWidget(self._title, 1)
+        header.addWidget(self._title, 0)
+        # the colour itself, beside the title while the panel is folded to this row
+        self._fold_chip = QLabel()
+        self._fold_chip.setFixedSize(30, 14)
+        self._fold_chip.setToolTip("The colour now (the panel is folded: click its title to open it)")
+        self._fold_chip.hide()
+        header.addWidget(self._fold_chip, 0)
+        header.addStretch(1)
+        self._folded = False
+        self.fold_key = None        # a settings key: folded is kept under it for the next start
 
         # ▦ the field or the grid of steps; ◐ the grid in values only
         tool_style = ("QToolButton { background: transparent; border: none; font-size: 10pt;"
@@ -630,6 +654,14 @@ class ColorPickerPopup(QWidget):
         self._close_btn.clicked.connect(self.hide)
         header.addWidget(self._close_btn, 0)
         inner.addLayout(header)
+        # everything under the title: put away when the panel is folded to its title row
+        # (a click on the title, as 📚 Layers and 🖌 Brush fold)
+        self._body = QWidget()
+        self._body.setStyleSheet("background: transparent;")
+        outer_inner, inner = inner, QVBoxLayout(self._body)
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.setSpacing(8)
+        outer_inner.addWidget(self._body)
 
         # hue across, lightness down, saturation on the bar below (OKLab)
         self._hsl = (0.08, 0.5, 0.6)
@@ -740,9 +772,62 @@ class ColorPickerPopup(QWidget):
         self._swap_btn.setVisible(self._second_on)
         self._second_btn.setVisible(self._second_on)
 
+    # ── folded to its title row ──
+    def folded(self):
+        return bool(self._folded)
+
+    def set_folded(self, on, keep=True):
+        """The panel as its title row alone (the title, the colour, its buttons) or
+        whole again. Folding pins it: folded, it is meant to stay. *keep*: stored
+        under fold_key for the next start."""
+        on = bool(on)
+        if on == self._folded:
+            return
+        self._folded = on
+        self._body.setVisible(not on)
+        self._fold_chip.setVisible(on)
+        self._fit_header()
+        if on:
+            self.set_pinned(True)
+        if keep and self.fold_key:
+            self._store(self.fold_key, on)
+        lay = self.layout()
+        if lay is not None:
+            lay.activate()
+        self.adjustSize()
+        self.folded_changed.emit(on)
+
+    def _fold_as_kept(self):
+        """Shown: a pinned panel folded as it was left; one opened for a pick (not
+        pinned: it goes at the next click away) is whole."""
+        if not self.isVisible():
+            return
+        if not self._pinned:
+            self.set_folded(False, keep=False)
+        elif self.fold_key and self._stored(self.fold_key, False, bool):
+            self.set_folded(True, keep=False)
+
     def enable_harmonies(self, on=True):
         """Show the colour wheel button (a harmony chosen is told: harmony_chosen)."""
         self._harmony_btn.setVisible(bool(on))
+        self._fit_header()
+
+    def _fit_header(self):
+        """The title row no wider than the field under it: the panel is as wide as
+        its widest row, so a title row that outgrew the field (one more button, a
+        wider font) left an empty column beside the field. The name is the first to
+        go - its \U0001f3a8 stays, to drag and to fold by."""
+        icon = "\U0001f3a8"
+        full = f"{icon} {self._title_text}"
+        if self._folded:
+            self._title.setText(full)
+            return
+        self._title.setText(full)
+        self._header.invalidate()
+        if self._header.minimumSize().width() > self._field.width():
+            self._title.setText(icon)
+            self._title.setToolTip(self._title_text)
+            self._header.invalidate()
 
     def show_harmonies(self):
         """The wheel button: the harmonies of the colour now, in a popup under it.
@@ -767,6 +852,7 @@ class ColorPickerPopup(QWidget):
     def enable_eyedropper(self, on=True):
         """Show the 💉 eyedropper button (it emits eyedropper_requested)."""
         self._drop_btn.setVisible(bool(on))
+        self._fit_header()
 
     def set_eyedropper_on(self, on):
         """The 💉 button's state, kept in step with the tool (no signal)."""
@@ -781,7 +867,8 @@ class ColorPickerPopup(QWidget):
             "QToolButton:hover { border: 1px solid " + look.highlight() + "; }")
 
     def set_title(self, text):
-        self._title.setText(f"\U0001f3a8 {text}")
+        self._title_text = str(text)
+        self._fit_header()
 
     def set_color(self, color):
         """Show *color* without emitting (used when opening / syncing)."""
@@ -867,6 +954,8 @@ class ColorPickerPopup(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._update_click_away()
+        self._fit_header()                          # (the font is the screen's by now)
+        QTimer.singleShot(0, self._fold_as_kept)   # (after whoever shows it has pinned it or not)
 
     def hideEvent(self, event):
         super().hideEvent(event)
@@ -877,6 +966,8 @@ class ColorPickerPopup(QWidget):
     def _sync_readout(self):
         self._preview.setStyleSheet(
             f"background: {self._color.name()}; border: 1px solid #55595e;")
+        self._fold_chip.setStyleSheet(
+            f"background: {self._color.name()}; border: 1px solid #55595e; border-radius: 2px;")
         if self._hex.text().lower() != self._color.name().lower():
             self._hex.setText(self._color.name())
 

@@ -149,7 +149,7 @@ class _BusyLine(QWidget):
     it got. Not in the bar's layout - it lies over its bottom edge."""
 
     HEIGHT = 3
-    FILL = QColor(240, 160, 48)             # the app's amber: it has to be seen
+    FILL = QColor(look.highlight())         # the icons' colour (was amber: it shouted)
 
     def __init__(self, bar):
         super().__init__(bar)
@@ -301,7 +301,7 @@ class _ProgressCard(QWidget):
     (repaint), never left to an event loop that does not come."""
 
     W, H = 340, 92
-    FILL = QColor(240, 160, 48)             # the app's amber, as the busy line
+    FILL = QColor(look.highlight())         # the icons' colour, as the busy line
 
     def __init__(self, viewer):
         super().__init__(viewer, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)

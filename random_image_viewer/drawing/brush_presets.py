@@ -157,6 +157,12 @@ STARTERS = [
     # tips (nothing picked up from the paint under it: it has dried)
     _starter("Dry oil", brushes.OIL, 60, 165, note="Thin, dry oil dragged over the canvas: broken, translucent",
              oil_dry=70, oil_wet=0, oil_streaks=55, oil_load=75, body=30, heap=0, comb=20),
+    _starter("Loaded dry oil", brushes.OIL, 80, 240,
+             note="Several colours on one brush, dragged dry: a core of your colour with a deeper and a lighter one at "
+                  "its edges (or your own: Colours on the brush), broken where the brush runs out",
+             oil_dry=38, oil_wet=20, oil_streaks=70, oil_load=70, body=110, heap=30, comb=45,
+             multi_on=True, multi_layout='core', multi_share=45, multi_soft=30, multi_vary=40,
+             jitter_per_stamp=False, hue_jitter=2, sat_jitter=6, val_jitter=8),
     _starter("Dry acrylic", brushes.FLAT, 60, 185, note="A flat brush of fast-drying acrylic: crisp-sided, scumbled",
              flat_dry=65, flat_streaks=45, flat_wet=0, body=30, heap=0, comb=20),
     _starter("Oil sketch", brushes.OIL, 42, 120, note="Paint thinned to a stain for laying a picture in: thin, streaky, runs out",

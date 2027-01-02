@@ -186,12 +186,26 @@ class MarksPaintMixin:
             erasing = layer is self.active_layer and self.current_erase_stroke
             rubbing = (self._live_rub_image(painter.device()) if on_screen
                        and layer is self.active_layer else None)
+            # 💾 for a file (or a small picture of the canvas): the layer's own image -
+            # the painting as it stands - brought to that size, when the file is no finer
+            # than it. Every stroke laid again for it took 20-84 s with a few hundred.
+            kept = (self._file_layer_from_canvas(layer, painter, view)
+                    if not on_screen and not erasing else None)
+            height = None
             if not on_screen and layer.is_plain() and not erasing and not self._tooth_on():
-                self._paint_layer_marks(painter, self._ordered_marks(layer), *view)
+                if kept is not None:
+                    painter.save()
+                    painter.resetTransform()
+                    painter.drawImage(0, 0, kept[0])
+                    painter.restore()
+                else:
+                    self._paint_layer_marks(painter, self._ordered_marks(layer), *view)
                 continue
             device = painter.device()
             if on_screen:
                 image = self._layer_image(layer, device, view)
+            elif kept is not None:
+                image, height = kept
             else:
                 image = QImage(device.width(), device.height(), self._stack_format(device))
                 image.fill(Qt.transparent)
@@ -225,7 +239,7 @@ class MarksPaintMixin:
                 # ⛰ 💾 lit from the paint's thickness laid again at the file's
                 # size, as on screen - lit from its colours instead (the old
                 # way), every stepped edge of the paint became a lit ridge
-                image = self._impasto_export(layer, image, view, painter.worldTransform())
+                image = self._impasto_export(layer, image, view, painter.worldTransform(), height=height)
             elif layer.impasto and not erasing and rubbing is None:
                 # ⛰ Lit as relief (cached; erasing shows it flat until done).
                 image = self._impasto_layer(layer, image, view, painter.worldTransform())
@@ -242,6 +256,79 @@ class MarksPaintMixin:
                 painter.setCompositionMode(BLEND_MODES[layer.blend])
             painter.drawImage(0, 0, image)
             painter.restore()
+
+    _FILE_FROM_CANVAS_UP = 1.1      # a file up to this much finer than the layer's image is made of it
+
+    def _file_layer_from_canvas(self, layer, painter, view):
+        """💾 *layer* for a file, from its own image (_layer_canvas) instead of
+        its strokes laid again: (its image the device's size, its thickness map
+        for _impasto_export or None) - or None: the file is finer than the
+        image, the image does not hold just the layer's marks, the paper is
+        to be left out. What is saved is then what was painted, pixel for
+        pixel brought to the file's size - and made in a moment."""
+        try:
+            if self._sel_hidden or (layer.fill is not None and self._export_no_paper):
+                return None
+            marks = list(self._ordered_marks(layer))
+            paint = [(kind, m) for kind, m in marks if not self._is_guide(kind, m)]
+            guides = [(kind, m) for kind, m in marks if self._is_guide(kind, m)]
+            if not paint:
+                return None
+            kept = layer.raster if (layer.raster or {}).get('canvas') else None
+            if kept is None and not getattr(layer, 'card_ahead', None):
+                return None                 # (no image of its own yet: not made for this)
+            canvas, rect, k = self._layer_canvas(layer, paint)
+            world = painter.worldTransform()
+            device = painter.device()
+            w, h = device.width(), device.height()
+            to_picture = QTransform()
+            to_picture.translate(rect.x(), rect.y())
+            to_picture.scale(1.0 / k, 1.0 / k)
+            tf = to_picture * self._layer_view_transform(view) * world
+            if (abs(tf.m12()) > 1e-6 or abs(tf.m21()) > 1e-6 or tf.m11() <= 0 or tf.m22() <= 0
+                    or max(tf.m11(), tf.m22()) > self._FILE_FROM_CANVAS_UP):
+                return None
+            image = self._image_through(canvas, tf, w, h, self._stack_format(device))
+            if guides:
+                p = QPainter(image)
+                p.setWorldTransform(world)
+                self._paint_layer_marks(p, guides, *view)
+                p.end()
+            height = None
+            if layer.impasto and self._exporting:
+                hm = getattr(layer, 'height_map', None)
+                if (hm is None or hm.get('count') != len(paint) or hm.get('key') != (layer.raster or {}).get('key')
+                        or hm.get('canvas') != (canvas.cacheKey() >> 32)):
+                    return None
+                share = 1.0 if w * h <= self._EXPORT_HEIGHT_FULL else 0.5
+                hs = self._HEIGHT_SCALE
+                htf = QTransform.fromScale(1.0 / hs, 1.0 / hs) * tf * QTransform.fromScale(share, share)
+                height = self._image_through(hm['image'], htf, max(1, math.ceil(w * share)),
+                                             max(1, math.ceil(h * share)), QImage.Format_RGBA64_Premultiplied)
+            return image, height
+        except Exception as e:
+            print(f"\U0001F4BE a layer for a file not taken from its image (laid again): {e!r}")
+            return None
+
+    @staticmethod
+    def _image_through(source, tf, w, h, fmt):
+        """*source* through *tf* (a scale and a move) as a *w* x *h* image of
+        *fmt*, on transparent. Made much smaller it is averaged down first
+        (a painter's own filter takes four pixels: it would sparkle)."""
+        out = QImage(w, h, fmt)
+        out.fill(Qt.transparent)
+        sx, sy = tf.m11(), tf.m22()
+        p = QPainter(out)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        if min(sx, sy) < 0.75:
+            small = source.scaled(max(1, round(source.width() * sx)), max(1, round(source.height() * sy)),
+                                  Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            p.drawImage(QRectF(tf.dx(), tf.dy(), source.width() * sx, source.height() * sy), small)
+        else:
+            p.setTransform(tf)
+            p.drawImage(0, 0, source)
+        p.end()
+        return out
 
     def _layer_image(self, layer, device, view, raw=False):
         """*layer* as a transparent image for this view: its picture-sized

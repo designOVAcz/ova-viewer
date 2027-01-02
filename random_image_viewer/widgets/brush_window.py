@@ -20,20 +20,22 @@ from random_image_viewer.widgets.title_drag import on_title_row
 from random_image_viewer.widgets.fold_section import Section
 
 SWATCH = 40
-SHAPE_SWATCH = 64       # a brush's shape (the tip it is shaped by): big enough to read
+SHAPE_SWATCH = 58       # a brush's shape (the tip it is shaped by): big enough to read,
+                        # and three of them across the panel (at 64 only two fitted)
 
 # The panel's folding sections: key, title, open at first. What is used all
 # the time (mode, size, opacity, the mode's own sliders) stays above them.
 SECTIONS = (('presets', "Presets", True), ('tip', "Tip", True), ('thick', "Thick paint (impasto)", False),
             ('stamps', "Stamps", False), ('stroke', "Stroke", True),
-            ('jitter', "Colour jitter", False), ('dirty', "Dirty brush", False), ('marks', "Lines && shapes", False))
+            ('multi', "Colours on the brush", False), ('jitter', "Colour jitter", False), ('dirty', "Dirty brush", False), ('marks', "Lines && shapes", False))
 # ... and where each slider row goes (the mode's own: above them, None)
 _SLIDER_SECTION = {'smoothing': 'stroke', 'pressure_curve': 'stroke',
                    'spacing': 'stamps', 'angle': 'stamps', 'angle_jitter': 'stamps',
                    'scatter': 'stamps', 'size_jitter': 'stamps',
                    'body': 'thick', 'move': 'thick', 'heap': 'thick', 'comb': 'thick',
                    'hue_jitter': 'jitter', 'sat_jitter': 'jitter', 'val_jitter': 'jitter',
-                   'jitter_settle': 'jitter', 'dirty': 'dirty', 'dirty_length': 'dirty'}
+                   'jitter_settle': 'jitter', 'dirty': 'dirty', 'dirty_length': 'dirty',
+                   'multi_share': 'multi', 'multi_soft': 'multi', 'multi_vary': 'multi'}
 _TIP_PREFIXES = ('water_', 'soft_', 'spray_', 'hair_', 'rake_', 'charcoal_', 'oil_', 'pencil_', 'ink_', 'flat_')
 _MODE_PREFIXES = ('smear_', 'push_', 'noise_', 'distort_', 'fan_', 'sharpen_')
 
@@ -266,6 +268,16 @@ class BrushWindow(QWidget):
          "first strokes of a colour, then less - down to about a third of it, never to none. "
          "A new colour or brush brings it back. Higher: it fades sooner. 0 % (as it comes): "
          "it never fades"),
+        ('multi_share', 'Share', (5, 95), '%',
+         "Colours on the brush: how much of the brush's width is your own colour - the others "
+         "share the rest"),
+        ('multi_soft', 'Soften', (0, 100), '%',
+         "Colours on the brush: how far the colours have run into each other where they meet "
+         "on the hairs (mixed like paint). 0 %: side by side with a hard border"),
+        ('multi_vary', 'Vary', (0, 100), '%',
+         "Colours on the brush: every stroke is dipped a little differently - the colours' "
+         "shares shift, and (side by side) the brush is sometimes turned over. 0 %: every "
+         "stroke loaded the same"),
         ('dirty', 'Dirty', (0, 100), '%',
          "Dirty brush: the brush is not washed between colours. A stroke starts with this much "
          "of what was on the brush before mixed into your colour, and comes clean as it paints. "
@@ -366,8 +378,9 @@ class BrushWindow(QWidget):
         self._pin_box.hide()
         self._pins = {}             # key -> (row widget, slider, value label)
         top.addWidget(self._pin_box)
-        # 🖌 Presets, first: a brush by its name - what most painting starts with
-        top.addWidget(self._sections['presets'])
+        # 🖌 Presets: a brush by its name. (2027-01-02, the user: under the mode, size, opacity
+        # and blend rows, before Tip - those four are the ones in hand all the time. It is
+        # added with the other parts below, first of them.)
         rows = self._sections['presets'].rows
         self._presets = QListWidget()
         self._presets.setViewMode(QListView.ListMode)
@@ -399,14 +412,12 @@ class BrushWindow(QWidget):
         rows.addLayout(row)
 
         # ⛰ Thick paint: what its four sliders are, in sight
-        about = QLabel("On a layer with Impasto on (Layers: Thick oil).\n"
-                       "Body: how thick the paint is laid.\n"
-                       "Move: how much paint the brush pushes along.\n"
-                       "Heap: the blob left where it lifts.\n"
-                       "Furrows: the grooves its hairs comb.")
-        about.setWordWrap(True)
-        about.setStyleSheet("color: #8a9096; font-size: 11px;")
-        self._sections['thick'].rows.addWidget(about)
+        # (2027-01-02: under the pointer, on the part's header - as lines of text it took room)
+        self._sections['thick'].set_help("On a layer with Impasto on (Layers: Thick oil).\n"
+                                         "Body: how thick the paint is laid.\n"
+                                         "Move: how much paint the brush pushes along.\n"
+                                         "Heap: the blob left where it lifts.\n"
+                                         "Furrows: the grooves its hairs comb.")
 
         mode_row = QHBoxLayout()
         mode_row.setContentsMargins(0, 0, 0, 0)
@@ -752,6 +763,48 @@ class BrushWindow(QWidget):
         inner.addWidget(self._jitter_on)
         inner.addWidget(self._jitter_mode)
 
+        # 🎨 colours on the brush: on / off, the colours as chips, how they lie
+        multi = self._sections['multi'].rows
+        self._multi_on = QCheckBox("Several colours on the brush")
+        self._multi_on.setToolTip(
+            "The brush carries more than one colour, side by side across its hairs, and lays "
+            "them as streaks along the stroke - a yellow stroke with green edges, in one go. "
+            "Your colour and the ones added below; none added: a deeper and a lighter "
+            "neighbour of your colour. Painting brushes with hairs or a tip (not the plain pen). "
+            "With Wet hairs the colours also take up the paint they cross")
+        self._multi_on.toggled.connect(lambda on: self._emit('multi_on', on))
+        multi.insertWidget(0, self._multi_on)
+        chips = QHBoxLayout()
+        chips.setContentsMargins(0, 0, 0, 0)
+        chips.setSpacing(4)
+        self._multi_chips = []
+        for i in range(4):
+            chip = QToolButton()
+            chip.setFixedSize(26, 22)
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.clicked.connect(lambda _=False, n=i: self._multi_remove(n))
+            chips.addWidget(chip)
+            self._multi_chips.append(chip)
+        self._multi_add = QPushButton("+ Add")
+        self._multi_add.setToolTip(
+            "Puts the colour you paint with now onto the brush, to stay there. Then pick another "
+            "colour to paint with: the stroke carries both (up to four beside your own)")
+        self._multi_add.clicked.connect(lambda: self._emit('multi_add', True))
+        chips.addWidget(self._multi_add, 1)
+        multi.insertLayout(1, chips)
+        self._multi_colors = []
+        self._multi_layout = QComboBox()
+        self._multi_layout.addItem("Yours in the middle", 'core')
+        self._multi_layout.addItem("Side by side", 'side')
+        self._multi_layout.addItem("Mixed among the hairs", 'mixed')
+        self._multi_layout.setToolTip(
+            "How the colours lie across the brush. In the middle: a core of your colour, edged "
+            "by the others. Side by side: one half one colour, the next the other, in the order "
+            "added. Mixed: dealt among the hairs in small runs - fine streaks of all of them")
+        self._multi_layout.currentIndexChanged.connect(
+            lambda i: self._emit('multi_layout', self._multi_layout.itemData(i)))
+        multi.insertWidget(2, self._multi_layout)
+
         self._dirty_from = QComboBox()
         self._dirty_from.addItem("Dirty with: the colour before", 'colour')
         self._dirty_from.addItem("Dirty with: the paint it touches", 'canvas')
@@ -918,8 +971,7 @@ class BrushWindow(QWidget):
                                  self._size_pressure, self._opacity_pressure]
 
         for key, _title, _open in SECTIONS:
-            if key != 'presets':            # (that one is at the very top)
-                top.addWidget(self._sections[key])
+            top.addWidget(self._sections[key])
         top.addStretch(1)
         for slider in body.findChildren(QSlider):
             slider.installEventFilter(self)     # (the wheel scrolls the panel when it scrolls)
@@ -1087,6 +1139,9 @@ class BrushWindow(QWidget):
         self._jitter_marks.setChecked(bool(settings.get('jitter_marks', False)))
         self._dirty_from.setCurrentIndex(max(0, self._dirty_from.findData(settings.get('dirty_from', 'colour'))))
         self._jitter_on.setChecked(bool(settings.get('jitter_on', True)))
+        self._multi_on.setChecked(bool(settings.get('multi_on', False)))
+        self._multi_layout.setCurrentIndex(max(0, self._multi_layout.findData(settings.get('multi_layout', 'core'))))
+        self._show_multi_chips(settings.get('multi_colors') or [])
         self._lines_paint.setChecked(bool(settings.get('lines_paint', True)))
         self._gradient_kind.setCurrentIndex(max(0, self._gradient_kind.findData(settings.get('gradient', 'linear'))))
         to = settings.get('gradient_to') or ''
@@ -1342,6 +1397,9 @@ class BrushWindow(QWidget):
         if amounts and not s.get('jitter_on', True):
             amounts = f"off ({amounts} kept)"
         self._sections['jitter'].set_note(amounts or "off")
+        loaded = len(s.get('multi_colors') or [])
+        self._sections['multi'].set_note(
+            (f"{loaded + 1} colours" if loaded else "its neighbours") if s.get('multi_on') else "off")
         dirty = int(s.get('dirty', 0) or 0)
         self._sections['dirty'].set_note(
             f"{dirty}% · {'canvas' if s.get('dirty_from') == 'canvas' else 'colour before'}" if dirty else "off")
@@ -1493,6 +1551,31 @@ class BrushWindow(QWidget):
     def _emit(self, key, value):
         if not self._quiet:
             self.setting_changed.emit(key, value)
+
+    # 🎨 colours on the brush: the chips
+    def _show_multi_chips(self, colours):
+        self._multi_colors = [str(c) for c in colours][:len(self._multi_chips)]
+        for i, chip in enumerate(self._multi_chips):
+            if i < len(self._multi_colors):
+                chip.setStyleSheet(f"QToolButton {{ background: {self._multi_colors[i]}; border: 1px solid #6a6d70;"
+                                   " border-radius: 3px; } QToolButton:hover { border: 2px solid #e06060; }")
+                chip.setToolTip(f"On the brush: {self._multi_colors[i]}. Click to take it off")
+                chip.setEnabled(True)
+            else:
+                chip.setStyleSheet("QToolButton { background: transparent; border: 1px dashed #55585c;"
+                                   " border-radius: 3px; }")
+                chip.setToolTip("Empty: + adds the colour in hand")
+                chip.setEnabled(False)
+        self._multi_add.setEnabled(len(self._multi_colors) < len(self._multi_chips))
+
+    def _multi_remove(self, index):
+        if index < len(self._multi_colors):
+            left = self._multi_colors[:index] + self._multi_colors[index + 1:]
+            self._show_multi_chips(left)
+            if getattr(self, '_settings', None) is not None:
+                self._settings['multi_colors'] = list(left)
+            self._show_notes()
+            self._emit('multi_colors', list(left))
 
     # 🌈 the gradient's second colour
     def _paint_gradient_swatch(self):

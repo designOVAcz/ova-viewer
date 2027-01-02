@@ -123,9 +123,12 @@ def body(v, pump, r, home):
                 app.processEvents()
                 pr.disable(); pts.append((time.perf_counter() - t) * 1000)
                 gpu_all = gpu_all and bool(v.__dict__.get('_gpu_display'))
-            t = time.perf_counter(); pr.enable()
+            v._card_ahead_why = 'not asked'
+            pu = cProfile.Profile()
+            t = time.perf_counter(); pr.enable(); pr.disable(); pu.enable()
             (v.end_free_draw_stroke() if tool == 'brush' else v.end_fill() if tool == 'fill' else v.add_free_line_point(x1, y + 0.05 * uh)); app.processEvents()
-            pr.disable(); up = (time.perf_counter() - t) * 1000
+            pu.disable(); up = (time.perf_counter() - t) * 1000
+            card = v.__dict__.get('_card_ahead_why')        # (None: the stroke stayed on the card)
             pump(0.5)
             if rep == 1:
                 pts.sort()
@@ -133,6 +136,18 @@ def body(v, pump, r, home):
                 res = {'gpu': gpu_all and bool(v.__dict__.get('_gpu_display')), 'down': round(down, 1),
                        'pt': round(pts[len(pts) // 2], 2), 'pt95': round(pts[int(len(pts) * .95)], 1), 'up': round(up, 1)}
                 cpu = ms(st, WATCH)
+                up_cpu = ms(pstats.Stats(pu), WATCH)
+                for k_, t_ in up_cpu.items():       # (the whole stroke's: the pen-up's added)
+                    cpu[k_] = round(cpu.get(k_, 0.0) + t_, 1)
+                if up_cpu:
+                    res['up_cpu'] = up_cpu
+                if os.environ.get('OVA_AUDIT_UP'):
+                    import io as _io
+                    buf = _io.StringIO()
+                    pstats.Stats(pu, stream=buf).sort_stats('cumulative').print_stats(45)
+                    print('PEN-UP', name); print(buf.getvalue())
+                if tool == 'brush' and card is not None:
+                    res['not_on_card'] = card
         t = time.perf_counter(); v.undo_last_line(); app.processEvents(); res['undo'] = round((time.perf_counter() - t) * 1000, 1)
         pump(0.3)
         if hasattr(v, 'redo_last_line'):

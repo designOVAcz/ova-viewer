@@ -40,22 +40,45 @@ MAX_SIDE = 1024         # cells: past it the stroke is too long for its grid - n
 # Furrows: the hairs comb grooves along the stroke. The field also keeps, per
 # cell, how far across the brush the place lay when the brush last passed it
 # (in brush widths, signed: lines of the same value run along the stroke), and
-# the thickness is cut by a fixed wave of that - the same hairs in every
-# stroke, as one brush has. A wave finer than a few of the map's texels fades
-# out (a small brush, a far zoom: it would only shimmer).
+# the thickness is cut by a few waves of that. Each stroke has its own hairs
+# (hairs(): where each wave's ridges lie and how strong it is, drawn from the
+# place the stroke began) - with one fixed set every stroke of every tip had
+# the same two or three hills across it, and a painting read as one stamp
+# repeated. A wave finer than a few of the map's texels fades out (a small
+# brush, a far zoom: it would only shimmer).
 ACROSS_SPAN = 1.5       # the field's 8 bits hold -0.75 .. 0.75 brush widths
 BASE = 0.5              # brush widths back the way the brush goes is measured over (a hand's
                         # small turns from one step to the next made the furrows wave)
-FURROW_WAVES = ((3.1, 1.3, 0.44), (5.3, 4.0, 0.34), (8.3, 0.7, 0.22))   # (waves a brush width, phase, share)
+FURROW_FREQS = (2.3, 4.1, 6.7, 9.7)          # waves a brush width
+FURROW_SHARES = (0.30, 0.30, 0.24, 0.16)    # ... each one's share of the depth, before a stroke's own
+FURROW_SPREAD = 0.75                        # how far a stroke's shares stray from those (a log-normal's sigma)
+HAIRS = ((1.3, 4.0, 0.7, 2.6), FURROW_SHARES)   # a stroke with none of its own: (phases, shares)
+
+
+def hairs(x, y, size):
+    """The hairs of the stroke that began at *x*, *y* with a brush *size* wide:
+    (the four waves' phases, their shares - which sum to 1). The same for the
+    same stroke, drawn or laid again from memory."""
+    import random
+    import zlib
+    seed = zlib.crc32(("%.2f,%.2f,%.2f" % (float(x), float(y), float(size))).encode('ascii'))
+    rng = random.Random(seed)
+    phases = tuple(rng.uniform(0.0, 2.0 * math.pi) for _ in FURROW_FREQS)
+    shares = [s * math.exp(rng.gauss(0.0, FURROW_SPREAD)) for s in FURROW_SHARES]
+    total = sum(shares)
+    return phases, tuple(s / total for s in shares)
+
 
 FURROW_GLSL = """
         // paint_amount.furrow: 0 (a ridge) .. 1 (the bottom of a groove); v: brush
         // widths across the stroke, w: the brush's width in this map's texels
+        uniform vec4 combPh;            // this stroke's hairs (paint_amount.hairs): the waves' phases
+        uniform vec4 combSh;            // ... and their shares
         float furrow(float v, float w) {
             float f = 0.0;
 """ + "".join(
-    "            f += %.2f * (0.5 + 0.5 * smoothstep(3.0, 6.0, w / %.1f) * sin(%.5f * v + %.1f));\n"
-    % (share, waves, 2.0 * math.pi * waves, phase) for waves, phase, share in FURROW_WAVES) + """            return f;
+    "            f += combSh[%d] * (0.5 + 0.5 * smoothstep(3.0, 6.0, w / %.1f) * sin(%.5f * v + combPh[%d]));\n"
+    % (i, waves, 2.0 * math.pi * waves, i) for i, waves in enumerate(FURROW_FREQS)) + """            return f;
         }
 """
 
@@ -86,9 +109,10 @@ FURROW_AT_GLSL = """
 """ % (ACROSS_SPAN, float(CELLS))
 
 
-def furrow_at(a8, n8, cx, cy, w):
+def furrow_at(a8, n8, cx, cy, w, own=None):
     """FURROW_AT_GLSL's, for arrays: *a8*, *n8* a field's across and lean,
-    *cx*, *cy* places in its cells (a cell's middle at .5), *w* as furrow's."""
+    *cx*, *cy* places in its cells (a cell's middle at .5), *w* as furrow's,
+    *own* the stroke's hairs (a field's last)."""
     h, wd = a8.shape
     px, py = cx - 0.5, cy - 0.5
     i0, j0 = np.floor(px), np.floor(py)
@@ -101,15 +125,16 @@ def furrow_at(a8, n8, cx, cy, w):
             a = (a8[jj, ii].astype(np.float32) * (1.0 / 255.0) - 0.5) * ACROSS_SPAN
             ang = n8[jj, ii].astype(np.float32) * (2.0 * math.pi / 256.0)
             v = a + ((fx - di) * np.cos(ang) + (fy - dj) * np.sin(ang)) / CELLS
-            out += (fx if di else 1.0 - fx) * (fy if dj else 1.0 - fy) * furrow(v, w)
+            out += (fx if di else 1.0 - fx) * (fy if dj else 1.0 - fy) * furrow(v, w, own)
     return out
 
 
-def furrow(v, w):
+def furrow(v, w, own=None):
     """FURROW_GLSL's, for arrays: *v* brush widths across the stroke, *w* the
-    brush's width in the map's px."""
+    brush's width in the map's px, *own* the stroke's hairs (None: HAIRS)."""
     f = np.zeros_like(v, dtype=np.float32)
-    for waves, phase, share in FURROW_WAVES:
+    phases, shares = own or HAIRS
+    for waves, phase, share in zip(FURROW_FREQS, phases, shares):
         fade = min(1.0, max(0.0, (w / waves - 3.0) / 3.0))
         fade = fade * fade * (3.0 - 2.0 * fade)
         # (a wave too fine to show still takes its share of the paint: its middle)
@@ -276,8 +301,9 @@ class Amount:
         8 bits of how far across the stroke each cell lies (128 = its middle,
         ACROSS_SPAN brush widths over the 8 bits), the brush's width in
         picture px, *comb*, and the grid as 8 bits of which way "across" is
-        in each cell (a whole turn over the 256; see furrow_at) - and then
-        never None for a stroke with cells."""
+        in each cell (a whole turn over the 256; see furrow_at), and the
+        stroke's own hairs (hairs()) - and then never None for a stroke with
+        cells."""
         if self.count is None or cv2 is None:
             return None
         comb = max(0.0, min(1.0, float(comb)))
@@ -310,7 +336,8 @@ class Amount:
         if comb > 0.0:
             a8 = np.clip(np.rint((0.5 + self.across / ACROSS_SPAN) * 255.0), 0, 255).astype(np.uint8)
             n8 = (np.rint(self.lean * (256.0 / (2.0 * math.pi))).astype(np.int32) % 256).astype(np.uint8)
-            out += (a8, self.size, comb, n8)
+            own = hairs(*self.first) if self.first is not None else HAIRS
+            out += (a8, self.size, comb, n8, own)
         return out
 
 

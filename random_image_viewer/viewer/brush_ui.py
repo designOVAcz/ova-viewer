@@ -836,6 +836,22 @@ class BrushMixin:
         if key == 'dirty_wash':         # (the panel's button: nothing to keep)
             self.wash_brush()
             return
+        if key == 'multi_add':          # 🎨 (the panel's +: the colour in hand onto the brush)
+            cols = [c for c in (self.brush_settings.get('multi_colors') or []) if c]
+            name = QColor(self.line_color).name()
+            if name in cols:
+                self.status.showMessage("That colour is on the brush already", 3000)
+                return
+            if len(cols) >= brushes.MULTI_MAX:
+                self.status.showMessage(f"The brush carries {brushes.MULTI_MAX} colours beside its own: "
+                                        "click one to take it off first", 4000)
+                return
+            self.brush_settings['multi_colors'] = cols + [name]
+            self.brush_settings['multi_on'] = True
+            self._save_brush_settings()
+            self._refresh_brush_window()
+            self.status.showMessage("On the brush. Now pick the colour to paint with: it goes beside it", 4000)
+            return
         settings = self.brush_settings
         if key in ('mode', 'noise_kind', 'noise_size', 'noise_color'):
             # 🌫 (Noise's grain made once the setting rests - not for every step of a slider)

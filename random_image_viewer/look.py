@@ -35,6 +35,9 @@ _current = None
 
 
 def _read():
+    # (2027-01-02, the user: "just keep one for now ... default grey" - Glass and
+    # Classic are still here, but no longer offered; whatever was saved, grey it is)
+    return GRAPHITE
     try:
         from PySide6 import QtCore
         value = str(QtCore.QSettings("OvaViewer", "RandomImageViewer").value("ui_look", GRAPHITE))
@@ -94,6 +97,64 @@ def save(look):
 _CARD = (('#2b2d30', 'rgba(22, 23, 28, 226)'),
          ('1px solid #4a4d50', '1px solid rgba(255, 255, 255, 34)'),
          ('border-radius: 8px', 'border-radius: 16px'))
+# Grey: the same card, 80 % there - the picture shows through the panels
+PANEL_ALPHA = 204
+_CARD_GREY = (('#2b2d30', 'rgba(43, 45, 48, %d)' % PANEL_ALPHA),)
+# ... and what is set into the card (a list, a select box, a number box): a darker
+# well, see-through as well - solid, they were black slabs in a glass panel
+WELL = 'rgba(12, 13, 15, 105)'
+_WELLS = ('#1f2123', '#232528', '#1e1f22', '#34363a')
+# (what stands on the card and would paint the app's ground colour over it)
+_CLEAR = (" .QWidget, QLabel, QCheckBox, QRadioButton, QScrollArea, QScrollArea > QWidget > QWidget"
+          " { background: transparent; }"
+          " QComboBox { background: %s; border: 1px solid rgba(255, 255, 255, 30); border-radius: 4px;"
+          " padding: 2px 6px; }"
+          " QComboBox:hover { border-color: rgba(255, 255, 255, 80); }"
+          " QSpinBox { background: %s; }" % (WELL, WELL))
+
+
+def panel_css(radius):
+    """The tool panels set into the window (DRAW, FILE / NAV ...). Solid here: they are
+    made see-through as whole windows (see_through) - over the GPU canvas a panel is a
+    native window, and an rgba() background there shows the window's own stale picture
+    under it, not the canvas."""
+    return ("#FloatingPanel {"
+            "  background-color: #1B1C21;"
+            "  border: 1px solid #3A3D45;"
+            f"  border-radius: {radius}px;"
+            "}")
+
+
+def see_through(widget, alpha=None):
+    """*widget* (a child of the window, made a native window here) as a whole
+    *alpha* / 255 there: Windows lays it over what is under it - the GPU canvas
+    too (a layered child window, Windows 8 on). True when it was done."""
+    import sys
+    if sys.platform != 'win32' or not is_graphite():
+        return False
+    try:
+        import ctypes
+        from PySide6.QtCore import Qt
+        widget.setAttribute(Qt.WA_NativeWindow, True)
+        hwnd = int(widget.winId())
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        get = user32.GetWindowLongPtrW
+        put = user32.SetWindowLongPtrW
+        get.restype = put.restype = ctypes.c_ssize_t
+        get.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        put.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+        user32.SetLayeredWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_ubyte, ctypes.c_uint32]
+        style = get(hwnd, -20)                                  # GWL_EXSTYLE
+        if not style & 0x80000:
+            put(hwnd, -20, style | 0x80000)                     # WS_EX_LAYERED
+        a = PANEL_ALPHA if alpha is None else int(alpha)
+        done = bool(user32.SetLayeredWindowAttributes(hwnd, 0, a, 2))      # LWA_ALPHA
+        if not done:
+            print(f"Panels not see-through: Windows refused (error {ctypes.get_last_error()})")
+        return done
+    except Exception as e:
+        print(f"Panels not see-through: {e}")
+        return False
 
 
 def _make_filter(app):
@@ -111,16 +172,23 @@ def _make_filter(app):
                     css = card.styleSheet()
                     if _CARD[0][0] not in css:
                         continue
-                    for old, new in _CARD:
+                    for old, new in (_CARD if is_glass() else _CARD_GREY):
                         css = css.replace(old, new)
                     # the bare row holders inside would paint the app's ground colour over the glass
-                    card.setStyleSheet(css + " .QWidget { background: transparent; }")
+                    card.setStyleSheet(css + (" .QWidget { background: transparent; }" if is_glass() else _CLEAR))
+                    if not is_glass():
+                        for well in card.findChildren(QWidget):
+                            own = well.styleSheet()
+                            if own and any(c in own for c in _WELLS):
+                                for c in _WELLS:
+                                    own = own.replace(c, WELL)
+                                well.setStyleSheet(own)
             return False
     return GlassCards(app)
 
 
 def install(app):
     """Call once, after the QApplication exists."""
-    if is_glass():
+    if is_graphite():
         app._glass_cards = _make_filter(app)
         app.installEventFilter(app._glass_cards)

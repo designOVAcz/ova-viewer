@@ -54,6 +54,10 @@ def run(tag, body):
         # every question answered No, every file dialog cancelled
         from PySide6.QtWidgets import QFileDialog, QMessageBox
         v._project_may_close = lambda *a, **k: True
+        # (the floating panels hide when the app is not the one in front - and a test's app
+        # is not, while someone works in another window or another check runs beside it:
+        # check_panels and check_welcome failed then, "the panel is up: false")
+        v._hide_panels_if_away = lambda: None
         QMessageBox.exec = lambda *a, **k: int(QMessageBox.No)
         QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.No)
         for name in ('warning', 'information', 'critical'):
@@ -71,7 +75,10 @@ def run(tag, body):
                 QEvent.TabletRelease, QEvent.TabletEnterProximity, QEvent.TabletLeaveProximity,
                 QEvent.KeyPress, QEvent.KeyRelease, QEvent.TouchBegin, QEvent.TouchUpdate,
                 QEvent.TouchEnd, QEvent.HoverMove, QEvent.HoverEnter, QEvent.HoverLeave,
-                QEvent.NativeGesture, QEvent.ContextMenu}
+                QEvent.NativeGesture, QEvent.ContextMenu,
+                # (the real pointer crossing a test's window: a Leave took the eyedropper's
+                # swatch away under check_reference, two runs in three while someone worked)
+                QEvent.Enter, QEvent.Leave}
 
         class NoHands(QObject):
             def eventFilter(self, obj, event):

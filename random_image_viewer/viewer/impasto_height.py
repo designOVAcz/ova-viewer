@@ -121,6 +121,7 @@ class ImpastoHeightMixin:
             rgb = np.ascontiguousarray(np.dstack([u8, field[5], field[8]]))
             spec['image'] = QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888).copy()
             spec['comb'], spec['size'] = float(field[7]), float(field[6])
+            spec['hairs'] = field[9] if len(field) > 9 else None
         else:
             u8 = np.ascontiguousarray(u8)
             spec['image'] = QImage(u8.data, w, h, w, QImage.Format_Grayscale8).copy()
@@ -164,7 +165,8 @@ class ImpastoHeightMixin:
                 cx = (inv.m11() * X + inv.m21() * Y + inv.dx() - ox) / cell
                 cy = (inv.m12() * X + inv.m22() * Y + inv.dy() - oy) / cell
                 width = float(field[6]) * math.sqrt(abs(to_device.determinant()))
-                keep = 1.0 - float(field[7]) * paint_amount.furrow_at(field[5], field[8], cx, cy, width)
+                keep = 1.0 - float(field[7]) * paint_amount.furrow_at(field[5], field[8], cx, cy, width,
+                                                                               field[9] if len(field) > 9 else None)
                 px = np.frombuffer(mask.bits(), np.uint8, count=mask.bytesPerLine() * mh)
                 px = px.reshape(mh, mask.bytesPerLine())[:, :mw * 4].reshape(mh, mw, 4)[y0:y1, x0:x1]
                 px[...] = np.clip(np.rint(px * keep[:, :, None]), 0, 255).astype(np.uint8)
@@ -446,6 +448,21 @@ class ImpastoHeightMixin:
             if pl:
                 self._lay_plough(painter, pl, tview)        # ⛰ the paint it pushed, before its own
             if kind == 'erase' or (kind == 'free_stroke' and getattr(mark, 'erase', False)):
+                rub = self.__dict__.get('_relief_render')
+                if kind == 'free_stroke' and rub is not None and rub[0] is mark:
+                    # 🧽 from the rub's own picture (kept when its colour was taken out:
+                    # _burn_render) - its hairs laid again for this were 100-150 ms
+                    self._relief_render = None
+                    to_screen, image, top_left = rub[1]
+                    inv, ok = to_screen.inverted()
+                    if ok and image is not None and not image.isNull():
+                        painter.save()
+                        painter.setCompositionMode(QPainter.CompositionMode_DestinationOut)
+                        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                        painter.setTransform(QTransform.fromTranslate(top_left.x(), top_left.y()) * inv * tview, True)
+                        painter.drawImage(0, 0, image)
+                        painter.restore()
+                        continue
                 self._paint_layer_marks(painter, [(kind, mark)], *view)      # takes thickness away too
                 continue
             flowed = getattr(mark, 'flow', None) if kind == 'free_stroke' else None
@@ -678,13 +695,27 @@ class ImpastoHeightMixin:
             if self._height_undo(layer, marks, key, canvas):
                 return                      # undo: its patches put back
         box = None
+        from_card = None
         if (hm is not None and hm['key'] == key and hm['canvas'] == serial
                 and hm['image'].size() == want and hm['count'] <= n
                 and (hm['count'] == 0 or marks[hm['count'] - 1][1] is hm['last'])):
             if hm['count'] == n:
+                if hm.get('packed') is None:
+                    # (💼 a map opened from a project: for the card now. Left without, the
+                    # layer was lit on the CPU - 4 s at the opening of a big painting - and
+                    # no stroke went onto the card ahead of memory until one packed it)
+                    self._pack_height(hm, None)
                 return
             done, img = hm['count'], hm['image']
             box = self._marks_canvas_box(marks[done:], rect, k, img)
+            card = self.__dict__.get('_height_on_card')
+            if isinstance(card, dict) and n - done == card['count'] and hm.get('packed') is not None:
+                # 🎮 these strokes' thickness is on the card already (_card_lay): every
+                # piece of the map it changed there, with what the marks cover
+                for b in card['boxes']:
+                    box = box.united(b)
+                box = box.intersected(img.rect())
+                from_card = (hm['packed'], box)
             # (in the colour image's pixels, for its lighting - the map is smaller)
             up = 1.0 / self._HEIGHT_SCALE
             cbox = QRectF(box.x() * up, box.y() * up, box.width() * up, box.height() * up).toAlignedRect()
@@ -712,7 +743,9 @@ class ImpastoHeightMixin:
             img.fill(Qt.transparent)
             done, dirty, patches, packed = 0, None, [], None
         view = self._canvas_view(rect, k)
-        if not self._redo_height_blit(img, marks, done, key):
+        if from_card is not None and self._height_from_card(img, *from_card):
+            self._relief_render = None      # (the stroke's picture, kept for its relief: not needed)
+        elif not self._redo_height_blit(img, marks, done, key):
             if done == 0 and n:
                 # all laid again (an undo past the pieces kept, a project opened without
                 # its map): what each of the last marks covers, kept as it is laid - the
@@ -742,6 +775,35 @@ class ImpastoHeightMixin:
                             'serial': (hm['serial'] + 1) if hm is not None else 1,
                             'patches': patches, 'packed': packed, 'rect': QRectF(rect), 'k': k}
         self._pack_height(layer.height_map, [box] if (box is not None and not box.isEmpty()) else None)
+
+    def _height_from_card(self, img, packed, box):
+        """🎮 *box* of the thickness map *img* taken from the graphics card: the
+        piece of its packed texture (*packed*'s) as the strokes laid there left
+        it, its two bytes put back as the map's 16 bits - _pack_height the other
+        way round. Memory then holds what the card shows, to the bit, and no
+        stroke's relief is worked out a second time on the CPU (that was most
+        of a pen-up's catching up: 50-60 ms, seconds on a big painting). False
+        when it cannot: laid the old way."""
+        import numpy as np
+        gpu = self.__dict__.get('_gpu_canvas')
+        if gpu is None or box.isEmpty() or not hasattr(gpu, 'read_card'):
+            return False
+        try:
+            got = gpu.read_card(packed, box)
+            if got is None or got.width() != box.width() or got.height() != box.height():
+                return False
+            bw, bh = box.width(), box.height()
+            src = np.frombuffer(got.constBits(), np.uint8, count=got.bytesPerLine() * bh).reshape(
+                bh, got.bytesPerLine())[:, :bw * 4].reshape(bh, bw, 4)
+            value = (src[:, :, 2].astype(np.uint16) << 8) | src[:, :, 1]        # R high, G low
+            w, h = img.width(), img.height()
+            dst = np.frombuffer(img.bits(), np.uint16, count=img.bytesPerLine() * h // 2).reshape(
+                h, img.bytesPerLine() // 2)[:, :w * 4].reshape(h, w, 4)
+            dst[box.y():box.y() + bh, box.x():box.x() + bw, :] = value[:, :, None]
+            return True
+        except Exception as e:
+            print(f"\u26f0 the thickness not taken from the card (laid in memory): {e!r}")
+            return False
 
     def _grown_height(self, hm, marks, rect, k, key, want):
         """The thickness map *hm* moved whole into one of size *want* for the
@@ -866,6 +928,8 @@ class ImpastoHeightMixin:
                 # (ridges from the paint's streaks of colour: off - with Colour jitter every
                 # speck of colour became a ridge, the paint a wormy foil. See impasto.STREAK)
                 'streakK': impasto.STREAK * s['grooves'] / 100.0 * s['depth'] / 100.0 * max(0.3, k),
+                'varyK': impasto.VARY, 'tintK': impasto.TINT * min(1.0, s['depth'] / 60.0),
+                'pic': (0.0, 0.0, 1.0, 1.0),       # (set by the caller: the layer image's place in the picture)
                 'L': (lx, ly, lz), 'Hv': (hx / hn, hy / hn, hz / hn)}
 
     def _weave_cover_spec(self, canvas, rect, k, k_device):

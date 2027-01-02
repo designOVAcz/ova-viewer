@@ -205,13 +205,7 @@ class FloatingPanel(QWidget):
         self.setMouseTracking(True)
         graphite = look.is_graphite()
         if graphite:
-            self.setStyleSheet(
-                "#FloatingPanel {"
-                "  background-color: #1B1C21;"
-                "  border: 1px solid #3A3D45;"
-                f"  border-radius: {self.RADIUS}px;"
-                "}"
-            )
+            self.setStyleSheet(look.panel_css(self.RADIUS))
         else:
             self.setStyleSheet(
                 "#FloatingPanel {"
@@ -523,6 +517,31 @@ class FloatingPanel(QWidget):
         super().resizeEvent(event)
         self._move_followers()          # (folded / unfolded: the one under it moves up / down)
         self._round_off()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._see_through)
+
+    def event(self, event):
+        # (its native window made anew - the GPU canvas coming up, Studio, another
+        # parent: the new one is not see-through yet. The user's DRAW panel stayed solid)
+        if event.type() in (QEvent.WinIdChange, QEvent.ParentChange):
+            QTimer.singleShot(0, self._see_through)
+        return super().event(event)
+
+    def _see_through(self):
+        """(2027-01-02) The picture shows through the panel, as through the tool
+        windows: the whole panel a little see-through (look.see_through) - once per
+        native window (it is made again when the panel is given another parent)."""
+        try:
+            if not self.isVisible() or not look.is_graphite():
+                return
+            self.setAttribute(Qt.WA_NativeWindow, True)
+            hwnd = int(self.winId())
+            if hwnd != self.__dict__.get('_layered_hwnd') and look.see_through(self):
+                self._layered_hwnd = hwnd
+        except RuntimeError:
+            pass
 
     def _round_off(self):
         """(new look) Over the GPU canvas a panel is a native window - a

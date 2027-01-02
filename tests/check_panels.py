@@ -88,10 +88,16 @@ def body(v, pump, r, home):
     v.brush_texture_btn.setChecked(True); pump(0.8)
     brush = v._brush_window
     colour = title_colours()[0].lower()
-    heads = [s.head.styleSheet().lower() for s in list(sections.values()) + list(brush._sections.values())]
+    parts = list(sections.values()) + list(brush._sections.values())
+    heads = [s.head.styleSheet().lower() for s in parts]
     r['look'] = look.current()
     r['title colour'] = colour
-    ok['one title colour in both panels'] = bool(heads) and all(f"color: {colour}" in h for h in heads)
+    # (an open part's title is the lighter one - its card is lighter too: fold_section._restyle)
+    lit = title_colours()[1].lower()
+    ok['one title colour in both panels'] = bool(heads) and all(
+        f"color: {lit if s.is_open() else colour};" in s.head.styleSheet().lower() for s in parts)
+    ok['an open part is a lighter card, a shut one is not'] = all(
+        ('rgba(255, 255, 255' in s.styleSheet()) == s.is_open() for s in parts)
     ok['no blue titles in Graphite'] = look.current() != look.GRAPHITE or not any('#8fb0d0' in h for h in heads)
     # 📌 a slider kept at the top: a second one that moves the real one, and follows it
     for key in ('stamps', 'thick'):

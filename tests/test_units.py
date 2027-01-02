@@ -170,8 +170,9 @@ def test_amount_counts_a_second_pass():
 def test_field_shapes():
     a = paint_amount.of_stamps(stamps_along([(100 + 6 * i, 300) for i in range(80)]))
     f = a.field(comb=0.6)
-    assert f is not None and len(f) == 9
-    u8, _x, _y, cell, _top, a8, size, comb, n8 = f
+    assert f is not None and len(f) == 10
+    u8, _x, _y, cell, _top, a8, size, comb, n8, own = f
+    assert len(own[0]) == len(own[1]) == 4 and abs(sum(own[1]) - 1.0) < 1e-6
     assert u8.shape == a8.shape == n8.shape
     assert abs(cell - size / paint_amount.CELLS) < 1e-6 and abs(comb - 0.6) < 1e-9
     assert a.field(heap=0.0, comb=0.0) is None, "one pass, no heap, no furrows: nothing to hand on"
@@ -182,11 +183,11 @@ def test_furrows_run_along_a_straight_stroke():
     import numpy as np
     size = 120.0
     a = paint_amount.of_stamps(stamps_along([(100 + 6 * i, 300) for i in range(120)], size), size)
-    _u8, ox, oy, cell, _top, a8, _size, _comb, n8 = a.field(comb=1.0)
+    _u8, ox, oy, cell, _top, a8, _size, _comb, n8, own = a.field(comb=1.0)
     xs = np.linspace(300, 600, 200, dtype=np.float32)
 
     def at(x, y):
-        return paint_amount.furrow_at(a8, n8, (x - ox) / cell, (y - oy) / cell, 40.0)
+        return paint_amount.furrow_at(a8, n8, (x - ox) / cell, (y - oy) / cell, 40.0, own)
 
     along = at(xs, np.full_like(xs, 310.0))
     across = at(np.full(200, 450.0, np.float32), np.linspace(250, 350, 200, dtype=np.float32))
@@ -206,8 +207,8 @@ def test_furrows_keep_their_place_going_back():
     xs = np.full(160, 400.0, np.float32)
 
     def profile(a):
-        _u8, ox, oy, cell, _top, a8, _size, _comb, n8 = a.field(comb=1.0)
-        return paint_amount.furrow_at(a8, n8, (xs - ox) / cell, (ys - oy) / cell, 40.0)
+        _u8, ox, oy, cell, _top, a8, _size, _comb, n8, own = a.field(comb=1.0)
+        return paint_amount.furrow_at(a8, n8, (xs - ox) / cell, (ys - oy) / cell, 40.0, own)
 
     diff = float(np.abs(profile(one) - profile(two)).max())
     assert diff < 0.03, f"the furrows moved by going back: {diff:.3f}"
@@ -221,12 +222,12 @@ def test_no_rings_between_two_lanes():
     lane1 = [(100 + 6 * i, 300) for i in range(100)]
     lane2 = [(694 - 6 * i, 345) for i in range(100)]
     a = paint_amount.of_stamps(stamps_along(lane1 + lane2, size), size)
-    _u8, ox, oy, cell, _top, a8, _size, _comb, n8 = a.field(comb=1.0)
+    _u8, ox, oy, cell, _top, a8, _size, _comb, n8, own = a.field(comb=1.0)
     ys = np.linspace(240, 400, 1600, dtype=np.float32)
-    f = paint_amount.furrow_at(a8, n8, (np.full(1600, 400.0, np.float32) - ox) / cell, (ys - oy) / cell, 40.0)
+    f = paint_amount.furrow_at(a8, n8, (np.full(1600, 400.0, np.float32) - ox) / cell, (ys - oy) / cell, 40.0, own)
     turns = int((np.diff(np.sign(np.diff(f))) != 0).sum())
-    # (8.3 waves a brush width is the finest: ~11 over these 160 px, two turns each)
-    assert turns < 45, f"{turns} ridges and grooves in 160 px: rings"
+    # (9.7 waves a brush width is the finest: ~13 over these 160 px, two turns each)
+    assert turns < 50, f"{turns} ridges and grooves in 160 px: rings"
 
 
 def test_thickness_builds_but_never_past_solid():

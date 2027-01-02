@@ -79,7 +79,9 @@ def body(v, pump, r, home):
     ok['it offers the brush colour\'s harmonies'] = (popup.isVisible() and [row.name for row in popup.rows] == list(sets)
                                                      and popup.rows[3].colours == sets['Triad'])
     with isolated.hands():
-        QTest.mouseClick(popup.rows[3], Qt.LeftButton); pump(0.4)
+        QTest.mouseClick(popup.rows[3], Qt.LeftButton)
+        pump(0.15)      # (what was sent, taken in)
+    pump(0.4)
     ok['a click: the triad is a row of the palette'] = v.snapped_rows == [sets['Triad']]
     ok['... shown in the panel'] = len(win._picked_swatches) == 3
     ok['... and the popup is gone'] = win._harmony_popup is None or not win._harmony_popup.isVisible()
@@ -94,7 +96,9 @@ def body(v, pump, r, home):
     ok['the button again puts it away'] = offered() is None and win._harmony_popup is None
     popup = offered(); pump(0.3)
     with isolated.hands():
-        QTest.mouseClick(win._header, Qt.LeftButton); pump(0.3)
+        QTest.mouseClick(win._header, Qt.LeftButton)
+        pump(0.15)      # (what was sent, taken in)
+    pump(0.3)
     ok['a press elsewhere puts it away, nothing taken'] = win._harmony_popup is None and len(v.snapped_rows) == 2
     # -- the same wheel in the colour picker's top row
     v.clear_snapped_palette()
@@ -108,7 +112,9 @@ def body(v, pump, r, home):
     pump(0.4)
     ok['... offering its colour\'s harmonies'] = popup.isVisible() and popup.rows[0].colours == sets['Opposite']
     with isolated.hands():
-        QTest.mouseClick(popup.rows[0], Qt.LeftButton); pump(0.4)
+        QTest.mouseClick(popup.rows[0], Qt.LeftButton)
+        pump(0.15)      # (what was sent, taken in)
+    pump(0.4)
     ok['a click there: the row in the palette'] = v.snapped_rows == [sets['Opposite']]
     ok['... and the picker is still open'] = picker.isVisible()
     picker.hide(); pump(0.2)

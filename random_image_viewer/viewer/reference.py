@@ -69,6 +69,8 @@ class ReferenceMixin:
             self._reference_button(on)
             return
         if on:
+            if self._studio_float_auto():
+                return          # (opened in Studio: it is Studio's picture side, by itself)
             self.reference_show()
         else:
             win.close()
@@ -337,6 +339,22 @@ class ReferenceMixin:
         else:
             self.status.showMessage("Studio: the picture is beside the canvas again", 4000)
         return on
+
+    def _studio_float_auto(self):
+        """The panel and Studio met - the panel opened while Studio is on, or Studio
+        taken while the panel is open: the panel is Studio's picture side from there,
+        without its Studio button being pressed (two different references, one in the
+        window and one in the panel, were what nobody meant). Its Studio button, or
+        Open\u2026 / a picture dropped on it, still makes it a reference of its own -
+        until the two meet again. True when it floats now."""
+        path = self.current_image
+        if not (self.studio_mode and path) or is_video_file(path) or is_animated_image(path):
+            return False
+        if any(getattr(self, a, None) for a in ('_pdf_doc', '_epub_doc', '_cbr_doc')):
+            return False
+        if not self.__dict__.get('_studio_float_on'):
+            self.toggle_studio_float(True)
+        return bool(self.__dict__.get('_studio_float_on'))
 
     def _studio_float_before(self, path):
         """display_image, before it draws *path*: the window fitted to the canvas

@@ -84,31 +84,54 @@ def body(v, pump, r, home):
     on_blue = QPointF(t.x() + t.width() * 0.75, t.center().y()).toPoint()
     v.set_line_color('#101010'); v.clear_snapped_palette()
     with isolated.hands():
-        QTest.mouseClick(view, Qt.LeftButton, Qt.NoModifier, on_blue); pump(0.2)
+        QTest.mouseClick(view, Qt.LeftButton, Qt.NoModifier, on_blue)
+        pump(0.15)      # (what was sent, taken in)
+    pump(0.2)
     ok['no eyedropper: a click takes nothing'] = near(v.line_color, (16, 16, 16)) and not view.picking
     v.i_shortcut.activated.emit(); pump(0.3)
     ok['I: the panel is picked from'] = v.color_snap_mode and view.picking and 'Eyedropper' in win._hint.text()
+    # (looked at as each move is told: with the real pointer lying elsewhere Qt sends the panel
+    # a Leave of its own a moment later and the swatch goes, as it should - read after a wait,
+    # this failed whenever it did)
+    told = []
+
+    def looked(colour, _at):
+        swatch = v._color_snap_preview
+        told.append(colour is not None and near(colour, (200, 40, 30)) and swatch is not None
+                    and swatch.isVisible() and near(swatch.color(), (200, 40, 30)))
+    view.hovered.connect(looked)
     with isolated.hands():
-        QTest.mouseMove(view, on_red); pump(0.2)
-        QTest.mouseMove(view, on_red + (on_blue - on_red) / 8); pump(0.3)
+        QTest.mouseMove(view, on_red)
+        QTest.mouseMove(view, on_red + (on_blue - on_red) / 8)
+        pump(0.15)      # (what was sent, taken in)
+    view.hovered.disconnect(looked)
     prev = v._color_snap_preview
-    ok['the swatch follows over it'] = prev is not None and prev.isVisible() and near(prev.color(), (200, 40, 30))
+    ok['the swatch follows over it'] = prev is not None and any(told)
+    pump(0.3)
     with isolated.hands():
-        QTest.mouseClick(view, Qt.LeftButton, Qt.NoModifier, on_blue); pump(0.3)
+        QTest.mouseClick(view, Qt.LeftButton, Qt.NoModifier, on_blue)
+        pump(0.15)      # (what was sent, taken in)
+    pump(0.3)
     ok['a click takes the colour'] = near(v.line_color, (30, 60, 200))
     ok['... into the palette'] = any(near(QColor(h), (30, 60, 200)) for row in v.snapped_rows for h in row)
     ok['... the eyedropper stays (no tool was in hand)'] = v.color_snap_mode and view.picking
+    view.fit()
+    t = view.target()
     edge = view.colour_at(QPointF(t.x() + t.width() * 0.5, t.center().y()), 2)
     ok['it averages round the pointer'] = edge is not None and 40 < edge.red() < 190 and 40 < edge.blue() < 190
     with isolated.hands():
-        QTest.mouseMove(view, QPointF(3, 3).toPoint()); pump(0.3)
+        QTest.mouseMove(view, QPointF(3, 3).toPoint())
+        pump(0.15)      # (what was sent, taken in)
+    pump(0.3)
     ok['off the picture: no swatch'] = t.top() < 4 or not prev.isVisible()
     v.i_shortcut.activated.emit(); pump(0.3)
     ok['I again: put away'] = not v.color_snap_mode and not view.picking and 'Eyedropper' not in win._hint.text()
     v.free_draw_tool_btn.setChecked(True); pump(0.2)
     v.i_shortcut.activated.emit(); pump(0.2)
     with isolated.hands():
-        QTest.mouseClick(view, Qt.LeftButton, Qt.NoModifier, on_red); pump(0.4)
+        QTest.mouseClick(view, Qt.LeftButton, Qt.NoModifier, on_red)
+        pump(0.15)      # (what was sent, taken in)
+    pump(0.4)
     ok['from the brush: a pick, and the brush is back'] = (near(v.line_color, (200, 40, 30)) and not v.color_snap_mode
                                                            and not view.picking and v.free_draw_tool_btn.isChecked())
     v.free_draw_tool_btn.setChecked(False); pump(0.2)
@@ -262,6 +285,28 @@ def body(v, pump, r, home):
     ok['Studio off: no longer its side'] = not win.studio and abs(label.zoom_factor - 1.0) < 1e-6
     v.toggle_studio_mode(True); pump(1.0)
     ok['Studio on again: floating, as chosen'] = win.studio and win.isVisible() and label.zoom_factor > 1.05
+    v.toggle_studio_float(False); pump(0.6)
+    v.toggle_studio_mode(False); pump(0.8)
+    v.free_draw_tool_btn.setChecked(False); pump(0.2)
+    win.close(); pump(0.3)
+    v.display_image(pic); pump(0.6)
+
+    # the panel and Studio meet: synced by itself, no button pressed
+    v.toggle_studio_mode(True); pump(0.8)
+    ok['Studio alone, the choice off: the picture beside the canvas'] = (not v.__dict__.get('_studio_float_on')
+                                                                       and not win.isVisible())
+    v.reference_btn.setChecked(True); pump(1.2)
+    ok['the panel opened in Studio: Studio\'s picture, by itself'] = (
+        win.isVisible() and win.studio and win.path == pic and v.reference_btn.isChecked()
+        and v.image_label.zoom_factor > 1.05)
+    win._studio.click(); pump(0.8)
+    ok['its Studio button off: a reference of its own, and stays'] = not win.studio and win.isVisible()
+    v.display_image(other); pump(0.6)
+    ok['... another picture in the window leaves it'] = not win.studio and win.path == pic
+    v.display_image(pic); pump(0.6)
+    v.toggle_studio_mode(False); pump(0.8)
+    v.toggle_studio_mode(True); pump(1.2)
+    ok['Studio taken with the panel open: synced by itself'] = win.studio and win.path == pic and v.studio_float
     v.toggle_studio_float(False); pump(0.6)
     v.toggle_studio_mode(False); pump(0.8)
     v.free_draw_tool_btn.setChecked(False); pump(0.2)

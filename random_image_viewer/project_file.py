@@ -29,6 +29,7 @@ import hashlib
 import io
 import json
 import os
+import threading
 import time
 import zipfile
 
@@ -224,7 +225,7 @@ class _Writer:
     def png(self, image):
         self.images += 1
         name = f"images/{self.images:05d}.png"
-        self.zf.writestr(name, _png_bytes(image))
+        self.zf.writestr(name, _png_kept(image))
         return name
 
     def tip(self, path):
@@ -383,6 +384,31 @@ class _Reader:
         return o
 
 
+_PNG_KEPT = {}              # a mark's picture (its cacheKey) -> its PNG, as last written
+_PNG_KEPT_BYTES = 192 << 20     # ... up to this much of them
+_png_lock = threading.Lock()
+
+
+def _png_kept(image):
+    """_png_bytes(image), kept for the next save: a mark's picture (a Blend stroke, a
+    snapshot) does not change once made, yet every save and every autosave encoded each of
+    them again - 183 of them in one painting, 2.4 s of every autosave, the pen waiting on
+    Python's lock meanwhile."""
+    key = image.cacheKey()
+    with _png_lock:
+        got = _PNG_KEPT.get(key)
+        if got is not None:
+            _PNG_KEPT[key] = _PNG_KEPT.pop(key)     # (the newest last)
+            return got
+    data = _png_bytes(image)
+    with _png_lock:
+        _PNG_KEPT[key] = data
+        total = sum(len(d) for d in _PNG_KEPT.values())
+        while total > _PNG_KEPT_BYTES and len(_PNG_KEPT) > 1:
+            total -= len(_PNG_KEPT.pop(next(iter(_PNG_KEPT))))
+    return data
+
+
 def _png_bytes(image):
     data = QByteArray()
     buf = QBuffer(data)
@@ -488,9 +514,15 @@ def snapshot(viewer, thumbnail=True, patches=True):
     thumb = None
     if thumbnail:
         try:
-            shown = viewer._view_pixmap() if hasattr(viewer, '_view_pixmap') else label.pixmap()
+            # (the GPU canvas showing: its own frame, read back - the plain frame
+            # made for a thumbnail lit a thick painting on the CPU, seconds)
+            grab = getattr(viewer, '_gpu_thumb', None)
+            shown = grab() if grab is not None else None
+            if shown is None:
+                pm = viewer._view_pixmap() if hasattr(viewer, '_view_pixmap') else label.pixmap()
+                shown = pm.toImage() if pm is not None and not pm.isNull() else None
             if shown is not None and not shown.isNull():
-                thumb = shown.toImage().scaled(512, 512, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                thumb = shown.scaled(512, 512, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         except Exception:
             thumb = None
     return {'picture': picture, 'head': head, 'layers': layers, 'thumb': thumb}
@@ -723,6 +755,10 @@ def load_project(viewer, path, progress=None):
             for k in ('visible', 'opacity', 'blend', 'effects', 'impasto'):
                 if k in entry:
                     setattr(layer, k, entry[k])
+            if layer.impasto:
+                # (a layer still set to a look's old values gets that look as it is now)
+                from random_image_viewer.drawing import impasto as _impasto
+                layer.impasto = _impasto.current_look(layer.impasto)
             layer.palette = [(str(t), [str(c) for c in cols]) for t, cols in (entry.get('palette') or [])
                              if isinstance(cols, list)]     # 📸 kept numbered colours (older files: none)
             if entry.get('tag'):

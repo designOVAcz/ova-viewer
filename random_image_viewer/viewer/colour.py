@@ -694,6 +694,8 @@ class ColourMixin:
             popup.set_eyedropper_on(getattr(self, 'color_snap_mode', False))
             popup.enable_harmonies(True)
             popup.harmony_chosen.connect(self.add_harmony_to_palette)
+            popup.fold_key = 'color_window_folded'      # (folded to its title row: kept)
+            popup.folded_changed.connect(lambda _on: self._dock_place_soon())
             popup.set_anchor(getattr(self, 'line_color_btn', None))
             popup.drag_finished.connect(lambda: self._dock_dragged('color'))
             popup.snap_hook = self._color_snap_to_paint

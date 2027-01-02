@@ -22,7 +22,7 @@ from PySide6.QtGui import QBrush, QColor, QPainter, QRegion, QTransform
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QWidget
 
-from random_image_viewer.drawing.paint_amount import FURROW_GLSL, FURROW_AT_GLSL
+from random_image_viewer.drawing.paint_amount import FURROW_GLSL, FURROW_AT_GLSL, HAIRS
 
 
 GpuView_PUSHED_PAINT_FN = """
@@ -441,6 +441,7 @@ class GpuView(QOpenGLWidget):
         self.update()
 
     busy_note = None        # (text, 0..1): a loader over the canvas (see paint_busy)
+    live_erase = False      # 🧽 the live stroke handed over is the eraser's rub (set by the live_merge* callbacks)
 
     def _draw_busy(self, p):
         """The loader: a dark rounded box in the middle, its text and a bar."""
@@ -640,6 +641,8 @@ class GpuView(QOpenGLWidget):
         uniform vec3 rowX;              // layer px -> stroke px
         uniform vec3 rowY;
         uniform int kind;               // 0: the stroke over the layer; 1: its relief into the map
+        uniform float eraseK;           // kind 0, 1: the stroke is the eraser's rub - taken out of the layer
+        uniform float noSrc;            // 1: no stroke at all - only the paint it pushed is laid (its own still runs: a wet canvas)
         uniform float o1;               // relief: how much of what is under it is levelled
         uniform float o2;               // relief: the stroke's thickness
         // relief: how often the brush passed each place in this stroke, and the heap
@@ -648,7 +651,7 @@ class GpuView(QOpenGLWidget):
         uniform int hasAmt;
         uniform vec3 amtX;              // this map's px -> that picture's uv
         uniform vec3 amtY;
-        uniform float knifeR;           // relief, a palette knife: how far its edges' ridges reach (stroke px); 0 a brush
+        uniform float knifeR;           // relief, a palette knife: the blur its edges' ridges are found with (its sigma, stroke px); 0 a brush
         uniform sampler2D ploughTex;    // relief: the paint the brush pushed (see plough_step), the map's own px
         uniform int hasPlough;
         uniform sampler2D pushColTex;   // colour: the paint the brush pushed (plough field 1), the same uv
@@ -666,11 +669,20 @@ class GpuView(QOpenGLWidget):
         void main() {
             vec2 P = boxOrigin + tc * boxSize;
             vec4 d = TEX(dstTex, P / dstSize);
+            if (kind == 2) {            // (read_card: the piece as it is)
+                OUT = d;
+                return;
+            }
             vec2 q = vec2(dot(rowX, vec3(P, 1.0)), dot(rowY, vec3(P, 1.0)));
             vec4 s = vec4(0.0);
             if (q.x >= 0.0 && q.y >= 0.0 && q.x <= srcSize.x && q.y <= srcSize.y)
                 s = TEX(srcTex, q / srcSize);
+            if (noSrc > 0.5) s = vec4(0.0);
             if (kind == 0) {
+                if (eraseK > 0.5) {
+                    OUT = d * (1.0 - s.a);
+                    return;
+                }
                 if (hasPushCol == 1) {
                     // ⛰ the paint it pushed, under the stroke's own
                     vec4 pp = pushedPaint(TEX(pushColTex, P / dstSize));
@@ -683,19 +695,27 @@ class GpuView(QOpenGLWidget):
             // levelled where the stroke covers, the stroke laid over (_lay_height_render)
             float H = (d.r * 65280.0 + d.g * 255.0) / 65535.0;
             if (hasPlough == 1) H = clamp(H + TEX(ploughTex, P / dstSize).r, 0.0, 1.0);
-            H *= 1.0 - s.a * o1;
-            float t = o2;
+            float blade = 1.0;
             if (knifeR > 0.0) {
                 // 🔪 a knife's paint: piled along the blade's edges, the middle scraped
-                // low (main_window._lay_height_render's, from the stroke's own picture:
-                // how far inside the stroke this point is, by the coverage round it)
-                float d = 0.7071 * knifeR;
-                float inside = (s.a + covered(q + vec2(knifeR, 0.0)) + covered(q - vec2(knifeR, 0.0))
-                                + covered(q + vec2(0.0, knifeR)) + covered(q - vec2(0.0, knifeR))
-                                + covered(q + vec2(d, d)) + covered(q - vec2(d, d))
-                                + covered(q + vec2(d, -d)) + covered(q + vec2(-d, d))) / 9.0;
-                t *= 0.22 + 0.78 * clamp((1.0 - inside) / 0.42, 0.0, 1.0);
+                // low (_lay_height_render's, from the stroke's own picture: how far inside
+                // the stroke this point is - its coverage blurred a tenth of the blade
+                // wide, a Gaussian as memory's: 7 x 7 samples 0.85 sigma apart. Nine
+                // samples on one ring gave the ridge in steps, a second outline inside
+                // the stroke's edge.)
+                float inside = 0.0, sum = 0.0;
+                for (int j = -3; j <= 3; j++) {
+                    for (int i = -3; i <= 3; i++) {
+                        float g = exp(-0.36125 * float(i * i + j * j));
+                        inside += g * covered(q + 0.85 * knifeR * vec2(float(i), float(j)));
+                        sum += g;
+                    }
+                }
+                blade = 0.22 + 0.78 * clamp((1.0 - inside / sum) / 0.42, 0.0, 1.0);
             }
+            // (what is under it levelled as much as the knife leaves there; a brush: all of it)
+            H *= 1.0 - s.a * o1 * blade;
+            float t = o2;
             if (hasAmt == 1) {
                 // a coat over a coat: passed c times, 1 - (1 - t)^c high
                 vec2 auv = vec2(dot(amtX, vec3(P, 1.0)), dot(amtY, vec3(P, 1.0)));
@@ -705,6 +725,7 @@ class GpuView(QOpenGLWidget):
                 // the furrows its hairs combed along the stroke (paint_amount.furrow_at)
                 if (combK > 0.0) t *= 1.0 - combK * furrowAt(auv, amtCells, combW);
             }
+            t *= blade;
             H = s.a * t + H * (1.0 - s.a * t);
             float v = floor(clamp(H, 0.0, 1.0) * 65535.0 + 0.5);
             float hi = floor(v / 256.0);
@@ -1381,12 +1402,14 @@ class GpuView(QOpenGLWidget):
         return np.ascontiguousarray(a[:, :, :2])
 
     def lay_on_card(self, image, note, stroke_tex, stroke_size, to_image, relief=None, sync=None, amount=None,
-                    plough=None):
+                    plough=None, erase=False, no_stroke=False):
         """Texture *stroke_tex* (*stroke_size*: its w, h; row 0 = top,
         premultiplied) laid into *image*'s texture through *to_image* (stroke
         px -> image px): over it - or, *relief* = (levelled, thickness), as
         thickness into a packed thickness map. *note*: the image's (it must be
         up to date: nothing waiting to go up). *sync*: the stroke's fence.
+        *no_stroke*: nothing of the stroke itself - only *plough*, the paint it
+        pushed, is laid (its own paint still runs on a wet canvas).
         The QRect of the image changed (empty: none of it), or None when it
         cannot - then nothing was changed."""
         if self.failed or not self.active or getattr(self, '_lay_failed', False):
@@ -1466,6 +1489,8 @@ class GpuView(QOpenGLWidget):
             prog.setUniformValue("rowX", float(back.m11()), float(back.m21()), float(back.dx()))
             prog.setUniformValue("rowY", float(back.m12()), float(back.m22()), float(back.dy()))
             prog.setUniformValue1i("kind", 0 if relief is None else 1)
+            prog.setUniformValue1f("eraseK", 1.0 if (erase and relief is None) else 0.0)   # 🧽 (the rub, out of the colour)
+            prog.setUniformValue1f("noSrc", 1.0 if no_stroke else 0.0)
             prog.setUniformValue1f("o1", float(relief[0]) if relief is not None else 0.0)
             prog.setUniformValue1f("o2", float(relief[1]) if relief is not None else 0.0)
             prog.setUniformValue1f("knifeR", float(relief[2]) if (relief is not None and len(relief) > 2) else 0.0)
@@ -1479,6 +1504,9 @@ class GpuView(QOpenGLWidget):
                 prog.setUniformValue("amtY", *[float(v) for v in amount['Y']])
                 prog.setUniformValue1f("combK", float(amount.get('comb', 0.0)))
                 prog.setUniformValue1f("combW", float(amount.get('combW', 0.0)))
+                own = amount.get('hairs') or HAIRS
+                prog.setUniformValue("combPh", *[float(v) for v in own[0]])
+                prog.setUniformValue("combSh", *[float(v) for v in own[1]])
                 prog.setUniformValue("amtCells", float(amount['image'].width()), float(amount['image'].height()))
             else:
                 prog.setUniformValue1i("hasAmt", 0)
@@ -1541,6 +1569,92 @@ class GpuView(QOpenGLWidget):
             return None
         self._full = True
         return box
+
+    def read_card(self, image, box):
+        """*box* of *image*'s texture as the card holds it now - what
+        lay_on_card left there - read back: a QImage of the image's format
+        (row 0 = the box's top), or None when it cannot. For memory catching
+        up with the card: the piece copied, not worked out again on the CPU."""
+        if self.failed or not self.active or getattr(self, '_lay_failed', False):
+            return None
+        deep = image.format() == image.Format.Format_RGBA64_Premultiplied
+        if image.format() != image.Format.Format_ARGB32_Premultiplied and not deep:
+            return None
+        serial = image.cacheKey() >> 32
+        kept = (getattr(self, '_textures', None) or {}).get(serial)
+        w, h = image.width(), image.height()
+        box = QRect(box).intersected(QRect(0, 0, w, h))
+        if kept is None or kept[1] != (w, h) or box.isEmpty():
+            return None
+        from PySide6.QtGui import QMatrix4x4, QTransform
+        from PySide6.QtOpenGL import QOpenGLFramebufferObject
+        from random_image_viewer.drawing import gpu_paint
+        GL_TEXTURE_2D, GL_TEXTURE0, GL_BLEND, GL_SCISSOR_TEST, GL_DEPTH_TEST = 0x0DE1, 0x84C0, 0x0BE2, 0x0C11, 0x0B71
+        out = None
+        try:
+            self.makeCurrent()
+            f = self.context().functions()
+            kit = self.__dict__.get('_lay_kit')
+            if kit is None:
+                kit = self._lay_kit = self._quad_program('lay', self._LAY_FRAG)
+            prog, vao, _buf = kit
+            temp_name = '_lay_temp16' if deep else '_lay_temp'
+            temp = self.__dict__.get(temp_name)
+            if temp is None or temp.width() < box.width() or temp.height() < box.height():
+                tw = max(box.width(), temp.width() if temp is not None else 256)
+                th = max(box.height(), temp.height() if temp is not None else 256)
+                setattr(self, temp_name, None)
+                if deep:
+                    from PySide6.QtOpenGL import QOpenGLFramebufferObjectFormat
+                    fmt = QOpenGLFramebufferObjectFormat()
+                    fmt.setInternalTextureFormat(0x805B)        # GL_RGBA16
+                    temp = QOpenGLFramebufferObject(tw, th, fmt)
+                else:
+                    temp = QOpenGLFramebufferObject(tw, th)
+                setattr(self, temp_name, temp)
+                if not temp.isValid():
+                    raise RuntimeError("no framebuffer")
+            tex = kept[0]
+            temp.bind()
+            f.glViewport(0, 0, box.width(), box.height())
+            f.glDisable(GL_BLEND)
+            f.glDisable(GL_SCISSOR_TEST)
+            f.glDisable(GL_DEPTH_TEST)
+            f.glActiveTexture(GL_TEXTURE0 + 1)
+            f.glBindTexture(GL_TEXTURE_2D, tex.textureId())
+            f.glActiveTexture(GL_TEXTURE0)
+            f.glBindTexture(GL_TEXTURE_2D, tex.textureId())
+            prog.bind()
+            prog.setUniformValue("matrix", QMatrix4x4(QTransform(2.0, 0, 0, 2.0, -1.0, -1.0)))
+            prog.setUniformValue1i("dstTex", 0)
+            prog.setUniformValue1i("srcTex", 1)
+            prog.setUniformValue("boxOrigin", float(box.x()), float(box.y()))
+            prog.setUniformValue("boxSize", float(box.width()), float(box.height()))
+            prog.setUniformValue("dstSize", float(w), float(h))
+            prog.setUniformValue("srcSize", float(w), float(h))
+            prog.setUniformValue1i("kind", 2)
+            prog.setUniformValue1i("hasAmt", 0)
+            prog.setUniformValue1i("hasPlough", 0)
+            prog.setUniformValue1i("hasPushCol", 0)
+            vao.bind()
+            f.glDrawArrays(0x0005, 0, 4)                # GL_TRIANGLE_STRIP
+            vao.release()
+            prog.release()
+            f.glActiveTexture(GL_TEXTURE0 + 1)
+            f.glBindTexture(GL_TEXTURE_2D, 0)
+            f.glActiveTexture(GL_TEXTURE0)
+            f.glBindTexture(GL_TEXTURE_2D, 0)
+            out = gpu_paint.read_pixels(f, temp, QRect(0, 0, box.width(), box.height()))
+        except Exception as e:
+            print(f"\U0001F3AE a layer's piece read back from the card: off ({e!r})")
+            out = None
+        finally:
+            try:
+                self.context().functions().glBindFramebuffer(0x8D40, self.defaultFramebufferObject())
+                self.doneCurrent()
+            except Exception:
+                pass
+        return out
 
     def _layer_texture(self, image, note):
         """*image*'s texture, brought up to date (see _canvas_note)."""
@@ -1643,6 +1757,20 @@ class GpuView(QOpenGLWidget):
                         return True
                     except Exception as e:
                         print(f"🧵 Tooth on the graphics card off: {e}")
+                        self._tooth_failed = True
+                erasing = getattr(self, 'live_erasing', None)
+                merge = getattr(self, 'live_merge_tooth', None)
+                if erasing is not None and merge is not None and not self._tooth_failed and erasing():
+                    # 🧽 the eraser on this (plain) layer: the rub taken out of it - the tooth
+                    # shader with no tooth, as a toothed layer's above
+                    try:
+                        live = merge(self, image, area)
+                        if live is not None and self.live_erase:
+                            self._draw_toothed(image, tex, None, transform, opacity, area, live=live)
+                            self._live_merged = True
+                            return True
+                    except Exception as e:
+                        print(f"\U0001F9FD the rub not taken out of its layer on the card: {e}")
                         self._tooth_failed = True
                 self._blit(tex.textureId(), image.width(), image.height(), transform, opacity, area)
                 return True
@@ -1819,10 +1947,20 @@ class GpuView(QOpenGLWidget):
         uniform float liveK;        // stroke px per canvas px
         uniform vec2 liveOrigin;    // canvas coords of its top-left
         uniform float liveAlpha;
+        uniform float liveErase;    // 1: the eraser's rub - taken out of the layer, not laid into it
         uniform float dpr;
         vec4 blended(vec2 tc, vec2 frag) {
-            vec4 s = tooth(TEX(src, tc), tc);       // (🧵 thin paint off the canvas's gaps)
-            if (hasLive == 1) {
+            vec4 s = TEX(src, tc);
+            if (hasLive == 1 && liveErase > 0.5) {
+                // 🧽 the eraser's rub: out of the layer first, the tooth then over what is
+                // left (as the layer shows it once the rub is part of it)
+                vec2 cp = vec2(frag.x, dstSize.y - frag.y) / dpr;
+                vec2 uv = (cp - liveOrigin) * liveK / liveSize;
+                if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0)
+                    s *= 1.0 - TEX(live, uv).a * liveAlpha;
+            }
+            s = tooth(s, tc);                       // (🧵 thin paint off the canvas's gaps)
+            if (hasLive == 1 && liveErase < 0.5) {
                 // the stroke laid into the layer first (plain painting
                 // within it), then the two blended once - as when the pen
                 // lifts. Laid over the blended view instead, Overlay & co
@@ -1878,6 +2016,7 @@ class GpuView(QOpenGLWidget):
         uniform float liveK;        // stroke px per canvas px
         uniform vec2 liveOrigin;    // canvas coords of its top-left
         uniform float liveAlpha;
+        uniform float liveErase;    // 1: the eraser's rub - taken out of the layer, not laid into it
         uniform vec3 uvX;           // this layer's uv -> canvas coords
         uniform vec3 uvY;
         uniform float liveLevel;    // how much of the relief under it the stroke levels
@@ -1910,7 +2049,7 @@ class GpuView(QOpenGLWidget):
             }
             if (hasLive == 1) {
                 vec4 t = liveAt(uv);
-                c = t + c * (1.0 - t.a);
+                c = liveErase > 0.5 ? c * (1.0 - t.a) : t + c * (1.0 - t.a);
             }
             return c;
         }
@@ -1918,6 +2057,24 @@ class GpuView(QOpenGLWidget):
         uniform int hasCover;
         uniform float coverK;       // how much of it thick paint hides
         uniform float streakK;      // the bristles' streaks of colour as ridges (Grooves)
+        uniform vec4 pic;           // this layer's uv -> picture px (origin, size)
+        uniform float varyK;        // how uneven the grain, the rims and the gloss are over the picture
+        uniform float tintK;        // how much the relief changes the paint's colour
+        // Slow, uneven waves over the picture, 0..1 (sines only: the same to the last
+        // bit in impasto._waves, for a file). *size*: picture px per radian.
+        float waves(vec2 p, float size, vec2 ph) {
+            vec2 q = p / size + ph;
+            float a = sin(q.x + 1.7 * sin(q.y * 0.73 + 0.5)) * sin(q.y * 1.13 + 1.3 * sin(q.x * 0.61 + 2.1));
+            float b = sin(q.x * 2.3 + q.y * 1.1 + 3.0 * a);
+            return 0.5 + 0.5 * (0.6 * a + 0.4 * b);
+        }
+        // (2027-01-02) Nothing in real paint is the same everywhere: here the weave
+        // stands more, there less; a stroke's lip is heavy for a stretch and gone
+        // the next; the gloss has sunk in in patches. Set once a pixel, in lit().
+        float vWeave = 1.0;
+        float vDetail = 1.0;
+        float vRim = 1.0;
+        float vGloss = 1.0;
         // the paint's own lightness (its colour without its coverage)
         float lum(vec2 uv) {
             vec4 p = col(uv);
@@ -1947,6 +2104,7 @@ class GpuView(QOpenGLWidget):
                     a = 0.25 * (liveAt(uv + r).a + liveAt(uv - r).a
                                 + liveAt(uv + vec2(r.x, -r.y)).a + liveAt(uv + vec2(-r.x, r.y)).a);
                 }
+                if (liveErase > 0.5) return H * (1.0 - a);     // (the rub takes the thickness with the paint)
                 H *= 1.0 - a * liveLevel;
                 float t = liveThick;
                 if (hasAmt == 1) {
@@ -1986,11 +2144,11 @@ class GpuView(QOpenGLWidget):
                 mid = mix(mid, run, melt);
                 body = mix(body, run, melt);
             }
-            float r = body + 0.75 * (mid - body) + 0.35 * detail * (h0 - mid);
+            float r = body + 0.75 * (mid - body) + 0.35 * detail * vDetail * (h0 - mid);
             float soft = th(uv, 3.2);
-            r += edges * max(mid - soft, 0.0) * min(mid * 3.0, 1.0);
+            r += edges * vRim * max(mid - soft, 0.0) * min(mid * 3.0, 1.0);
             // thin paint lies in the weave - the threads stand in its relief; thick paint fills them
-            r += weaveK * threads(uv) * (1.0 - thick(body));
+            r += weaveK * vWeave * threads(uv) * (1.0 - thick(body));
             return r;
         }
         // how far a point *d* texels towards the light, standing higher, shadows this one
@@ -2001,6 +2159,13 @@ class GpuView(QOpenGLWidget):
         vec4 lit(vec2 uv) {
             vec4 c = tooth(col(uv), uv);                       // (🧵 thin paint off the gaps)
             if (c.a <= 0.0) return vec4(0.0);
+            if (varyK > 0.0) {
+                vec2 pp = pic.xy + uv * pic.zw;
+                vWeave = max(1.0 + varyK * (waves(pp, 30.0, vec2(0.0)) * 2.0 - 1.0), 0.0);
+                vDetail = max(1.0 + varyK * (waves(pp, 20.0, vec2(5.3, 1.9)) * 1.6 - 0.8), 0.0);
+                vRim = max(1.0 + varyK * (waves(pp, 6.0, vec2(2.7, 8.1)) * 2.6 - 1.3), 0.0);
+                vGloss = max(1.0 + varyK * (waves(pp, 55.0, vec2(9.4, 4.2)) * 1.4 - 0.7), 0.0);
+            }
             vec2 dx = vec2(texel.x, 0.0), dy = vec2(0.0, texel.y);
             float gx = (rel(uv + dx) - rel(uv - dx)) * bump;
             float gy = (rel(uv + dy) - rel(uv - dy)) * bump;
@@ -2038,6 +2203,18 @@ class GpuView(QOpenGLWidget):
             float around = th(uv, 3.6);
             float occ = clamp((around - r0) * occl, 0.0, 1.0);
             shade *= 1.0 - 0.38 * occ;
+            if (tintK > 0.0) {
+                // (2027-01-02) The relief is in the paint, not a light laid over a flat
+                // picture: where it stands above what is around it there is more pigment -
+                // richer; a furrow holds the paint the hairs left - deeper and darker (in
+                // its own colour, not greyed). Flat paint, thick or thin: as it was picked.
+                float d = clamp((th(uv, 1.0) - around) * 6.0, -1.0, 1.0) * (0.15 + 0.85 * thick(th(uv, 0.8)));
+                vec3 pc0 = clamp(c.rgb / max(c.a, 0.0001), 0.0, 1.0);
+                float l0 = dot(pc0, vec3(0.299, 0.587, 0.114));
+                pc0 = clamp(vec3(l0) + (pc0 - vec3(l0)) * (1.0 + 0.45 * tintK * max(d, 0.0)), 0.0, 1.0);
+                pc0 = pow(pc0, vec3(1.0 + 0.7 * tintK * max(-d, 0.0)));
+                c.rgb = pc0 * c.a;
+            }
             shade = clamp(shade, 0.5, 1.2);
             if (shadowK > 0.0) {
                 vec2 dir = L.xy / max(length(L.xy), 0.0001) * texel;
@@ -2046,8 +2223,13 @@ class GpuView(QOpenGLWidget):
                                max(cast(uv, dir, 5.0, here), cast(uv, dir, 8.0, here)));
                 shade *= 1.0 - shadowK * sh;
             }
-            float sp = 0.0;
+            vec3 sp = vec3(0.0);
             if (gloss > 0.0) {
+                // Oil paint's shine is two things (2027-01-01: one tight white glint on
+                // every ridge, the same everywhere, read as cling film over the picture):
+                // a broad, soft sheen over the paint's forms, mostly in the paint's own
+                // colour - and a small sparkle, whiter, only on the crests that stand
+                // out. Neither on a glaze: see-through paint has sunk in, it is matt.
                 // The shine comes off the paint's own forms - a ridge's flank, a stroke's
                 // lip, a heap - not off every thread of the canvas, hair gap and streak.
                 // Taken from the full relief it glittered on each of those: a sheet of
@@ -2060,12 +2242,19 @@ class GpuView(QOpenGLWidget):
                 float sy = (th(uv + dy, 1.0) - th(uv - dy, 1.0)) * bump;
                 float crest = smoothstep(0.35, 0.75, clamp((hs - around) * 6.0 + 0.5, 0.0, 1.0))
                               * (0.15 + 0.85 * thick(th(uv, 0.8)));
-                vec3 ns = normalize(vec3(-sx, -sy, 1.0));
-                sp = 0.12 * max(pow(max(dot(ns, Hv), 0.0), 28.0) - pow(Hv.z, 28.0), 0.0);
-                // the glint: a thin bright line where a ridge's flank turns to the light
+                vec3 pc = clamp(c.rgb / max(c.a, 0.05), 0.0, 1.0);      // the paint's own colour
+                float body = 0.15 + 0.85 * thick(th(uv, 0.8));
+                // the sheen: off the broad forms (the thickness run together wide)
+                float bx = (th(uv + 2.0 * dx, 2.4) - th(uv - 2.0 * dx, 2.4)) * bump * 0.5;
+                float by = (th(uv + 2.0 * dy, 2.4) - th(uv - 2.0 * dy, 2.4)) * bump * 0.5;
+                vec3 nb = normalize(vec3(-bx * 1.6, -by * 1.6, 1.0));
+                float sheen = max(pow(max(dot(nb, Hv), 0.0), 12.0) - pow(Hv.z, 12.0), 0.0);
+                // the sparkle: a thin bright line where a crest's flank turns to the light
                 vec3 n2 = normalize(vec3(-sx * 1.8, -sy * 1.8, 1.0));
-                sp += 1.1 * max(pow(max(dot(n2, Hv), 0.0), 90.0) - pow(Hv.z, 90.0), 0.0);
-                sp *= gloss * crest;
+                float glint = max(pow(max(dot(n2, Hv), 0.0), 90.0) - pow(Hv.z, 90.0), 0.0);
+                sp = 0.55 * sheen * body * mix(vec3(1.0), pc, 0.65)
+                     + 0.45 * glint * crest * mix(vec3(1.0), pc, 0.3);
+                sp *= gloss * vGloss * smoothstep(0.3, 0.9, c.a);
             }
             vec3 rgb = min(c.rgb * shade + sp * c.a, vec3(c.a));
             if (hasCover == 1) {
@@ -2140,6 +2329,7 @@ class GpuView(QOpenGLWidget):
         uniform float liveK;        // stroke px per canvas px
         uniform vec2 liveOrigin;    // canvas coords of its top-left
         uniform float liveAlpha;
+        uniform float liveErase;    // 1: the eraser's rub - taken out of the layer, not laid into it
         uniform float dpr;
         uniform vec2 dstSize;
         vec4 toothed(vec2 uv) {
@@ -2149,7 +2339,7 @@ class GpuView(QOpenGLWidget):
                 vec2 lu = (cp - liveOrigin) * liveK / liveSize;
                 if (lu.x >= 0.0 && lu.y >= 0.0 && lu.x <= 1.0 && lu.y <= 1.0) {
                     vec4 t = TEXB(live, lu, 0.0) * liveAlpha;
-                    c = t + c * (1.0 - t.a);
+                    c = liveErase > 0.5 ? c * (1.0 - t.a) : t + c * (1.0 - t.a);
                 }
             }
             return tooth(c, uv) * opacity;
@@ -2321,6 +2511,7 @@ class GpuView(QOpenGLWidget):
             prog.setUniformValue1f("liveK", float(lk))
             prog.setUniformValue("liveOrigin", float(lx), float(ly))
             prog.setUniformValue1f("liveAlpha", float(la))
+            prog.setUniformValue1f("liveErase", 1.0 if self.live_erase else 0.0)
             prog.setUniformValue1f("dpr", float(dpr))
             prog.setUniformValue("dstSize", float(dw), float(dh))
         else:
@@ -2563,6 +2754,7 @@ class GpuView(QOpenGLWidget):
             prog.setUniformValue1f("liveK", float(lk))
             prog.setUniformValue("liveOrigin", float(lx), float(ly))
             prog.setUniformValue1f("liveAlpha", float(la))
+            prog.setUniformValue1f("liveErase", 1.0 if self.live_erase else 0.0)
             prog.setUniformValue("uvX", float(to_canvas.m11()), float(to_canvas.m21()), float(to_canvas.dx()))
             prog.setUniformValue("uvY", float(to_canvas.m12()), float(to_canvas.m22()), float(to_canvas.dy()))
             prog.setUniformValue1f("liveLevel", float(level))
@@ -2592,6 +2784,9 @@ class GpuView(QOpenGLWidget):
             prog.setUniformValue("amtY", *[float(v) for v in amount['Y']])
             prog.setUniformValue1f("combK", float(amount.get('comb', 0.0)))
             prog.setUniformValue1f("combW", float(amount.get('combW', 0.0)))
+            own = amount.get('hairs') or HAIRS
+            prog.setUniformValue("combPh", *[float(v) for v in own[0]])
+            prog.setUniformValue("combSh", *[float(v) for v in own[1]])
             prog.setUniformValue("amtCells", float(amount['image'].width()), float(amount['image'].height()))
         else:
             prog.setUniformValue1i("hasAmt", 0)
@@ -3012,6 +3207,7 @@ class GpuView(QOpenGLWidget):
                     prog.setUniformValue1f("liveK", float(lk))
                     prog.setUniformValue("liveOrigin", float(lx), float(ly))
                     prog.setUniformValue1f("liveAlpha", float(la))
+                    prog.setUniformValue1f("liveErase", 1.0 if self.live_erase else 0.0)
                     self._live_merged = True        # (the overlay leaves it out this frame)
                 else:
                     prog.setUniformValue1i("hasLive", 0)
@@ -3497,6 +3693,7 @@ class GpuCanvasWindow(QOpenGLWindow):
     draw_brush_blend = GpuView.draw_brush_blend
     _LAY_FRAG = GpuView._LAY_FRAG
     lay_on_card = GpuView.lay_on_card
+    read_card = GpuView.read_card
     _card_rev = GpuView._card_rev
     card_rev = GpuView.card_rev
     _brush_blend_failed = False
@@ -3665,6 +3862,9 @@ class GpuCanvasWindow(QOpenGLWindow):
             if id(child) not in raised:
                 child.raise_()
                 raised.add(id(child))
+                again = getattr(child, '_see_through', None)
+                if again is not None:
+                    again()             # (a panel: see-through over the canvas - look.see_through)
 
     def eventFilter(self, obj, event):
         t = event.type()

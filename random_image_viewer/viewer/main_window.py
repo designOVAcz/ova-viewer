@@ -4349,6 +4349,7 @@ class RandomImageViewer(
         if not self._project_may_close():       # 💼 unsaved painting: saved, dropped or stay
             event.ignore()
             return
+        self._note_last_work()                  # 🛟 ... and what the next start opens again
         self._end_safety()                      # 🛟 closed properly: nothing to recover
         watch = self.__dict__.get('_stall_watch')
         if watch is not None:

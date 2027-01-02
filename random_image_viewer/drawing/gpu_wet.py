@@ -472,10 +472,12 @@ void main() {
 _bake_prog = None
 
 
-def bake(under, stroke, wet, mode, ink):
+def bake(under, stroke, wet, mode, ink, keep=None):
     """*under*, *stroke*, *wet* (None or the bleed): premultiplied ARGB32
     QImages of one size; *mode*: GpuView._blend_id's number. A premultiplied
-    ARGB32 QImage of that size (see _BAKE)."""
+    ARGB32 QImage of that size (see _BAKE). *keep* (a list): the framebuffer
+    it was made in is put there too (row 0 = the top) - the very pixels, left
+    on the card for the stroke to be laid into its layer there."""
     global _bake_prog
     g = gp.shared()
     g.current()
@@ -507,6 +509,8 @@ def bake(under, stroke, wet, mode, ink):
             f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, result.bytesPerLine() // 4)
             f.glReadPixels(0, 0, w, h, gp.GL_BGRA, gp.GL_UNSIGNED_BYTE, result.bits())
             f.glPixelStorei(gp.GL_PACK_ROW_LENGTH, 0)
+            if keep is not None:
+                keep.append(out)
             return result
         finally:
             out.release()

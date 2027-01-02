@@ -4,6 +4,7 @@ A part of the main window (RandomImageViewer inherits WetPaintMixin): the method
 main_window.py as they were, so `self` is the window and every other part's methods and
 attributes are on it. See ARCHITECTURE.md, "The window in parts"."""
 import math
+import os
 import time
 
 from PySide6.QtGui import QPixmap, QPainter, QColor, QTransform, QImage
@@ -984,6 +985,109 @@ class WetPaintMixin:
         if sim.done:
             self._halo_settle_finish()
 
+    # -- a flowing stroke is not laid in memory until it is dry -------------------
+    #
+    # Its paint runs on the card (WetFlow) for a second or two after the pen-up and
+    # is kept with the stroke only then (_flow_finish_now). Until then memory has
+    # nothing of it to lay - but it was laid all the same at the pen-up: the paint
+    # the brush pushed on an impasto layer (its plough) was read back from the card
+    # and painted into the layer's image and thickness map on the CPU, ~20 ms of
+    # every pen-up on a wet canvas. Now the stroke is held back: the layer's image
+    # stays at the strokes before it, and what it pushed is laid into the layer's
+    # textures on the card (lay_on_card, no_stroke) so it does not vanish meanwhile.
+    # When the flow is baked those pieces are sent up again from memory - which by
+    # then has laid the stroke whole, as ever.
+
+    def _flow_held(self, mark):
+        """*mark* is a stroke still flowing that memory does not lay yet."""
+        if isinstance(mark, dict):
+            return False
+        flow = getattr(mark, 'flow', None)
+        return bool(flow) and bool(flow.get('pending')) and flow.get('held') is not None
+
+    def _flow_hold(self, layer, stroke):
+        """The stroke just handed to the flow held back from memory (see above).
+        True when it is; False: laid at once, the way it was."""
+        flow = getattr(stroke, 'flow', None)
+        if (not flow or not flow.get('pending') or flow.get('lift') is not None
+                or os.environ.get('OVA_NO_FLOW_HOLD')):
+            return False        # (💦 water took paint out of the layer: memory lays that cut now)
+        try:
+            held = self._flow_hold_plough(layer, stroke)
+        except Exception as e:
+            import traceback
+            print(f"🌊 a flowing stroke not held back (laid at once): {e!r}\n{traceback.format_exc()}")
+            held = None
+        if held is None:
+            return False
+        flow['held'] = held
+        return True
+
+    def _flow_hold_plough(self, layer, stroke):
+        """The paint *stroke* pushed laid into *layer*'s textures on the card:
+        [(the texture's image serial, the piece changed), ...] - empty when it
+        pushed none; None when it cannot be (then memory lays it, as before)."""
+        closed = self.__dict__.get('_plough_closed') if getattr(layer, 'impasto', None) else None
+        if closed is None:
+            return []
+        gpu = self.__dict__.get('_gpu_canvas')
+        if (gpu is None or not self.__dict__.get('_gpu_display') or not getattr(gpu, 'active', False)
+                or getattr(gpu, 'failed', False) or getattr(gpu, '_lay_failed', False)
+                or not hasattr(gpu, 'lay_on_card') or self._sel_hidden
+                or self.rotation_angle or self.flipped_h or self.flipped_v
+                or getattr(layer, 'card_ahead', None)):
+            return None
+        kept = layer.raster if (layer.raster or {}).get('canvas') else None
+        hm = getattr(layer, 'height_map', None)
+        marks = [(k, m) for k, m in self._ordered_marks(layer) if not self._is_guide(k, m)]
+        if (kept is None or not isinstance(kept.get('key'), tuple) or not marks or marks[-1][1] is not stroke
+                or kept['count'] != len(marks) - 1
+                or hm is None or hm.get('packed') is None or hm['count'] != kept['count']
+                or hm['key'] != kept['key'] or hm['canvas'] != (kept['image'].cacheKey() >> 32)):
+            return None
+        notes = (self.__dict__.get('_canvas_notes') or {}).get('canvas') or {}
+        image, packed = kept['image'], hm['packed']
+        note, hnote = notes.get(image.cacheKey() >> 32), notes.get(packed.cacheKey() >> 32)
+        if note is None or hnote is None:
+            return None
+        out = []
+        b = closed['box']
+        if closed.get('ctex') is not None:
+            # (its colour: the map's box in the image's px, as _card_lay has it)
+            sx, sy = image.width() / max(1, packed.width()), image.height() / max(1, packed.height())
+            box = QRect(int(b.x() * sx) - 2, int(b.y() * sy) - 2,
+                        int(math.ceil(b.width() * sx)) + 4, int(math.ceil(b.height() * sy)) + 4)
+            laid = gpu.lay_on_card(image, note, closed['ctex'], (1, 1),
+                                   QTransform.fromTranslate(box.x(), box.y()), plough=(closed['ctex'], box),
+                                   no_stroke=True)
+            if laid is None:
+                return None
+            out.append((image.cacheKey() >> 32, QRect(laid)))
+        hbox = gpu.lay_on_card(packed, hnote, closed['tex'], (1, 1), QTransform.fromTranslate(b.x(), b.y()),
+                               plough=(closed['tex'], QRect(b)), relief=(0.0, 0.0, 0.0), no_stroke=True)
+        if hbox is None:
+            # (the colour is there already: sent up again from memory, which lays it all now)
+            for serial, rect in out:
+                entry = notes.get(serial)
+                if entry is not None:
+                    entry['rects'] = list(entry.get('rects') or []) + [QRect(rect)]
+            return None
+        out.append((packed.cacheKey() >> 32, QRect(hbox)))
+        return out
+
+    def _flow_release(self, stroke):
+        """*stroke* is no longer held back: the pieces of the card's textures its
+        pushed paint was laid into go up again from memory."""
+        flow = getattr(stroke, 'flow', None)
+        held = flow.pop('held', None) if flow else None
+        if not held:
+            return
+        notes = (self.__dict__.get('_canvas_notes') or {}).get('canvas') or {}
+        for serial, rect in held:
+            entry = notes.get(serial)
+            if entry is not None:
+                entry['rects'] = list(entry.get('rects') or []) + [QRect(rect)]
+
     def _flow_finish_now(self):
         """The flowing paint baked: read back once and kept with its stroke."""
         s = self.__dict__.pop('_flow', None)
@@ -993,6 +1097,7 @@ class WetPaintMixin:
         if s is None:
             return
         stroke, sim = s['stroke'], s['sim']
+        self._flow_release(stroke)
         flow = None
         try:
             image, box = sim.read()

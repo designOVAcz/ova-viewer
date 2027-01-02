@@ -581,22 +581,13 @@ class PanelsMixin:
         reset = menu.addAction("↺ Reset the panels' layout")
         reset.triggered.connect(self._reset_panel_layout)
         menu.addSeparator()
-        from PySide6.QtGui import QActionGroup
-        looks = QActionGroup(menu)
-        for name, text in ((look.GRAPHITE, "Look: Graphite (grey)"),
-                           (look.GLASS, "Look: Glass (blue, see-through tool windows)"),
-                           (look.CLASSIC, "Look: Classic")):
-            act = menu.addAction(text)
-            act.setCheckable(True)
-            act.setChecked(look.saved() == name)
-            act.setToolTip("Applies the next time the app starts")
-            looks.addAction(act)
-
-            def set_look(on, name=name, text=text):
-                if on:
-                    look.save(name)
-                    self.status.showMessage(text + " chosen - restart Ova Viewer to apply it", 6000)
-            act.toggled.connect(set_look)
+        # (one look now - grey, the panels see-through: look.py)
+        again = menu.addAction("Open the last painting again at the start")
+        again.setCheckable(True)
+        again.setChecked(self._settings.value("reopen_last_work", True, type=bool))
+        again.setToolTip("The painting the app was closed with comes back the next time it starts - "
+                         "also one that was never saved")
+        again.toggled.connect(lambda on: self._settings.setValue("reopen_last_work", bool(on)))
         pill = menu.addAction("Pill at the top (File / Paint / Draw / Effects / View)")
         pill.setCheckable(True)
         pill.setChecked(self._settings.value("ui_mode_pill", False, type=bool))

@@ -1160,26 +1160,70 @@ class ImageLabel(QLabel):
                     or not event.pixelDelta().isNull() or delta_y % 120)
 
     _pen_pan_last = None    # where a pen-button pan last was (label coords), or None
+    _pen_pan_start = None   # ... and where it began: what a Ctrl + drag zooms about
+    DRAG_ZOOM = 0.006       # Ctrl + right-drag: the zoom's natural log per px (115 px doubles it)
+
+    @staticmethod
+    def _ctrl_held(event):
+        try:
+            return bool(event.modifiers() & Qt.ControlModifier)
+        except Exception:       # (an event that does not say: the keyboard as it is)
+            return bool(QApplication.keyboardModifiers() & Qt.ControlModifier)
+
+    def _zoom_about(self, factor, at):
+        """Zoom by *factor*, the picture point under view point *at* staying
+        there (as the wheel zooms). True when the zoom changed."""
+        old = self.zoom_factor
+        new = max(self.min_zoom, min(self.max_zoom, old * float(factor)))
+        if abs(new - old) < 1e-9:
+            return False
+        ratio = new / old
+        ox, oy = at.x() - self.width() / 2.0, at.y() - self.height() / 2.0
+        self.pan_offset_x = self.pan_offset_x * ratio - ox * (ratio - 1)
+        self.pan_offset_y = self.pan_offset_y * ratio - oy * (ratio - 1)
+        self.zoom_factor = new
+        return True
+
+    def _drag_zoom(self, pos, last, about):
+        """Ctrl + a right-drag (the pen's side button with Ctrl - a tablet with no
+        touch has no pinch): up or right zooms in, down or left out, about where
+        the drag began."""
+        import math
+        travel = (pos.x() - last.x()) - (pos.y() - last.y())
+        if travel and self._zoom_about(math.exp(travel * self.DRAG_ZOOM), about):
+            viewer = self.parent_viewer
+            viewer._smart_zoom_display()
+            try:
+                viewer.status.showMessage(f"Zoom: {int(round(self.zoom_factor * 100))}% "
+                                          "(Ctrl + right-drag: up in, down out; without Ctrl it pans)")
+            except Exception:
+                pass
 
     def _pen_button_pan(self, event):
         """The pen's side button held and the pen dragged: pan, wherever a
         right-drag pans (◧ Studio, or zoomed in) - straight from the pen's
         own events. Left to Windows, the button (Wacom: "click & tap") did
         not always come through as a mouse right-drag, so the pen could not
-        pan. True when the event was taken for it."""
+        pan. With Ctrl held: zoom (_drag_zoom), at any zoom. True when the
+        event was taken for it."""
         t = event.type()
         if self._pen_pan_last is None:
             if (t == QTabletEvent.TabletPress
                     and event.button() in (Qt.RightButton, Qt.MiddleButton)
                     and self.parent_viewer is not None and self.parent_viewer.current_image
-                    and (self.zoom_factor > 1.0 or self._studio_pan())):
-                self._pen_pan_last = event.position()
-                self.setCursor(Qt.ClosedHandCursor)
+                    and (self.zoom_factor > 1.0 or self._studio_pan() or self._ctrl_held(event))):
+                self._pen_pan_last = self._pen_pan_start = event.position()
+                self.setCursor(Qt.SizeVerCursor if self._ctrl_held(event) else Qt.ClosedHandCursor)
                 event.accept()
                 return True
             return False
         if t == QTabletEvent.TabletMove:
             pos = event.position()
+            if self._ctrl_held(event):
+                self._drag_zoom(pos, self._pen_pan_last, self._pen_pan_start or pos)
+                self._pen_pan_last = pos
+                event.accept()
+                return True
             self.pan_offset_x += pos.x() - self._pen_pan_last.x()
             self.pan_offset_y += pos.y() - self._pen_pan_last.y()
             self._pen_pan_last = pos
@@ -1265,9 +1309,10 @@ class ImageLabel(QLabel):
             event.accept()
             return
 
-        # Handle right-click for panning when zoomed - in ◧ Studio at any zoom
+        # Handle right-click for panning when zoomed - in ◧ Studio at any zoom;
+        # with Ctrl the drag zooms (_drag_zoom), at any zoom
         if (event.button() == Qt.RightButton and
-            (self.zoom_factor > 1.0 or self._studio_pan()) and
+            (self.zoom_factor > 1.0 or self._studio_pan() or self._ctrl_held(event)) and
             self.pixmap() and
             not self.pixmap().isNull()):
 
@@ -1275,7 +1320,7 @@ class ImageLabel(QLabel):
             self.last_pan_point = event.position()
             self._right_press_at = event.position()
             self._right_dragged = False
-            self.setCursor(Qt.ClosedHandCursor)
+            self.setCursor(Qt.SizeVerCursor if self._ctrl_held(event) else Qt.ClosedHandCursor)
             event.accept()
             return
 
@@ -1534,6 +1579,15 @@ class ImageLabel(QLabel):
         if (self.is_panning and self.last_pan_point is not None and
                 (event.buttons() & (Qt.RightButton | Qt.LeftButton))):
             current_point = event.position()
+            if (event.buttons() & Qt.RightButton) and self._ctrl_held(event):
+                # Ctrl + right-drag: zoom about where it began
+                start = getattr(self, '_right_press_at', None) or current_point
+                self._drag_zoom(current_point, self.last_pan_point, start)
+                self.last_pan_point = current_point
+                if abs(current_point.x() - start.x()) + abs(current_point.y() - start.y()) > 4:
+                    self._right_dragged = True      # a drag, not a click: no menu after
+                event.accept()
+                return
             delta_x = current_point.x() - self.last_pan_point.x()
             delta_y = current_point.y() - self.last_pan_point.y()
 

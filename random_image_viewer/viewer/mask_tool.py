@@ -11,14 +11,26 @@ saving and 💾 Save layers (transparent PNGs) all take them as they are:
     of the rest is made and the picture hidden;
   - cut / copied: a new layer with what is in the mask.
 
+A click picks by colour, by value (how light) or by depth (how near): the
+panel's "Pick by". Depth is the picture's (passes.depth_map: the model the
+depth passes use, asked for and fetched once), laid on the sheet where the
+picture is - on a layer too, so a layer can be cut along the picture's depth.
+
+◧ Studio, "Apply on: Canvas" (m['on'], see _mask_on_canvas): the mask is still
+picked on the picture, and used on the canvas beside it, at the same place -
+⌫ / ✂ / ⧉ take the paint of the layer drawn on that lies inside it, and
+🖼 Bring puts the picture's own piece there as a layer. The picture stays as
+it is. The mask is shown on both sides meanwhile.
+
 A mixin of RandomImageViewer: everything here is the viewer's own state.
 """
 
 import math
 import os
 
-from PySide6.QtCore import Qt, QTimer, QRect, QPointF
+from PySide6.QtCore import Qt, QEventLoop, QTimer, QRect, QRectF, QPointF
 from PySide6.QtGui import QPainter, QTransform, QImage, QImageReader
+from PySide6.QtWidgets import QApplication
 
 from random_image_viewer.drawing import color_mask
 
@@ -59,8 +71,9 @@ class MaskToolMixin:
                 win.raise_()
             self._mask_state_to_window()
             self.status.showMessage(
-                "🎭 Colour mask: click a colour (Shift+click adds, Alt+click takes away, drag sideways "
-                "for its threshold) - then ⌫ Remove, ✂ Cut or ⧉ Copy to a layer")
+                "🎭 Mask: click a colour - or pick by Value or Depth in its panel (Shift+click adds, "
+                "Alt+click takes away, drag sideways for its threshold) - then ⌫ Remove, ✂ Cut or "
+                "⧉ Copy to a layer")
         else:
             self._disable_mask_silent()
         self.apply_tool_cursor()
@@ -121,7 +134,17 @@ class MaskToolMixin:
                 return int(s.value(key, default))
             except (TypeError, ValueError):
                 return default
+        by = str(s.value("mask_by", "colour"))
+        if by == 'depth':
+            try:
+                from random_image_viewer import passes
+                if not passes.depth_ready():
+                    by = 'colour'       # (the model is gone: asked for again when Depth is clicked)
+            except Exception:
+                by = 'colour'
         return {'source': 'picture', 'seeds': [], 'chosen': None,
+                'on': 'canvas' if str(s.value("mask_on", "picture")) == 'canvas' else 'picture',
+                'by': by if by in ('colour', 'value', 'depth') else 'colour',
                 'threshold': max(0, min(100, num("mask_threshold", 18))),
                 'contiguous': str(s.value("mask_contiguous", "true")).lower() == "true",
                 'grow': 0, 'feather': max(0, min(60, num("mask_feather", 1))),
@@ -133,6 +156,8 @@ class MaskToolMixin:
             from random_image_viewer.widgets.mask_window import MaskWindow
             win = self._mask_window = MaskWindow(self)
             win.source_changed.connect(self._mask_set_source)
+            win.by_changed.connect(self._mask_set_by)
+            win.on_changed.connect(self._mask_set_on)
             win.seed_selected.connect(self._mask_choose)
             win.seed_removed.connect(self._mask_remove_seed)
             win.seed_flipped.connect(self._mask_flip_seed)
@@ -155,7 +180,10 @@ class MaskToolMixin:
         seed = m['seeds'][chosen] if chosen is not None else None
         win.set_state({
             'source': m['source'],
-            'seeds': [(s['rgb'], s['op']) for s in m['seeds']],
+            'by': m.get('by', 'colour'),
+            'on': m.get('on', 'picture'),
+            'can_canvas': bool(self.studio_mode and m['source'] == 'picture'),
+            'seeds': [(s['rgb'], s['op'], s.get('by', 'colour')) for s in m['seeds']],
             'chosen': chosen,
             'threshold': seed['tol'] if seed else m['threshold'],
             'contiguous': seed['contig'] if seed else m['contiguous'],
@@ -177,6 +205,85 @@ class MaskToolMixin:
         if source == 'layer':
             self.status.showMessage(f"🎭 Masking {self.active_layer.name} - pick its colours", 3000)
         self._mask_changed()
+
+    def _mask_on_canvas(self):
+        """◧ The mask picked on the picture is used on the canvas beside it."""
+        m = self._mask
+        return bool(m is not None and self.studio_mode and m['source'] == 'picture'
+                    and m.get('on') == 'canvas')
+
+    def _mask_set_on(self, on):
+        m = self._mask
+        if m is None or on not in ('picture', 'canvas'):
+            return
+        m['on'] = on
+        self._settings.setValue("mask_on", on)
+        self._mask_state_to_window()
+        self._mask_repaint()
+        self.status.showMessage(
+            "🎭 On the canvas: pick on the picture - ⌫ ✂ ⧉ take your paint inside the mask, "
+            "🖼 Bring puts the picture's piece on the canvas" if on == 'canvas'
+            else "🎭 On the picture itself", 6000)
+
+    def _mask_set_by(self, by):
+        """What the next click picks by. Depth without its model: asked for (and
+        fetched) first - until it is here the choice stays what it was."""
+        m = self._mask
+        if m is None or by not in ('colour', 'value', 'depth'):
+            return
+        if by == 'depth':
+            from random_image_viewer import passes
+            if not passes.depth_ready():
+                self._mask_state_to_window()        # (not in yet)
+                self._fetch_depth_model('depth', then=lambda: self._mask_set_by('depth'))
+                return
+        m['by'] = by
+        self._settings.setValue("mask_by", by)
+        self._mask_state_to_window()
+        self.status.showMessage({
+            'colour': "🎭 Pick by colour: click a colour",
+            'value': "🎭 Pick by value: click something as light or dark as what you want - any colour",
+            'depth': "🎭 Pick by depth: click something as near or far as what you want",
+        }[by] + " (Shift+click adds, Alt+click takes away, drag sideways for the threshold)", 6000)
+
+    def _mask_depth(self, src):
+        """The picture's depth for *src*'s pixels: float32 its shape, 0 far .. 1
+        near, NaN off the picture (◧ Studio's canvas side). Kept on *src*; the
+        network runs once a picture (passes keeps its map)."""
+        if 'depth' in src:
+            return src['depth']
+        import cv2
+        import numpy as np
+        from random_image_viewer import passes
+        out = np.full(src['alpha'].shape, np.nan, np.float32)
+        src['depth'] = out
+        base = self.pixmap_cache.get(self.current_image) if self.current_image else None
+        if base is None or base.isNull() or not passes.depth_ready():
+            return out
+        img = base.toImage().convertToFormat(QImage.Format_RGBA8888)
+        w, h = img.width(), img.height()
+        arr = np.frombuffer(img.constBits(), np.uint8).reshape(h, img.bytesPerLine())[:, :w * 4]
+        rgb = np.ascontiguousarray(arr.reshape(h, w, 4)[..., :3])
+        fresh = not (passes._LAST[0] == self.current_image and passes._LAST[1] is not None
+                     and passes._LAST[1].shape == rgb.shape[:2])
+        if fresh:
+            with self._working("🎭 The picture's depth\u2026"):
+                QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)   # (the card drawn first)
+                depth = passes.depth_map(rgb, key=self.current_image)
+        else:
+            depth = passes.depth_map(rgb, key=self.current_image)
+        # where the picture lies on the sheet, in src's pixels
+        rect, k = src['rect'], src['k']
+        off = self._studio_offset(base) if self.studio_mode else 0
+        x0, y0 = int(round((off - rect.x()) * k)), int(round((0 - rect.y()) * k))
+        tw, th = max(1, int(round(w * k))), max(1, int(round(h * k)))
+        if (tw, th) != (w, h):
+            depth = cv2.resize(depth, (tw, th), interpolation=cv2.INTER_LINEAR)
+        H, W = out.shape
+        ax0, ay0, ax1, ay1 = max(0, x0), max(0, y0), min(W, x0 + tw), min(H, y0 + th)
+        if ax1 > ax0 and ay1 > ay0:
+            out[ay0:ay1, ax0:ax1] = depth[ay0 - y0:ay1 - y0, ax0 - x0:ax1 - x0]
+        return out
 
     def _mask_choose(self, n):
         m = self._mask
@@ -301,11 +408,13 @@ class MaskToolMixin:
         parts = []
         for seed in m['seeds']:
             px, py = (seed['x'] - rect.x()) * k, (seed['y'] - rect.y()) * k
-            key = (round(seed['x'], 2), round(seed['y'], 2), seed['tol'], seed['contig'])
+            by = seed.get('by', 'colour')
+            key = (round(seed['x'], 2), round(seed['y'], 2), seed['tol'], seed['contig'], by)
             sim = cache.get(key) if cache is not None else None
             if sim is None:
                 sim = color_mask.similarity(src['lab'], src['alpha'], px, py,
-                                            seed['tol'], seed['contig'], radius)
+                                            seed['tol'], seed['contig'], radius, by=by,
+                                            depth=self._mask_depth(src) if by == 'depth' else None)
                 if cache is not None:
                     cache[key] = sim
             parts.append((seed['op'], sim))
@@ -344,11 +453,22 @@ class MaskToolMixin:
         if to_label is None:
             return
         rect, k = view['rect'], view['k']
-        painter.save()
-        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        painter.setTransform(QTransform(1.0 / k, 0, 0, 1.0 / k, rect.x(), rect.y()) * to_label)
-        painter.drawImage(0, 0, view['overlay'])
-        painter.restore()
+        # (◧ on the canvas: the picture's half of it there too, where it will be used)
+        passes = [(None, 0)]
+        if self._mask_on_canvas():
+            parts = self._export_parts()
+            pic, canvas = parts.get('picture'), parts.get('canvas')
+            if pic is not None and canvas is not None:
+                passes = [(pic, 0), (canvas, canvas.x() - pic.x())]
+        for clip, dx in passes:
+            painter.save()
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            if clip is not None:
+                painter.setTransform(to_label)
+                painter.setClipRect(QRectF(clip), Qt.IntersectClip)
+            painter.setTransform(QTransform(1.0 / k, 0, 0, 1.0 / k, rect.x() + dx, rect.y()) * to_label)
+            painter.drawImage(0, 0, view['overlay'])
+            painter.restore()
 
     # -- the canvas ----------------------------------------------------------------
 
@@ -372,10 +492,21 @@ class MaskToolMixin:
             op = '+'
             m['seeds'] = []         # a plain click: a new mask
         k = src['k']
-        lab, _empty = color_mask.seed_colour(src['lab'], src['alpha'],
-                                             (at.x() - src['rect'].x()) * k, (at.y() - src['rect'].y()) * k)
+        px, py = (at.x() - src['rect'].x()) * k, (at.y() - src['rect'].y()) * k
+        lab, _empty = color_mask.seed_colour(src['lab'], src['alpha'], px, py)
+        by = m.get('by', 'colour')
+        if by == 'depth':
+            near = color_mask.seed_depth(self._mask_depth(src), px, py)
+            if near is None:
+                self.status.showMessage("🎭 No depth there - click on the picture itself", 3000)
+                return
+            rgb = (int(round(near * 255)),) * 3         # (its chip: how near, as a grey)
+        elif by == 'value':
+            rgb = (int(round(max(0.0, min(100.0, float(lab[0]))) * 2.55)),) * 3
+        else:
+            rgb = color_mask.lab_to_rgb(lab)
         m['seeds'].append({'x': at.x(), 'y': at.y(), 'op': op, 'tol': m['threshold'],
-                           'contig': m['contiguous'], 'rgb': color_mask.lab_to_rgb(lab)})
+                           'contig': m['contiguous'], 'rgb': rgb, 'by': by})
         m['chosen'] = len(m['seeds']) - 1
         self._mask_drag = (pos.x(), m['threshold'])
         self._mask_changed()
@@ -424,8 +555,13 @@ class MaskToolMixin:
             self._mask_changed()
             return
         if not m['seeds']:
-            self.status.showMessage("🎭 Pick a colour first", 2500)
+            self.status.showMessage("🎭 Click on the picture first: what the mask is made of", 2500)
             return
+        if self._mask_on_canvas():
+            self._mask_action_canvas(kind)
+            return
+        if kind == 'bring':
+            return                  # (the canvas's alone)
         rect = self._mask_rect()
         if rect is None:
             return
@@ -478,6 +614,62 @@ class MaskToolMixin:
         tail = (" - the picture is hidden (show it in 📚); 💾 Save layers keeps it see-through"
                 if source == 'picture' and kind in ('remove', 'cut') else "")
         self.status.showMessage(f"🎭 {what}{where}{tail} · Ctrl+Z undoes", 8000)
+
+    def _mask_action_canvas(self, kind):
+        """◧ The mask of the picture, used on the canvas at the same place:
+        'bring' - the picture's piece as a layer there; 'remove' / 'cut' /
+        'copy' - the paint of the layer drawn on that lies inside it. The
+        picture is not touched."""
+        m = self._mask
+        parts = self._export_parts()
+        pic, canvas = parts.get('picture'), parts.get('canvas')
+        if pic is None or canvas is None:
+            return
+        self.commit_selection()
+        k = self._mask_full_k(pic)
+        layer = self.active_layer
+        with self._working("🎭 Applying the mask"):
+            src = self._mask_pixels('picture', pic, k)
+            mask = self._mask_from(src)
+            paint = self._mask_render('layer', canvas, k) if kind != 'bring' else None
+        if float(mask.max()) <= 0.0:
+            self.status.showMessage("🎭 The mask is empty - nothing to do", 3000)
+            return
+        corners = [(float(canvas.x()), float(canvas.y())), (float(canvas.right() + 1), float(canvas.y())),
+                   (float(canvas.x()), float(canvas.bottom() + 1))]
+        made = []
+        if kind == 'bring':
+            self._mask_new_layer("From picture", color_mask.masked(src['image'], mask), corners)
+            made.append(self.active_layer.name)
+        else:
+            if paint.size() != src['image'].size():         # (a pixel of rounding)
+                paint = paint.scaled(src['image'].size(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            piece = color_mask.masked(paint, mask)
+            if int(color_mask.to_arrays(piece)[1].max()) == 0:
+                self.status.showMessage(f"🎭 Nothing painted inside the mask on {layer.name} - "
+                                        "🖼 Bring puts the picture's piece there", 5000)
+                return
+            if kind in ('remove', 'cut'):
+                empty = QImage(piece.size(), QImage.Format_ARGB32_Premultiplied)
+                empty.fill(Qt.transparent)
+                layer.marks['drawn_images'].append({'image': empty, 'cut': color_mask.alpha_image(mask),
+                                                    'corners': corners})
+                layer.marks['_undo_stack'].append('image')
+                layer.raster = None
+            if kind in ('cut', 'copy'):
+                self._mask_new_layer("Masked", piece, corners, like=layer)
+                made.append(self.active_layer.name)
+        m['seeds'], m['chosen'] = [], None
+        self._mask_src = self._mask_parts = self._mask_view = None
+        self._refresh_layer_window()
+        self._redraw_layers()
+        self._mask_state_to_window()
+        if kind == 'bring':
+            text = f"🖼 The picture's piece is on the canvas: {made[0]}"
+        else:
+            what = {'remove': "⌫ Removed", 'cut': "✂ Cut", 'copy': "⧉ Copied"}[kind]
+            text = f"{what} the paint inside the mask" + (f" to {', '.join(made)}" if made else f" from {layer.name}")
+        self.status.showMessage(f"🎭 {text} · Ctrl+Z undoes", 8000)
 
     def _mask_new_layer(self, name, image, corners, like=None):
         self.add_layer()

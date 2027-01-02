@@ -247,6 +247,9 @@ class MixingPaletteWindow(QWidget):
             "QToolButton:hover { border-color: #6b7078; }")
         clear.clicked.connect(self.clear)
         header.addWidget(clear)
+        from random_image_viewer.widgets.fold_section import info_dot
+        header.addWidget(info_dot("Drag: lay the brush colour and mix\nShift-drag: mix only what is there\n"
+                                  "Right-click: take the colour"))
         close = QToolButton()
         close.setText("\u2715")
         close.setFixedSize(18, 18)
@@ -262,11 +265,7 @@ class MixingPaletteWindow(QWidget):
         self.slab = _Slab(self)
         inner.addWidget(self.slab, 1)
         foot = QHBoxLayout()
-        hint = QLabel("Drag: lay the brush colour and mix \u00b7 Shift-drag: mix only what is there "
-                      "\u00b7 Right-click: take the colour")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("QLabel { color: #8d9298; font-size: 8pt; background: transparent; }")
-        foot.addWidget(hint, 1)
+        foot.addStretch(1)
         from PySide6.QtWidgets import QSizeGrip
         grip = QSizeGrip(bg)
         grip.setFixedSize(14, 14)

@@ -348,6 +348,8 @@ class WindowStateMixin:
             files = safety.recoverable(ended)
             if files:
                 QTimer.singleShot(800, lambda: self._offer_recovery(files))
+            else:
+                QTimer.singleShot(300, self._reopen_last_work)
         except Exception as e:
             print(f"🛟 Safety off: {e}")
 
@@ -460,6 +462,78 @@ class WindowStateMixin:
             from PySide6.QtGui import QDesktopServices
             from PySide6.QtCore import QUrl
             QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(newest)))
+
+    # -- the last painting, back at the next start (2027-01-02) ---------------
+    #
+    # "Forgot to save": a painting that was never saved as a project closed
+    # with the app without a word, and was gone. Now the close writes it to the
+    # recovery folder (as an autosave does), and the next start opens what the
+    # app was closed with: the project, or that copy - still unsaved, so Save
+    # asks where to keep it.
+
+    def _note_last_work(self):
+        """At a proper close: what the next start opens again - the project,
+        or the never-saved painting written to the recovery folder now."""
+        try:
+            settings = self.__dict__.get('_settings')
+            if settings is None or os.environ.get('OVA_NO_WELCOME') == '1':
+                return
+            settings.setValue("last_work", "")
+            picture = self.current_image
+            if (not picture or not os.path.isfile(picture)
+                    or any(getattr(self, a, None) for a in ('_pdf_doc', '_epub_doc', '_cbr_doc'))
+                    or not any(layer.has_content() for layer in self.layers)):
+                return
+            path = self._project_path
+            if path and picture == getattr(self, '_project_picture', None) and os.path.isfile(path):
+                settings.setValue("last_work", path)        # (saved, or its changes dropped on purpose)
+                return
+            from random_image_viewer import project_file
+            from random_image_viewer.services import safety
+            job = self.__dict__.get('_autosave_job')
+            if job is not None:
+                job['thread'].join()            # (one being written: finished first)
+                self._autosave_job = None
+                self._autosave_finished(job)
+            path = safety.recovery_path(picture)
+            sig = (picture, self._marks_signature())
+            if sig != self.__dict__.get('_autosaved_sig') or not os.path.isfile(path):
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                try:
+                    self.status.showMessage("\U0001F6DF Keeping the unsaved painting for the next start ...")
+                    self.status.repaint()
+                    project_file.write_snapshot(project_file.snapshot(self, thumbnail=False, patches=False), path)
+                finally:
+                    QApplication.restoreOverrideCursor()
+            settings.setValue("last_work", path)
+        except Exception as e:
+            print(f"\U0001F6DF The last painting not kept for the next start: {e}")
+
+    def _reopen_last_work(self):
+        """At a start: the painting the app was closed with, again - unless it
+        was started with a file, or this is switched off."""
+        try:
+            if os.environ.get('OVA_NO_WELCOME') == '1' or any(os.path.exists(a) for a in sys.argv[1:]):
+                return
+            if not self._settings.value("reopen_last_work", True, type=bool):
+                return
+            path = str(self._settings.value("last_work", "") or "")
+            if not path or not os.path.isfile(path):
+                return
+            from random_image_viewer.services import safety
+            unsaved = os.path.normcase(os.path.dirname(os.path.abspath(path))) == os.path.normcase(safety.recovery_dir())
+            if not self.open_project(path):
+                return
+            if unsaved:
+                # (not a project yet: Save asks where to keep it)
+                self._project_path = None
+                self._update_title()
+                self.status.showMessage("\U0001F6DF Your last painting is back - it was not saved: "
+                                        "\U0001F4BC Save keeps it where you want", 10000)
+            else:
+                self.status.showMessage(f"\U0001F4BC {os.path.basename(path)}: open again, as you left it", 6000)
+        except Exception as e:
+            print(f"\U0001F6DF The last painting not opened again: {e}")
 
     def _end_safety(self):
         """Closed properly: the session's lock goes, the watch stops."""

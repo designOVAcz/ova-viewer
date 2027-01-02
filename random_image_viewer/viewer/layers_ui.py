@@ -749,15 +749,17 @@ class LayersMixin:
             "or set its opacity and blend", 6000)
         return True
 
-    def _fetch_depth_model(self, kind):
+    def _fetch_depth_model(self, kind, then=None):
         """Ask, then download the depth model in the background (the bar
         at the bottom shows how far it is) and make the pass *kind* when
-        it has come. Nothing is fetched without a yes."""
+        it has come - or call *then* instead (the 🎭 mask's pick by depth).
+        Nothing is fetched without a yes."""
         from PySide6.QtWidgets import QMessageBox
         from random_image_viewer import passes
         state = getattr(self, '_depth_fetch', None)
         if state is not None and not state['over']:
             state['kind'] = kind            # (already coming: make this one when it is here)
+            state['then'] = then
             self.status.showMessage("◫ The depth model is still downloading", 3000)
             return
         mb = passes.MODEL_BYTES / 1e6
@@ -771,7 +773,7 @@ class LayersMixin:
         if answer != QMessageBox.Yes:
             return
         import threading
-        state = {'kind': kind, 'done': 0, 'over': False, 'error': None}
+        state = {'kind': kind, 'then': then, 'done': 0, 'over': False, 'error': None}
         self._depth_fetch = state
 
         def work():
@@ -803,6 +805,8 @@ class LayersMixin:
                     f"The depth model could not be downloaded:\n{state['error']}\n\n"
                     f"You can also fetch it yourself from\n{passes.MODEL_URL}\nand save it as\n"
                     f"{passes.model_path()}")
+            elif state.get('then') is not None:
+                state['then']()
             else:
                 self.pass_to_layer(state['kind'])
 

@@ -59,6 +59,16 @@ DEFAULT_SETTINGS = {
     'dirty_from': 'colour',     # ... 'colour': the colour painted with before this one;
                                 #   'canvas': the paint it touches down on
     'dirty_length': 15,         # ... brush widths of painting that leave 1/e of it
+    'multi_on': False,          # 🎨 colours on the brush: the brush colour and a few more side
+                                #   by side across the hairs, running on along the stroke
+    'multi_colors': [],         # ... the others ('#rrggbb', up to MULTI_MAX); none: two of the
+                                #   brush colour's own neighbours (a deeper and a lighter one)
+    'multi_layout': 'core',     # ... 'core': the brush colour in the middle, the others at its
+                                #   edges; 'side': side by side in their order; 'mixed': dealt
+                                #   among the hairs in small runs
+    'multi_share': 50,          # ... % of the brush's width that is the brush colour
+    'multi_soft': 30,           # ... % the colours run into each other where they meet
+    'multi_vary': 30,           # ... % every stroke loaded a little differently
     'jitter_marks': False,      # lines and shapes get a jittered colour too (one each)
     'lines_paint': True,        # new straight lines / polylines are paint (brushes smudge,
                                 #   blend and cover them); off: guides drawn over the paint
@@ -222,6 +232,7 @@ SPECKLED = 1000         # a particles tuple numbered from here: a flat stroke sp
 SPECK_TILE = 512        # cells a side of that speckle, repeated
 BRISTLE_SPACING = 3     # % of the size: the most a bristle brush's stamps are apart (see StampTrail)
 STREAKS = 32            # colour bands across the tip, with 'streaks' jitter
+MULTI_MAX = 4           # 🎨 colours on the brush beside its own
 STREAK_CACHE_BYTES = 48 << 20
 
 
@@ -2009,6 +2020,13 @@ class StampTrail:
                 colours += [self._rng.choice(self._palette)] * self._rng.randint(1, 4)
             self._streaks = colours[:STREAKS]
             self._carried_streaks = [None] * STREAKS
+        # 🎨 colours on the brush: the same bands, loaded with chosen colours
+        loaded = self._loaded_bands(color, texture)
+        if loaded is not None:
+            self._streak_axis, self._streak_share = texture.streak_axis(
+                self.settings['angle'] if self.settings['angle_mode'] in ('auto', 'direction') else 0)
+            self._streaks = loaded
+            self._carried_streaks = [None] * STREAKS
         tine = getattr(texture, 'rake_tine', None)
         if tine:
             # 🪮 Rake: stamps close enough that each tine draws a line, not
@@ -2026,7 +2044,8 @@ class StampTrail:
         # the stamps are cached instead of made one by one.
         self._particles = None
         self.speckled = False
-        if self.settings['jitter_per_stamp'] == 'particles' and len(set(self._palette)) > 1:
+        if (self.settings['jitter_per_stamp'] == 'particles' and len(set(self._palette)) > 1
+                and loaded is None):
             # (a tip dragged flat: speckled all along, see FlatStroke._specks.
             # Not the soft round - each of its stamps is laid as it is.)
             # (🖌 bristles: no specks - each hair takes a colour of its own
@@ -2081,6 +2100,85 @@ class StampTrail:
         self._press_sum = 0.0   # the pen's pressure over the stamps laid (see pressed)
         self._press_n = 0
         self._spent_at = None   # where the last stamp took paint off it
+
+    def _loaded_bands(self, color, texture):
+        """🎨 Colours on the brush: STREAKS colours across the tip - the brush
+        colour and the others it is loaded with ('multi_colors'; none chosen: a
+        deeper and a lighter neighbour of the brush colour) - or None (off, not a
+        painting brush, a tip without an across). Picked once a stroke, by the
+        stroke's own random numbers: laid again, it is the same stroke."""
+        s = self.settings
+        if (not s.get('multi_on') or s.get('mode') != 'paint' or texture is None
+                or not hasattr(texture, 'streak_axis')):
+            return None
+        own = color.rgb() & 0xFFFFFF
+        others = []
+        for c in list(s.get('multi_colors') or [])[:MULTI_MAX]:
+            q = QColor(c)
+            if q.isValid():
+                others.append(q.rgb() & 0xFFFFFF)
+        if not others:
+            base = [color.redF(), color.greenF(), color.blueF()]
+            # (both a little deeper, one to either side on the wheel: a lighter one of a
+            # light colour came out as white edges)
+            for uh, uv in ((1.0, -1.0), (-1.0, -0.45)):
+                r, g, b = jitter_rgb(base, 0.07, 0.0, 0.16, uh, 0.0, uv)
+                others.append((int(round(float(r) * 255)) << 16) | (int(round(float(g) * 255)) << 8)
+                              | int(round(float(b) * 255)))
+        rng = self._rng
+
+        def number(key, default):
+            try:
+                return max(0.0, min(1.0, float(s.get(key, default)) / 100.0))
+            except (TypeError, ValueError):
+                return default / 100.0
+        share, soft, vary = max(0.05, min(0.95, number('multi_share', 50))), number('multi_soft', 30), \
+            number('multi_vary', 30)
+        layout = s.get('multi_layout', 'core')
+        each = (1.0 - share) / len(others)
+        if layout == 'core':
+            # the brush colour in the middle, the others out to both edges (the last outermost)
+            order = others[::-1] + [own] + others
+            widths = [each / 2.0] * len(others) + [share] + [each / 2.0] * len(others)
+        else:
+            order = [own] + others
+            widths = [share] + [each] * len(others)
+            if rng.random() < 0.5 * vary:
+                order, widths = order[::-1], widths[::-1]       # (the brush turned in the hand)
+        # (every stroke dipped a little differently: the colours' shares)
+        widths = [w * (1.0 + vary * rng.uniform(-0.7, 0.7)) for w in widths]
+        total = sum(widths) or 1.0
+        widths = [w / total for w in widths]
+        if layout == 'mixed':
+            # dealt among the hairs: small runs, each colour as often as its share
+            bands = []
+            while len(bands) < STREAKS:
+                bands += rng.choices(order, widths)[:1] * rng.randint(1, 3)
+            bands = bands[:STREAKS]
+        else:
+            edges, at = [], 0.0
+            for w in widths:
+                at += w
+                edges.append(at)
+            bands = []
+            for i in range(STREAKS):
+                place = (i + 0.5) / STREAKS
+                bands.append(order[next((j for j, e in enumerate(edges) if place < e), len(order) - 1)])
+        if s['hue_jitter'] or s['sat_jitter'] or s['val_jitter']:
+            # (the colour jitter: runs of a few hairs each a little off their colour)
+            i = 0
+            while i < STREAKS:
+                run, c = rng.randint(1, 4), bands[i]
+                shifted = jitter_color(QColor(0xFF000000 | c), s, rng).rgb() & 0xFFFFFF
+                for j in range(i, min(STREAKS, i + run)):
+                    if bands[j] == c:
+                        bands[j] = shifted
+                i += run
+        # where two colours meet they have run into each other on the hairs
+        for _ in range(int(round(soft * 6))):
+            beside = self._mix_many([bands[0]] + bands[:-1], bands[1:] + [bands[-1]], 0.5)
+            bands = self._mix_many(bands, beside, 0.5)
+        return [int(c) for c in bands]
 
     def _jitter_palette(self, color):
         s = self.settings

@@ -3,6 +3,8 @@ A pure view - the main window keeps the mask.
 
 Signals:
     source_changed(str)         'picture' | 'layer'
+    by_changed(str)             'colour' | 'value' | 'depth': what the next click picks by
+    on_changed(str)             'picture' | 'canvas': ◧ Studio, where the picture's mask is used
     seed_selected(int)          a colour chip clicked: the sliders below edit it
     seed_removed(int)           a chip's ✕ (right-click)
     seed_flipped(int)           a chip's + / - swapped (right-click)
@@ -12,7 +14,7 @@ Signals:
     feather_changed(int)        px, the whole mask
     invert_toggled(bool)
     preview_changed(str)        'tint' | 'checker'
-    action(str)                 'remove' | 'cut' | 'copy' | 'clear'
+    action(str)                 'remove' | 'cut' | 'copy' | 'clear' | 'bring' (on the canvas)
     closed()                    ✕
 """
 
@@ -35,6 +37,8 @@ _CHECK = "QCheckBox { color: #b7bcc1; font-size: 9pt; background: transparent; }
 
 class MaskWindow(QWidget):
     source_changed = Signal(str)
+    by_changed = Signal(str)
+    on_changed = Signal(str)
     seed_selected = Signal(int)
     seed_removed = Signal(int)
     seed_flipped = Signal(int)
@@ -69,7 +73,7 @@ class MaskWindow(QWidget):
         inner.setSpacing(6)
 
         header = QHBoxLayout()
-        self._header = QLabel("🎭 Colour mask")
+        self._header = QLabel("🎭 Mask")
         self._header.setStyleSheet("QLabel { color: #c8c8c8; font-size: 10pt; font-weight: bold;"
                                    " padding: 2px 4px; background: transparent; }")
         self._header.setCursor(Qt.SizeAllCursor)
@@ -84,6 +88,9 @@ class MaskWindow(QWidget):
             " font-weight: bold; font-size: 10pt; padding: 0px; }"
             "QToolButton:hover { color: #fff; background: #c54040; border-radius: 3px; }")
         close.clicked.connect(self._close)
+        from random_image_viewer.widgets.fold_section import info_dot
+        header.addWidget(info_dot("Click: pick \u00b7 Shift+click: add one \u00b7 Alt+click: take one away\n"
+                                  "Drag sideways after the click: its threshold"))
         header.addWidget(close)
         inner.addLayout(header)
 
@@ -107,10 +114,57 @@ class MaskWindow(QWidget):
         row.addStretch(1)
         inner.addLayout(row)
 
-        hint = QLabel("Click: a colour · Shift+click: add one · Alt+click: take one away\n"
-                      "Drag sideways after the click: its threshold")
-        hint.setStyleSheet("QLabel { color: #8d9298; font-size: 8pt; background: transparent; }")
-        inner.addWidget(hint)
+        # ◧ Studio: where the picture's mask is used - on it, or on the canvas beside it
+        self._on_row = QWidget()
+        self._on_row.setStyleSheet("background: transparent;")
+        row = QHBoxLayout(self._on_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        label = QLabel("Apply on")
+        label.setStyleSheet(_TEXT)
+        row.addWidget(label)
+        self._on = {}
+        for key, text, tip in (
+                ('picture', "🖼 Picture", "The mask is used on the picture itself"),
+                ('canvas', "◧ Canvas", "Pick on the picture, use it on the canvas at the same place: Remove, Cut "
+                                       "and Copy take your paint inside the mask, Bring puts the picture's piece "
+                                       "there as a layer. The picture stays as it is")):
+            b = QToolButton()
+            b.setText(text)
+            b.setCheckable(True)
+            b.setToolTip(tip)
+            b.setStyleSheet(_BUTTON)
+            b.clicked.connect(lambda _c=False, k=key: self.on_changed.emit(k))
+            row.addWidget(b)
+            self._on[key] = b
+        row.addStretch(1)
+        inner.addWidget(self._on_row)
+        self._on_row.hide()
+
+        # By what a click picks: its colour, how light it is, or how near it is
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        label = QLabel("Pick by")
+        label.setStyleSheet(_TEXT)
+        row.addWidget(label)
+        self._by = {}
+        for key, text, tip in (
+                ('colour', "Colour", "A click takes what is about that colour"),
+                ('value', "Value", "A click takes what is about that light or dark, whatever its colour - "
+                                   "the shadow shapes, the lights"),
+                ('depth', "Depth", "A click takes what is about that near or far in the picture - a figure "
+                                   "from its background, a plane. Needs the depth model (fetched once, after "
+                                   "asking); the picture's depth is worked out once, about a second")):
+            b = QToolButton()
+            b.setText(text)
+            b.setCheckable(True)
+            b.setToolTip(tip + ". Picks of different kinds make one mask together")
+            b.setStyleSheet(_BUTTON)
+            b.clicked.connect(lambda _c=False, k=key: self._pick_by(k))
+            row.addWidget(b)
+            self._by[key] = b
+        row.addStretch(1)
+        inner.addLayout(row)
 
         self._chip_grid = QGridLayout()
         self._chip_grid.setSpacing(4)
@@ -122,8 +176,9 @@ class MaskWindow(QWidget):
 
         # The chosen colour's own
         self._threshold, self._threshold_value = self._slider(inner, "Threshold", 0, 100,
-                                                              "How far a colour may be from the one picked"
-                                                              " (CIELAB distance) and still be in",
+                                                              "How far from the one picked may still be in:"
+                                                              " a colour's distance (CIELAB), a value's"
+                                                              " lightness, a depth's share of near to far",
                                                               self.threshold_changed)
         self._contiguous = QCheckBox("Contiguous - only what touches the click")
         self._contiguous.setStyleSheet(_CHECK)
@@ -185,6 +240,17 @@ class MaskWindow(QWidget):
             row.addWidget(b)
             self._actions[key] = b
         inner.addLayout(row)
+        self._tips = {key: b.toolTip() for key, b in self._actions.items()}
+        # (on the canvas) the picture's own piece, onto the canvas
+        b = QToolButton()
+        b.setText("🖼 Bring the picture's piece to the canvas")
+        b.setToolTip("What is in the mask, from the picture, as a new layer on the canvas at the same place - "
+                     "a block-in to paint over. The picture stays as it is")
+        b.setStyleSheet(_BUTTON)
+        b.clicked.connect(lambda _c=False: self.action.emit('bring'))
+        inner.addWidget(b)
+        b.hide()
+        self._actions['bring'] = b
 
     def _slider(self, layout, name, lo, hi, tip, signal, unit=""):
         row = QHBoxLayout()
@@ -213,12 +279,26 @@ class MaskWindow(QWidget):
     # -- from the main window ------------------------------------------------
 
     def set_state(self, state):
-        """*state*: {'source', 'seeds': [(rgb, op)], 'chosen', 'threshold',
+        """*state*: {'source', 'by', 'seeds': [(rgb, op, by)], 'chosen', 'threshold',
         'contiguous', 'grow', 'feather', 'invert', 'preview', 'has_mask',
         'can_layer'}."""
         for key, b in self._src.items():
             b.setChecked(key == state['source'])
+        for key, b in self._by.items():
+            b.setChecked(key == state.get('by', 'colour'))
         self._src['layer'].setEnabled(state.get('can_layer', True))
+        can_canvas = bool(state.get('can_canvas'))
+        on_canvas = can_canvas and state.get('on') == 'canvas'
+        for key, b in self._on.items():
+            b.setChecked(key == (state.get('on') or 'picture'))
+        self._on_row.setVisible(can_canvas)
+        self._actions['bring'].setVisible(on_canvas)
+        self._actions['bring'].setEnabled(bool(state['has_mask']))
+        canvas_tips = {'remove': "Erase your paint inside the mask, on the layer drawn on (📚)",
+                       'cut': "Your paint inside the mask onto a new layer of its own - and taken away where it was",
+                       'copy': "Your paint inside the mask onto a new layer; where it was stays as it is"}
+        for key in ('remove', 'cut', 'copy'):
+            self._actions[key].setToolTip(canvas_tips[key] if on_canvas else self._tips[key])
         for key, b in self._preview.items():
             b.setChecked(key == state['preview'])
         self._set_chips(state['seeds'], state['chosen'])
@@ -246,18 +326,23 @@ class MaskWindow(QWidget):
             chip.hide()                 # (gone now, not when the event loop gets to it)
             chip.deleteLater()
         self._chips = []
-        for i, (rgb, op) in enumerate(seeds):
+        for i, seed in enumerate(seeds):
+            rgb, op = seed[0], seed[1]
+            by = seed[2] if len(seed) > 2 else 'colour'
             chip = QToolButton()
-            chip.setFixedSize(26, 22)
-            chip.setText("−" if op == '-' else "+")
+            chip.setFixedSize(30 if by != 'colour' else 26, 22)
+            # (a value or a depth: marked, its chip is a grey that says how light / how near)
+            chip.setText(("−" if op == '-' else "+") + {'value': "V", 'depth': "D"}.get(by, ""))
             r, g, b = rgb
             ink = "#000" if (0.299 * r + 0.587 * g + 0.114 * b) > 140 else "#fff"
             ring = "#ffffff" if i == chosen else "#3c3f43"
             chip.setStyleSheet(
                 f"QToolButton {{ background: {QColor(r, g, b).name()}; color: {ink}; font-weight: bold;"
                 f" border: 2px solid {ring}; border-radius: 4px; padding: 0; min-height: 0; }}")
-            chip.setToolTip(("Takes away" if op == '-' else "Adds") +
-                            f" rgb({r}, {g}, {b}) - click to set its threshold, right-click for more")
+            what = {'value': f"what is this light ({round(r / 2.55)} %)",
+                    'depth': f"what is this near ({round(r / 2.55)} % of far to near)"}.get(by, f"rgb({r}, {g}, {b})")
+            chip.setToolTip(("Takes away " if op == '-' else "Adds ") + what +
+                            " - click to set its threshold, right-click for more")
             chip.clicked.connect(lambda _c=False, n=i: self.seed_selected.emit(n))
             chip.setContextMenuPolicy(Qt.CustomContextMenu)
             chip.customContextMenuRequested.connect(lambda _p, n=i, c=chip: self._chip_menu(n, c))
@@ -280,6 +365,10 @@ class MaskWindow(QWidget):
         for k, b in self._src.items():
             b.setChecked(k == key)
         self.source_changed.emit(key)
+
+    def _pick_by(self, key):
+        # (the app says which is in: the depth model may have to be asked for first)
+        self.by_changed.emit(key)
 
     def _pick_preview(self, key):
         for k, b in self._preview.items():
